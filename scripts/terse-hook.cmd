@@ -7,6 +7,7 @@ if "%~1"=="--host" if "%~2"=="codex" (
   set "FAST_BIN="
   if not defined TERSER_PYTHON if exist "%PLUGIN_ROOT%\runtime\codex-python.txt" set /p "TERSER_PYTHON="<"%PLUGIN_ROOT%\runtime\codex-python.txt"
   if "%~4"=="PreToolUse" set "FAST_BIN=%PLUGIN_ROOT%\bin\terser-codex.exe"
+  if "%~4"=="PostToolUse" set "FAST_BIN=%PLUGIN_ROOT%\bin\terser-codex.exe"
   if "%~4"=="SubagentStart" set "FAST_BIN=%PLUGIN_ROOT%\bin\terser-codex.exe"
 )
 set "PYTHONUTF8=1"

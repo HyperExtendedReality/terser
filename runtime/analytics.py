@@ -12,6 +12,7 @@ printed with every report and can be overridden in config (``price_input_per_mto
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -23,6 +24,7 @@ import time
 import webbrowser
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -107,6 +109,7 @@ class SessionStats:
     cache_write: int = 0
     output_tokens: int = 0
     peak_context: int = 0
+    context_limit: int = 0
     tool_calls: Counter = field(default_factory=Counter)
     tool_errors: int = 0
     big_results: int = 0
@@ -116,6 +119,8 @@ class SessionStats:
     prompts: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     model: str = ""
+    # (model, timestamp, fresh input, cached input, cache write, one-hour write, output)
+    request_usage: list[tuple[str, float, int, int, int, int, int]] = field(default_factory=list)
     # Regret signals: [ts, full command, output carried a Terser marker] per shell run,
     # plus calls that pulled archived output back (expand_sandbox / search_sandbox / terse expand).
     shell_runs: list = field(default_factory=list)
@@ -194,11 +199,20 @@ def _short(text: Any, n: int = 140) -> str:
     return s if len(s) <= n else s[: n - 3] + "..."
 
 
-def parse_claude_transcript(path: Path) -> SessionStats:
-    st = SessionStats(path=str(path), host="claude")
-    tool_names: dict[str, str] = {}
-    run_idx: dict[str, int] = {}
-    for rec in _iter_jsonl(path):
+def _private_key(value: str, resume: dict | None) -> str:
+    if resume is None or not value:
+        return value
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = None) -> SessionStats:
+    state = resume if resume is not None else {}
+    st = state.setdefault("stats", SessionStats(path=str(path), host="claude"))
+    tool_names = state.setdefault("tool_names", {})
+    run_idx = state.setdefault("run_idx", {})
+    usage_by_id = state.setdefault("usage_by_id", {})
+    usage_no_id = state.setdefault("usage_no_id", [])
+    for rec in _iter_jsonl(path) if records is None else records:
         ts = _ts(rec.get("timestamp"))
         if ts:
             st.started = st.started or ts
@@ -212,23 +226,37 @@ def parse_claude_transcript(path: Path) -> SessionStats:
             continue
         content = msg.get("content")
         if rec.get("type") == "assistant":
-            st.model = st.model or str(msg.get("model") or "")
+            model = str(msg.get("model") or "")
+            if model and not model.startswith("<"):
+                st.model = model
+            st.context_limit = int(rec.get("context_window_size") or st.context_limit)
             usage = msg.get("usage") or {}
             if isinstance(usage, dict) and usage:
-                st.turns += 1
-                st.input_tokens += int(usage.get("input_tokens") or 0)
-                st.cache_read += int(usage.get("cache_read_input_tokens") or 0)
-                st.cache_write += int(usage.get("cache_creation_input_tokens") or 0)
-                st.output_tokens += int(usage.get("output_tokens") or 0)
-                ctx = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
-                st.peak_context = max(st.peak_context, ctx)
+                inp = int(usage.get("input_tokens") or 0)
+                cr = int(usage.get("cache_read_input_tokens") or 0)
+                cw = int(usage.get("cache_creation_input_tokens") or 0)
+                cache_split = usage.get("cache_creation") or {}
+                cw1h = min(cw, int(cache_split.get("ephemeral_1h_input_tokens") or 0)) if isinstance(cache_split, dict) else 0
+                out = int(usage.get("output_tokens") or 0)
+                entry = (model, ts, inp, cr, cw, cw1h, out)
+                msg_id = _private_key(str(msg.get("id") or ""), resume)
+                if msg_id:
+                    old = usage_by_id.get(msg_id)
+                    if old:
+                        entry = (model or old[0], old[1] or ts, *map(max, zip(entry[2:], old[2:])))
+                    usage_by_id[msg_id] = entry
+                else:
+                    usage_no_id.append(entry)
             for block in content if isinstance(content, list) else []:
                 if isinstance(block, dict) and block.get("type") == "text":
                     _activity.collect_decisions(str(block.get("text") or ""), st.decisions, source="assistant")
                 if not isinstance(block, dict) or block.get("type") != "tool_use":
                     continue
                 name = str(block.get("name") or "")
-                tool_names[str(block.get("id") or "")] = name
+                tool_id = _private_key(str(block.get("id") or ""), resume)
+                if tool_id and tool_id in tool_names:
+                    continue
+                tool_names[tool_id] = name
                 st.tool_calls[name] += 1
                 inp = block.get("input") or {}
                 st.tool_seq.append((name, _activity.input_summary(inp)))
@@ -238,15 +266,15 @@ def parse_claude_transcript(path: Path) -> SessionStats:
                     st.archive_expands += 1
                 fp = str(inp.get("file_path") or inp.get("path") or "")
                 if name in _READ_TOOLS and fp and not inp.get("offset"):
-                    st.reads[fp] += 1
+                    st.reads[_private_key(fp, resume)] += 1
                 elif name in _EDIT_TOOLS and fp:
                     if fp not in st.edited:
                         st.edited.append(fp)
                 elif name in _SHELL_TOOLS:
                     cmd = str(inp.get("command") or "")
-                    st.shell_cmds.append(cmd[:300])
-                    run_idx[str(block.get("id") or "")] = len(st.shell_runs)
-                    st.shell_runs.append([ts, cmd, False])
+                    st.shell_cmds.append(_private_key(cmd[:300], resume))
+                    run_idx[tool_id] = len(st.shell_runs)
+                    st.shell_runs.append([ts, _private_key(cmd, resume), False])
         elif rec.get("type") == "user":
             if isinstance(content, str):
                 if not content.startswith("<"):
@@ -265,13 +293,23 @@ def parse_claude_transcript(path: Path) -> SessionStats:
                 text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
                 if len(text) > _BIG_RESULT_CHARS:
                     st.big_results += 1
-                ri = run_idx.get(str(block.get("tool_use_id") or ""))
+                tool_id = _private_key(str(block.get("tool_use_id") or ""), resume)
+                ri = run_idx.get(tool_id)
                 if ri is not None and _has_terser_marker(text):
                     st.shell_runs[ri][2] = True
                 if block.get("is_error"):
                     st.tool_errors += 1
-                    tool = tool_names.get(str(block.get("tool_use_id") or ""), "tool")
+                    tool = tool_names.get(tool_id, "tool")
                     st.errors.append(f"{tool}: {_short(text, 120)}")
+    st.request_usage = [*usage_no_id, *usage_by_id.values()]
+    st.turns = st.input_tokens = st.cache_read = st.cache_write = st.output_tokens = st.peak_context = 0
+    for _, _, inp, cr, cw, _, out in st.request_usage:
+        st.turns += 1
+        st.input_tokens += inp
+        st.cache_read += cr
+        st.cache_write += cw
+        st.output_tokens += out
+        st.peak_context = max(st.peak_context, inp + cr + cw)
     return st
 
 
@@ -326,15 +364,16 @@ def latest_antigravity_transcript(env: dict[str, str] | None = None) -> Path | N
     return best[1] if best is not None else None
 
 
-def parse_antigravity_transcript(path: Path) -> SessionStats:
+def parse_antigravity_transcript(path: Path, *, records=None, resume: dict | None = None) -> SessionStats:
     """Parse an Antigravity 2.0 `.system_generated/logs/transcript.jsonl` file."""
-    st = SessionStats(path=str(path), host="antigravity")
+    state = resume if resume is not None else {}
+    st = state.setdefault("stats", SessionStats(path=str(path), host="antigravity"))
     try:
         if path.parent.name == "logs" and path.parent.parent.name == ".system_generated":
             st.session_id = path.parents[2].name
     except IndexError:
         pass
-    for rec in _iter_jsonl(path):
+    for rec in _iter_jsonl(path) if records is None else records:
         ts = _ts(rec.get("created_at") or rec.get("timestamp"))
         if ts:
             st.started = st.started or ts
@@ -344,11 +383,13 @@ def parse_antigravity_transcript(path: Path) -> SessionStats:
             model = str(rec.get("model") or "")
             if model:
                 st.model = model
+            st.context_limit = int(rec.get("model_context_window") or rec.get("context_window_size") or st.context_limit)
             inp = int(rec.get("input_tokens") or 0)
             cr = int(rec.get("cache_read_tokens") or 0)
             cw = int(rec.get("cache_write_tokens") or 0)
             out = int(rec.get("output_tokens") or 0)
             if inp or cr or cw or out:
+                st.request_usage.append((model, ts, inp, cr, cw, 0, out))
                 st.turns += 1
                 st.input_tokens += inp
                 st.cache_read += cr
@@ -370,14 +411,14 @@ def parse_antigravity_transcript(path: Path) -> SessionStats:
                 fp = str(args.get("Path") or args.get("file_path") or args.get("path") or "")
                 has_range = bool(args.get("StartLine") or args.get("EndLine") or args.get("offset"))
                 if name in _READ_TOOLS and fp and not has_range:
-                    st.reads[fp] += 1
+                    st.reads[_private_key(fp, resume)] += 1
                 elif name in _EDIT_TOOLS and fp:
                     if fp not in st.edited:
                         st.edited.append(fp)
                 elif name in _SHELL_TOOLS:
                     cmd = str(args.get("CommandLine") or args.get("command") or "")
-                    st.shell_cmds.append(cmd[:300])
-                    st.shell_runs.append([ts, cmd, False])
+                    st.shell_cmds.append(_private_key(cmd[:300], resume))
+                    st.shell_runs.append([ts, _private_key(cmd, resume), False])
         elif rtype == "GENERIC":
             text = str(rec.get("content") or "")
             if len(text) > _BIG_RESULT_CHARS:
@@ -423,11 +464,13 @@ def _codex_output_text(out: Any) -> str:
     return text
 
 
-def parse_codex_rollout(path: Path) -> SessionStats:
-    st = SessionStats(path=str(path), host="codex")
-    last_total: dict[str, Any] = {}
-    run_idx: dict[str, int] = {}
-    for rec in _iter_jsonl(path):
+def parse_codex_rollout(path: Path, *, records=None, resume: dict | None = None) -> SessionStats:
+    state = resume if resume is not None else {}
+    st = state.setdefault("stats", SessionStats(path=str(path), host="codex"))
+    last_total = state.get("last_total", {})
+    run_idx = state.setdefault("run_idx", {})
+    categories = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
+    for rec in _iter_jsonl(path) if records is None else records:
         ts = _ts(rec.get("timestamp"))
         if ts:
             st.started = st.started or ts
@@ -437,13 +480,26 @@ def parse_codex_rollout(path: Path) -> SessionStats:
         if kind == "session_meta":
             st.session_id = str(payload.get("id") or "")
             st.cwd = str(payload.get("cwd") or "")
+            st.model = str(payload.get("model") or st.model)
+        elif kind == "turn_context":
+            st.model = str(payload.get("model") or st.model)
         elif kind == "event_msg" and payload.get("type") == "token_count":
             info = payload.get("info") or {}
             if isinstance(info, dict):
-                last_total = info.get("total_token_usage") or last_total
+                total = info.get("total_token_usage")
+                if isinstance(total, dict) and total:
+                    delta = [int(total.get(k) or 0) - int(last_total.get(k) or 0) for k in categories]
+                    if min(delta) < 0:
+                        st.request_usage.clear()
+                        delta = [int(total.get(k) or 0) for k in categories]
+                    if any(delta):
+                        inp, cr, cw, out = delta
+                        st.request_usage.append((st.model, ts, max(0, inp - cr - cw), cr, cw, 0, out))
+                        st.turns += 1
+                    last_total = total
                 last = info.get("last_token_usage") or {}
+                st.context_limit = int(info.get("model_context_window") or st.context_limit)
                 st.peak_context = max(st.peak_context, int(last.get("input_tokens") or 0))
-                st.turns += 1
         elif kind == "event_msg" and payload.get("type") == "user_message":
             st.prompts.append(_short(payload.get("message"), 200))
         elif kind == "response_item" and payload.get("type") in ("function_call", "custom_tool_call"):
@@ -455,19 +511,21 @@ def parse_codex_rollout(path: Path) -> SessionStats:
             cmd = args.get("command") if isinstance(args, dict) else None
             if cmd:
                 full = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-                st.shell_cmds.append(full[:300])
-                run_idx[str(payload.get("call_id") or "")] = len(st.shell_runs)
-                st.shell_runs.append([ts, full, False])
+                st.shell_cmds.append(_private_key(full[:300], resume))
+                run_idx[_private_key(str(payload.get("call_id") or ""), resume)] = len(st.shell_runs)
+                st.shell_runs.append([ts, _private_key(full, resume), False])
         elif kind == "response_item" and payload.get("type") in ("function_call_output", "custom_tool_call_output"):
             out = _codex_output_text(payload.get("output"))
             if len(out) > _BIG_RESULT_CHARS:
                 st.big_results += 1
-            ri = run_idx.get(str(payload.get("call_id") or ""))
+            ri = run_idx.get(_private_key(str(payload.get("call_id") or ""), resume))
             if ri is not None and _has_terser_marker(out):
                 st.shell_runs[ri][2] = True
     if last_total:
+        state["last_total"] = last_total
         cached = int(last_total.get("cached_input_tokens") or 0)
-        st.input_tokens = max(0, int(last_total.get("input_tokens") or 0) - cached)
+        st.cache_write = int(last_total.get("cache_write_input_tokens") or 0)
+        st.input_tokens = max(0, int(last_total.get("input_tokens") or 0) - cached - st.cache_write)
         st.cache_read = cached
         st.output_tokens = int(last_total.get("output_tokens") or 0)
     return st
@@ -528,8 +586,12 @@ _MODEL_PRICING: tuple[tuple[str, dict[str, float]], ...] = (
 
 
 def _model_pricing_defaults(model: str | None) -> dict[str, float]:
+    from runtime.model_catalog import api_rates
+
     m = (model or "").strip().lower()
     if m:
+        if exact := api_rates(m):
+            return exact
         if "flash" in m and "lite" not in m:
             return {"price_input_per_mtok": 0.30, "price_output_per_mtok": 2.50, "cache_read_mult": 0.10, "cache_write_mult": 0.0}
         for needle, rates in _MODEL_PRICING:
@@ -543,10 +605,11 @@ def pricing(
     *,
     price_in: float | None = None,
     model: str | None = None,
+    base: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Price model: model-aware defaults, then config.json overrides, then explicit ``--price-in``."""
     cfg = cfg if cfg is not None else load_config()
-    out = _model_pricing_defaults(model)
+    out = dict(base) if base is not None else _model_pricing_defaults(model)
     for k in out:
         try:
             if cfg.get(k) is not None:
@@ -568,15 +631,38 @@ def session_cost(st: SessionStats, price: dict[str, float]) -> float:
     )
 
 
+def hud_session_cost(st: SessionStats, cfg: dict[str, Any], fallback: dict[str, float] | None) -> float | None:
+    """Price each known request using its model, date, and context tier when available."""
+    from runtime.model_catalog import api_rates
+
+    if not st.request_usage:
+        return session_cost(st, fallback) if fallback is not None else None
+    total = 0.0
+    for model, ts, inp, cr, cw, cw1h, out in st.request_usage:
+        if not (inp or cr or cw or out):
+            continue
+        on = datetime.fromtimestamp(ts, timezone.utc).date() if ts else None
+        base = api_rates(model, on=on, context_tokens=inp + cr + cw)
+        if base is None and cfg.get("price_input_per_mtok") is None:
+            return None
+        rate = pricing(cfg, model=model, base=base)
+        pin = rate["price_input_per_mtok"]
+        long_mult = 2.0 if model.lower().startswith("claude-") else rate["cache_write_mult"]
+        total += pin * (inp + cr * rate["cache_read_mult"] + (cw - cw1h) * rate["cache_write_mult"] + cw1h * long_mult)
+        total += out * rate["price_output_per_mtok"]
+    return total / 1e6
+
+
 def saved_cost(saved_tokens: int, price: dict[str, float], resend_turns: float = DEFAULT_REREAD_TURNS) -> float:
     """Conservative value of tokens kept out of context.
 
     A kept-out token would have been written to the prompt cache once and re-read on
-    roughly ``resend_turns`` later turns, so it is valued at the cached rates rather
-    than the full input price.
+    roughly ``resend_turns`` later turns. Providers without a cache-write charge
+    still bill the first appearance as fresh input.
     """
     pin = price["price_input_per_mtok"] / 1e6
-    return saved_tokens * pin * (price["cache_write_mult"] + resend_turns * price["cache_read_mult"])
+    initial = price["cache_write_mult"] or 1.0
+    return saved_tokens * pin * (initial + resend_turns * price["cache_read_mult"])
 
 
 def _load_jsonl(name: str, since: float, env: dict[str, str] | None) -> list[dict[str, Any]]:
@@ -586,9 +672,13 @@ def _load_jsonl(name: str, since: float, env: dict[str, str] | None) -> list[dic
     return [r for r in _iter_jsonl(p) if float(r.get("ts") or 0) >= since]
 
 
-def funnel_retry_ratio(since: float, env: dict[str, str] | None = None) -> tuple[int, int]:
+def funnel_retry_ratio(since: float, env: dict[str, str] | None = None, *, session_id: str | None = None) -> tuple[int, int]:
+    from runtime.autopilot import belongs_to_session
+
     served = retried = 0
     for r in _load_jsonl("funnel.jsonl", since, env):
+        if session_id is not None and not belongs_to_session(r, session_id):
+            continue
         if r.get("ev") == "served":
             served += 1
         elif r.get("ev") == "retry":
@@ -597,11 +687,9 @@ def funnel_retry_ratio(since: float, env: dict[str, str] | None = None) -> tuple
 
 
 def context_window(st: SessionStats) -> int:
-    """Best-effort window: 1M for Gemini / [1m] models or when usage exceeded 200k."""
-    m = (st.model or "").lower()
-    if "[1m]" in m or "gemini" in m or st.peak_context > 200_000:
-        return 1_000_000
-    return 200_000
+    from runtime.model_catalog import window_for
+
+    return st.context_limit or window_for(st.model)
 
 
 def quality_grade(st: SessionStats | None, *, served: int = 0, retried: int = 0) -> tuple[str, int, list[str]]:

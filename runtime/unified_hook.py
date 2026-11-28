@@ -20,6 +20,7 @@ Fail-open contract: always exits 0, never corrupts stdout, never blocks the agen
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -137,14 +138,16 @@ def _detect_host(payload: dict[str, Any], env: dict[str, str], hint: str | None)
 
 
 _SUBAGENT_BRIEF_AG = (
-    "[Terser Subagent] Prefer `terser-index` (`order`/`route`, if available) or ranged reads (`StartLine`/`EndLine`); "
+    "[Terser Subagent] For repo tasks, start with `terser-index` (`order`/`route`, if available) or ranged reads (`StartLine`/`EndLine`); "
     "batch parallel reads; scope CLI output; return a concise summary with exact file paths and line spans; quote code verbatim only when the task asks for it."
 )
 _SUBAGENT_BRIEF_CC = (
-    "[Terser Subagent] Prefer `terser-index` (`order`/`route`, if available) or ranged reads (`offset`/`limit`); "
+    "[Terser Subagent] For repo tasks, start with `terser-index` (`order`/`route`, if available) or ranged reads (`offset`/`limit`); "
     "batch parallel reads; scope CLI output; return a concise summary with exact file paths and line spans; quote code verbatim only when the task asks for it."
 )
 _SKIP_AG_SUBAGENT_TYPES = frozenset({"browser", "image-generator"})
+_HEREDOC_RECOVERY = ("[Terser] Shell rejected a heredoc or here-string. Use the host's file-edit tool for literal "
+                     "content, or Terser `order` with `run_script` and pass the full script as `code`.")
 
 
 def _sanitize_sid_part(raw: str) -> str:
@@ -277,7 +280,7 @@ def _wrap_command_for_compression(
 
     Returns ``(rewritten_command_or_None, is_auto_approvable_readonly)``.
     """
-    if not cfg.get("bash_compress", True) or cfg.get("shadow"):
+    if not cfg.get("bash_compress", True) or cfg.get("shadow") or "\n" in command or "\r" in command:
         return None, False
 
     # Support safe `&&`-chained commands when every segment independently passes validation
@@ -320,7 +323,7 @@ def _wrap_command_for_compression(
         return None, False
 
     fast_bin = _PLUGIN_ROOT / "bin" / ("terser-fast.exe" if os.name == "nt" else "terser-fast")
-    safe_sid = "".join(c for c in (session_id or "") if c.isalnum() or c in "-_")[:64] if cfg.get("cmd_delta", True) else ""
+    safe_sid = "".join(c for c in (session_id or "") if c.isalnum() or c in "-_.")[:96]
 
     def _prefer_native_exec(toks: list[str]) -> bool:
         if not fast_bin.is_file() or not toks or has_user_filter:
@@ -367,7 +370,7 @@ def _wrap_command_for_compression(
                 + _ps_quote(py_console)
                 + " -E -s "
                 + _ps_quote(str(compressor))
-                + " "
+                + " --host antigravity "
                 + sid_prefix
                 + " ".join(_ps_quote(t) for t in tokens)
             )
@@ -394,7 +397,7 @@ def _wrap_command_for_compression(
                 shlex.quote(sys.executable)
                 + " -E -s "
                 + shlex.quote(str(compressor))
-                + " "
+                + " --host antigravity "
                 + sid_prefix
                 + " ".join(shlex.quote(t) for t in tokens)
             )
@@ -705,9 +708,12 @@ def handle_session_start(host: str, payload: dict[str, Any], cfg: dict[str, Any]
             pass
     if cfg.get("index_auto_init", True) and not cfg.get("shadow") and ws:
         try:
-            if index_bridge.spawn_auto_index(
-                ws, max_files=int(cfg.get("index_auto_init_max_files", 5000)), env=env
-            ):
+            _set_flag(sid, "index_refresh_checked", env, time.time())
+            known = index_bridge.workspace_index_summary(ws, env=env)
+            started_index = index_bridge.spawn_auto_index(
+                ws, max_files=int(cfg.get("index_auto_init_max_files", 5000)), env=env, refresh=True,
+            )
+            if not known and started_index:
                 _set_flag(sid, "auto_index_pending", env, ws)
                 extra_notices.append("indexing repo in background")
         except Exception:
@@ -771,6 +777,15 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
     """Antigravity PreInvocation / Claude & Codex UserPromptSubmit."""
     sid = _session_id(payload, host)
     ws = _workspace(payload, env)
+    # Shell edits, branch changes and other processes bypass individual edit hooks.
+    if (sid and cfg.get("index_auto_init", True) and not cfg.get("shadow")
+            and (host == "antigravity" or _has_flag(sid, "started_at", env))):
+        if time.time() - float(_get_flag(sid, "index_refresh_checked", env) or 0) >= 60:
+            _set_flag(sid, "index_refresh_checked", env, time.time())
+            known = index_bridge.workspace_index_summary(ws, env=env)
+            spawned = index_bridge.spawn_auto_index(ws, max_files=int(cfg.get("index_auto_init_max_files", 5000)), env=env, refresh=True)
+            if spawned and not known:
+                _set_flag(sid, "auto_index_pending", env, ws)
 
     if host == "antigravity":
         steps: list[dict[str, Any]] = []
@@ -778,6 +793,8 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
             inv_num = int(payload.get("invocationNum") or 0)
         except (TypeError, ValueError):
             inv_num = 0
+        if sid and not _get_flag(sid, "started_at", env):
+            _set_flag(sid, "started_at", env, time.time())
 
         # Fallback session brief on first invocation if SessionStart didn't inject
         if inv_num <= 1 and sid and not _has_flag(sid, "brief_sent", env):
@@ -792,6 +809,9 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
         nudge = loop_guard.pop_pending_nudge(sid, cfg=cfg, env=env)
         if nudge:
             steps.append(_ag_system_step(nudge))
+        if not cfg.get("shadow") and _has_flag(sid, "heredoc_recovery", env):
+            _set_flag(sid, "heredoc_recovery", env, False)
+            steps.append(_ag_system_step(_HEREDOC_RECOVERY))
 
         # Double-check any completed low-cost routed subagent replies (zero-token verification)
         if cfg.get("subagent_verify", True) and not cfg.get("shadow"):
@@ -812,13 +832,21 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
                     if idx:
                         _set_flag(sid, "auto_index_pending", env, False)
                         steps.append(_ag_system_step(
-                            f"[Terser] Code index `{idx['repo']}` is now ready; use `order`/`route` for symbol lookups."
+                            f"[Terser] Code index `{idx['repo']}` is now ready. Start repo work with `order(assemble_task_context)` or `search_symbols` using this repo ID."
                         ))
                 if inv_num <= 1 and cfg.get("intent_hints", True):
                     user_prompt = str(payload.get("lastUserInput") or "")
                     hint = _ap.intent_hint(user_prompt, host)
                     if hint:
                         steps.append(_ag_system_step(hint))
+                prompt = str(payload.get("lastUserInput") or "")
+                if "`" in prompt:
+                    fingerprint = hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()
+                    if fingerprint != _get_flag(sid, "index_prompt", env):
+                        anchor = index_bridge.task_index_hint(ws, prompt, env)
+                        if anchor:
+                            _set_flag(sid, "index_prompt", env, fingerprint)
+                            steps.append(_ag_system_step(anchor))
             except Exception:
                 pass
 
@@ -875,11 +903,20 @@ def _autopilot_prompt_context(
         idx = index_bridge.workspace_index_summary(pending_ws, env=env)
         if idx:
             _set_flag(sid, "auto_index_pending", env, False)
-            out.append(f"[Terser] Code index `{idx['repo']}` is now ready; use `order`/`route` for symbol lookups.")
+            out.append(f"[Terser] Code index `{idx['repo']}` is now ready. Start repo work with `order(assemble_task_context)` or `search_symbols` using this repo ID.")
+    if _has_flag(sid, "index_recall_pending", env):
+        _set_flag(sid, "index_recall_pending", env, False)
+        idx = index_bridge.workspace_index_summary(_workspace(payload, env), env=env)
+        if idx:
+            out.append(f"[Terser] Resume with the existing `{idx['repo']}` index. Use `order(assemble_task_context)` for relevant symbols and paths.")
     if cfg.get("intent_hints", True):
-        hint = autopilot.intent_hint(str(payload.get("prompt") or ""), host)
+        prompt = str(payload.get("prompt") or "")
+        hint = autopilot.intent_hint(prompt, host)
         if hint:
             out.append(hint)
+        anchor = index_bridge.task_index_hint(_workspace(payload, env), prompt, env)
+        if anchor:
+            out.append(anchor)
     if cfg.get("context_fill_nudges", True) and sid:
         fill = autopilot.context_fill(payload.get("transcript_path"), host)
         if fill is not None:
@@ -943,7 +980,7 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
                 "pattern": args.get("Query") or args.get("query") or "",
                 "path": args.get("SearchPath") or args.get("path") or ws,
             }
-            answer = index_bridge.try_answer_large_grep(grep_inp, ws, sid)
+            answer = index_bridge.try_answer_large_grep(grep_inp, ws, sid, env=env) if set(args) <= {"Query", "query", "SearchPath", "path"} else None
             if answer:
                 return {"decision": "deny", "reason": answer}
             return None
@@ -1088,7 +1125,7 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
 
     # 2. Large Grep -> answer directly from fresh AST index once
     if host != "codex" and tool_name == "Grep" and cfg.get("index_grep_answer", True) and not cfg.get("shadow"):
-        answer = index_bridge.try_answer_large_grep(tool_input, ws, sid)
+        answer = index_bridge.try_answer_large_grep(tool_input, ws, sid, env=env)
         if answer:
             return {
                 "hookSpecificOutput": {
@@ -1156,6 +1193,8 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
             ok, _why = sv.should_route(prompt, sub_type, str(tool_input.get("model") or ""), env)
             if ok:
                 model = str(cfg.get("subagent_cheap_model") or sv.CHEAP_MODELS["claude"])
+                if model not in sv.CLAUDE_SUBAGENT_MODELS:
+                    return None
                 updated = dict(tool_input, model=model)
                 effort = str(cfg.get("subagent_cheap_effort") or "").strip().lower()
                 if effort in sv.EFFORT_LEVELS and not tool_input.get("effort"):
@@ -1256,13 +1295,20 @@ def handle_post_tool_use(
         tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         tool_name = str(tc.get("name") or "")
         args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-        is_err = bool(str(payload.get("error") or "").strip())
+        ag_response = payload.get("response") or payload.get("result") or payload.get("toolResponse")
+        is_err = is_failure_event or codex_hooks.tool_failed({"error": payload.get("error"), "tool_response": ag_response, "tool_name": tool_name})
+        if is_err:
+            heredoc_failure = _log_failed_tool(host, sid, tool_name, args, ag_response, env, error=payload.get("error"))
+            if heredoc_failure and not cfg.get("shadow"):
+                _set_flag(sid, "heredoc_recovery", env)
 
         # Edit/Write -> seed read-cache after successful write/edit (or invalidate on error) + AST reindex + continuity
         ws = _workspace(payload, env)
         if tool_name in ("edit_file", "write_file", "replace_file_content", "multi_replace_file_content"):
             fp = str(args.get("Path") or args.get("TargetFile") or args.get("AbsolutePath") or args.get("path") or "")
             if fp:
+                if ws and not Path(fp).is_absolute():
+                    fp = str(Path(ws) / fp)
                 if tool_name == "write_file" and not is_err and not args.get("Append"):
                     written_ag = next(
                         (args[k] for k in ("CodeContent", "Content", "content") if isinstance(args.get(k), str)),
@@ -1289,7 +1335,7 @@ def handle_post_tool_use(
                     read_funnel.invalidate_on_edit(sid, fp, env=env)
                 if cfg.get("index_auto_reindex", True):
                     index_bridge.spawn_reindex_file(fp, env=env)
-                if ws and not cfg.get("shadow"):
+                if ws and not is_err and not cfg.get("shadow"):
                     from runtime import context_sandbox
 
                     context_sandbox.record_session_event(sid, ws, "edit", Path(fp).name, env=env)
@@ -1324,7 +1370,8 @@ def handle_post_tool_use(
     tool_name = str(payload.get("tool_name") or "")
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     tool_resp = payload.get("tool_response")
-    is_err = is_failure_event or (codex_hooks.tool_failed(payload) if host == "codex" else bool(payload.get("error")))
+    is_err = is_failure_event or codex_hooks.tool_failed(payload)
+    heredoc_failure = is_err and _log_failed_tool(host, sid, tool_name, tool_input, tool_resp, env, error=payload.get("error"))
 
     # 1. Edit/Write/apply_patch -> read-cache soft-deny reset + incremental AST auto-reindex
     if tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"):
@@ -1344,8 +1391,9 @@ def handle_post_tool_use(
                 if p and p not in edited_paths:
                     edited_paths.append(p)
         ws_cl = _workspace(payload, env)
+        resolved_edits = []
         for fp in edited_paths:
-            if host == "codex" and not Path(fp).is_absolute():
+            if ws_cl and not Path(fp).is_absolute():
                 fp = str(Path(ws_cl) / fp)
             if tool_name == "Write" and not is_err:
                 read_funnel.seed_after_write(
@@ -1375,14 +1423,18 @@ def handle_post_tool_use(
             else:
                 read_funnel.invalidate_on_edit(sid, fp, env=env)
             if cfg.get("index_auto_reindex", True):
-                index_bridge.spawn_reindex_file(fp, env=env)
-            if ws_cl and not cfg.get("shadow"):
+                resolved_edits.append(fp)
+            if ws_cl and not is_err and not cfg.get("shadow"):
                 from runtime import context_sandbox
 
                 context_sandbox.record_session_event(sid, ws_cl, "edit", Path(fp).name, env=env)
+        if resolved_edits:
+            index_bridge.spawn_reindex_files(resolved_edits, env=env)
 
     hso: dict[str, Any] = {}
     extra_context: list[str] = []
+    if heredoc_failure and not cfg.get("shadow"):
+        extra_context.append(_HEREDOC_RECOVERY)
 
     if is_err and not cfg.get("shadow") and cfg.get("health_check", True):
         from runtime import autopilot
@@ -1669,9 +1721,9 @@ def handle_stop(host: str, payload: dict[str, Any], cfg: dict[str, Any], env: di
         if host == "claude":
             from runtime import hud
 
-            if hud.is_active(env):  # the desktop status band already shows live savings
+            if hud.is_active(env, session_id=sid):  # the desktop status band already shows live savings
                 return {}
-        saved = autopilot.session_saved_tokens(float(started), env)
+        saved = autopilot.session_saved_tokens(sid, env)
         last = int(_get_flag(sid, "summary_shown", env) or 0)
         if autopilot.next_milestone(saved, last):
             _set_flag(sid, "summary_shown", env, saved)
@@ -1684,6 +1736,17 @@ def handle_stop(host: str, payload: dict[str, Any], cfg: dict[str, Any], env: di
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
+
+def _log_failed_tool(host: str, sid: str, tool: str, args: dict, response: Any, env: dict[str, str], *, error: Any = None) -> bool:
+    from runtime.tool_diagnostics import failure_kind, record_failure, shell_exit_code
+
+    kind = failure_kind(tool, args, error or response)
+    code = shell_exit_code(response)
+    if code is None:
+        code = shell_exit_code(error)
+    record_failure(host, sid, tool, kind, exit_code=code, env=env)
+    return kind == "heredoc_parse"
+
 
 def dispatch(
     event: str,
@@ -1715,16 +1778,22 @@ def dispatch(
         return handle_session_start(host, payload, cfg, env)
     if low in ("preinvocation", "userpromptsubmit"):
         return handle_pre_invocation(host, payload, cfg, env)
-    if low == "pretooluse":
-        return handle_pre_tool_use(host, payload, cfg, env)
-    if low == "posttooluse":
-        return handle_post_tool_use(host, payload, cfg, env, is_failure_event=False)
-    if low == "posttoolusefailure":
-        return handle_post_tool_use(host, payload, cfg, env, is_failure_event=True)
+    if low in ("pretooluse", "posttooluse", "posttoolusefailure"):
+        from runtime.config import savings_session
+
+        token = savings_session.set(_session_id(payload, host))
+        try:
+            if low == "pretooluse":
+                return handle_pre_tool_use(host, payload, cfg, env)
+            return handle_post_tool_use(host, payload, cfg, env, is_failure_event=low == "posttoolusefailure")
+        finally:
+            savings_session.reset(token)
     if host == "codex" and low == "postcompact":
         sid = _session_id(payload, host)
         codex_hooks.remove_refetch_state(sid, env)
         read_funnel.clear_session_cache(sid, env)
+        _set_flag(sid, "recall_pending", env, _RECALL_PROMPTS)
+        _set_flag(sid, "index_recall_pending", env)
         return {}
     if low in ("precompact", "postcompact", "cwdchanged"):
         return handle_pre_compact(host, payload, cfg, env)

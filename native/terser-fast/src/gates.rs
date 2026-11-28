@@ -318,7 +318,8 @@ fn prompt_may_have_intent(prompt: &str) -> bool {
     if p.trim_start().starts_with('/') {
         return false;
     }
-    p.contains("terse")
+    p.contains('`')
+        || p.contains("terse")
         || p.contains("omitted")
         || p.contains("truncated")
         || p.contains("elided")
@@ -334,6 +335,22 @@ fn autopilot_prompt_is_noop(sid: &str, payload: &Map<String, Value>, cfg: &Confi
         return true;
     }
     let flags = session_flags(sid);
+    if flag_set(&flags, "index_recall_pending") {
+        return false;
+    }
+    if !sid.is_empty()
+        && cfg.index_auto_init
+        && flag_set(&flags, "started_at")
+        && std::env::var("TERSER_AUTO_INDEX").as_deref() != Ok("0")
+    {
+        let checked = flags
+            .get("index_refresh_checked")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if now_secs() - checked >= 60.0 {
+            return false;
+        }
+    }
     if matches!(flags.get("auto_index_pending"), Some(Value::String(s)) if !s.is_empty()) {
         return false;
     }
@@ -401,22 +418,24 @@ pub fn stop_summary_is_noop(sid: &str, payload: &Map<String, Value>, cfg: &Confi
         return true;
     }
     let mut saved: u64 = 0;
+    let child_prefix = format!("{sid}--");
     // Read progressively (64 KB first, expanding to 1 MB only if the session spans >64 KB of logs).
-    for window in [64 * 1024_u64, 1024 * 1024_u64] {
+    for window in [64 * 1024_u64, 6 * 1024 * 1024_u64] {
         saved = 0;
         let lines = tail_lines(&savings_path, window);
-        let mut reached_start = false;
         for line in lines.iter().rev() {
             let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if rec.get("ts").and_then(Value::as_f64).unwrap_or(0.0) < started {
-                reached_start = true;
-                break;
+            if rec
+                .get("session_id")
+                .and_then(Value::as_str)
+                .is_some_and(|recorded| recorded == sid || recorded.starts_with(&child_prefix))
+            {
+                saved += as_u64(rec.get("saved_tok"));
             }
-            saved += as_u64(rec.get("saved_tok"));
         }
-        if reached_start || saved >= 5000 && (last == 0 || saved >= 2 * last) {
+        if saved >= 5000 && (last == 0 || saved >= 2 * last) {
             break;
         }
         if fs::metadata(&savings_path).map(|m| m.len()).unwrap_or(0) <= window {

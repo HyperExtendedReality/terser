@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod codex_exec;
 mod compress;
 mod config;
 mod difflib;
@@ -22,8 +23,8 @@ use std::process::{Command, Stdio};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STDIN_MAX_BYTES: usize = 5 * 1024 * 1024;
 const EXIT_DELEGATE: i32 = 2;
-const SUBAGENT_BRIEF_AG: &str = "[Terser Subagent] Prefer `terser-index` (`order`/`route`, if available) or ranged reads (`StartLine`/`EndLine`); batch parallel reads; scope CLI output; return a concise summary with exact file paths and line spans; quote code verbatim only when the task asks for it.";
-const SUBAGENT_BRIEF_CC: &str = "[Terser Subagent] Prefer `terser-index` (`order`/`route`, if available) or ranged reads (`offset`/`limit`); batch parallel reads; scope CLI output; return a concise summary with exact file paths and line spans; quote code verbatim only when the task asks for it.";
+const SUBAGENT_BRIEF_AG: &str = "[Terser Subagent] For repo tasks, start with `terser-index` (`order`/`route`, if available) or ranged reads (`StartLine`/`EndLine`); batch parallel reads; scope CLI output; return a concise summary with exact file paths and line spans; quote code verbatim only when the task asks for it.";
+const SUBAGENT_BRIEF_CC: &str = "[Terser Subagent] For repo tasks, start with `terser-index` (`order`/`route`, if available) or ranged reads (`offset`/`limit`); batch parallel reads; scope CLI output; return a concise summary with exact file paths and line spans; quote code verbatim only when the task asks for it.";
 
 struct Args {
     host: Option<String>,
@@ -495,7 +496,10 @@ fn handle_pre_tool_use(host: &str, payload: &Map<String, Value>, cfg: &Config) -
                             let mut overwrite = Map::new();
                             overwrite.insert("Prompt".into(), Value::String(updated));
                             if cfg.subagent_model_routing
-                                && matches!(type_name.as_str(), "research" | "explore" | "general-purpose" | "")
+                                && matches!(
+                                    type_name.as_str(),
+                                    "research" | "explore" | "general-purpose" | ""
+                                )
                                 && matches!(req_model.as_str(), "" | "inherit")
                             {
                                 return DispatchResult::Delegate;
@@ -650,6 +654,28 @@ fn handle_post_tool_use(
     is_failure_event: bool,
 ) -> DispatchResult {
     let sid = session_id(payload, host);
+    let failed_result = |value: &Value| {
+        ["exit_code", "returncode"].iter().any(|key| {
+            value
+                .get(*key)
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+        }) || value.get("isError").and_then(Value::as_bool) == Some(true)
+            || value.get("success").and_then(Value::as_bool) == Some(false)
+            || value
+                .get("error")
+                .is_some_and(|error| !error.is_null() && error.as_str() != Some(""))
+    };
+    if is_failure_event
+        || payload
+            .get("error")
+            .is_some_and(|error| !error.is_null() && error.as_str() != Some(""))
+        || ["tool_response", "response", "result", "toolResponse"]
+            .iter()
+            .any(|key| payload.get(*key).is_some_and(failed_result))
+    {
+        return DispatchResult::Delegate;
+    }
 
     if host == "antigravity" {
         let empty = Map::new();
@@ -753,7 +779,8 @@ fn handle_post_tool_use(
     if matches!(host, "claude" | "codex") && !cfg.shadow {
         if is_shell_tool(tool_name)
             && cfg.bash_compress
-            && gates::command_filters_present(&gates::workspace(payload))
+            && (!cfg.enhanced_compression
+                || gates::command_filters_present(&gates::workspace(payload)))
         {
             return DispatchResult::Delegate;
         }
@@ -773,7 +800,7 @@ fn handle_post_tool_use(
                         if let Some(crushed) = compress::crush_json_lossless(s) {
                             return Ok(Some(crushed));
                         }
-                        // Delegate NDJSON, >80-item arrays, or complex nested envelopes to Python SmartCrusher.
+                        // Formats outside the exact native folding subset use Python SmartCrusher.
                         return Err(());
                     }
                     if s.len() > 16384 {
@@ -810,11 +837,12 @@ fn handle_post_tool_use(
                     let mut updated_obj = obj.clone();
                     let mut changed = false;
                     if stdout_s.len() > 300 {
-                        let mut comp = stdout_json
-                            .unwrap_or_else(|| compress::compress_output_with_ws(stdout_s, cmd, ws_opt));
+                        let mut comp = stdout_json.unwrap_or_else(|| {
+                            compress::compress_output_with_ws(stdout_s, cmd, ws_opt)
+                        });
                         let comp_len_before_delta = comp.len();
                         let mut delta_used = false;
-                        if is_delta_eligible_cmd(cmd) {
+                        if cfg.cmd_delta && is_delta_eligible_cmd(cmd) {
                             let (delta_out, applied) =
                                 apply_native_cmd_delta(&sid, cmd, &comp, rc, host);
                             comp = delta_out;
@@ -837,8 +865,9 @@ fn handle_post_tool_use(
                         }
                     }
                     if stderr_s.len() > 300 {
-                        let comp_err = stderr_json
-                            .unwrap_or_else(|| compress::compress_output_with_ws(stderr_s, cmd, ws_opt));
+                        let comp_err = stderr_json.unwrap_or_else(|| {
+                            compress::compress_output_with_ws(stderr_s, cmd, ws_opt)
+                        });
                         if comp_err.len() < (stderr_s.len() * 95) / 100
                             && stderr_s.len().saturating_sub(comp_err.len()) >= 40
                         {
@@ -1312,16 +1341,17 @@ fn is_delta_eligible_cmd(cmd: &str) -> bool {
     if toks.is_empty() {
         return false;
     }
-    let (head, rest) =
-        if matches!(toks[0], "python" | "python3") && toks.len() >= 3 && toks[1] == "-m" {
-            (toks[2], &toks[3..])
-        } else if toks[0] == "uv" && toks.len() >= 3 && toks[1] == "run" {
-            (toks[2], &toks[3..])
-        } else if toks[0] == "npx" && toks.len() >= 2 {
-            (toks[1], &toks[2..])
-        } else {
-            (toks[0], &toks[1..])
-        };
+    let (head, rest) = if toks.len() >= 3
+        && matches!(
+            (toks[0], toks[1]),
+            ("python" | "python3", "-m") | ("uv", "run")
+        ) {
+        (toks[2], &toks[3..])
+    } else if toks[0] == "npx" && toks.len() >= 2 {
+        (toks[1], &toks[2..])
+    } else {
+        (toks[0], &toks[1..])
+    };
     let sub = rest.first().copied().unwrap_or("");
     let sub2 = rest.get(1).copied().unwrap_or("");
     matches!(
@@ -1399,7 +1429,7 @@ fn archive_raw_sidecar(raw: &str) -> Option<(String, String)> {
         let mut kept: Vec<(f64, std::path::PathBuf)> = Vec::new();
         for entry in rd.flatten() {
             let p = entry.path();
-            if !p.is_file() {
+            if p.extension().and_then(|ext| ext.to_str()) != Some("txt") || !p.is_file() {
                 continue;
             }
             let mtime = entry
@@ -1425,7 +1455,14 @@ fn archive_raw_sidecar(raw: &str) -> Option<(String, String)> {
     }
     let path = dir.join(format!("{id}.txt"));
     if !path.is_file() {
-        fs::write(&path, safe.as_bytes()).ok()?;
+        let temp = dir.join(format!(".{id}.{}.tmp", std::process::id()));
+        let stored = fs::write(&temp, safe.as_bytes()).and_then(|()| fs::rename(&temp, &path));
+        if stored.is_err() {
+            let _ = fs::remove_file(temp);
+            if !path.is_file() {
+                return None;
+            }
+        }
     }
     Some((id, path.to_string_lossy().into_owned()))
 }
@@ -1434,6 +1471,7 @@ fn run_exec_mode(raw_args: &[String]) -> i32 {
     // Syntax: terser-fast exec [--host <h>] [--sid <sid>] -- <prog> [args...]
     let mut host = "antigravity".to_string();
     let mut sid = String::new();
+    let mut explicit_sid = false;
     let mut idx = 0;
     while idx < raw_args.len() {
         if raw_args[idx] == "--" {
@@ -1447,49 +1485,33 @@ fn run_exec_mode(raw_args: &[String]) -> i32 {
         }
         if raw_args[idx] == "--sid" && idx + 1 < raw_args.len() {
             sid = raw_args[idx + 1].clone();
+            explicit_sid = true;
             idx += 2;
             continue;
         }
         break;
     }
     if idx >= raw_args.len() {
+        if host == "codex" {
+            let _ = writeln!(
+                io::stderr(),
+                "Usage: terse exec [--sid <session-id>] -- <program> [args...]"
+            );
+        }
         return 2;
     }
     let prog = &raw_args[idx];
     let prog_args = &raw_args[idx + 1..];
+    config::set_savings_session(sid.clone());
     if host == "codex" {
-        if let (Some(hook), Some((python, prefix))) = (resolve_hook_script(None), find_python_bin())
-        {
-            let script = std::path::Path::new(&hook).with_file_name("output_compressor.py");
-            if script.is_file() {
-                let mut wrapper = Command::new(python);
-                wrapper
-                    .args(prefix)
-                    .args(["-E", "-s", "-X", "utf8"])
-                    .arg(script);
-                wrapper.arg("--codex-exec");
-                if !sid.is_empty() {
-                    wrapper.args(["--sid", &sid]);
-                }
-                if let Ok(status) = wrapper.arg("--").args(&raw_args[idx..]).status() {
-                    return status.code().unwrap_or(1);
-                }
-            }
-        }
-        // Native-only installs can still run the original argv without filtering.
-        return match Command::new(prog).args(prog_args).status() {
-            Ok(status) => status.code().unwrap_or(1),
-            Err(err) => {
-                let _ = writeln!(io::stderr(), "{prog}: {err}");
-                if err.kind() == io::ErrorKind::NotFound {
-                    127
-                } else {
-                    126
-                }
-            }
-        };
+        let argv = raw_args[idx..]
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        return codex_exec::run(&argv, explicit_sid.then_some(&sid));
     }
     let cmd_str = raw_args[idx..].join(" ");
+    let use_delta = !sid.is_empty() && load_config().cmd_delta;
 
     let mut cmd = Command::new(prog);
     cmd.args(prog_args);
@@ -1533,14 +1555,15 @@ fn run_exec_mode(raw_args: &[String]) -> i32 {
             };
             let cap = compress::window_limit(&cmd_str, 16384);
             if served.len() > cap {
-                let raw_arch = archive_raw_sidecar(&stdout_str);
-                served = compress::error_pinned_window(&served, cap);
-                if let Some((aid, _rp)) = raw_arch {
+                if let Some((aid, _rp)) = archive_raw_sidecar(&stdout_str) {
+                    served = compress::error_pinned_window(&served, cap);
                     served.push_str(&archived_hint(&aid));
+                } else {
+                    served = stdout_str.to_string();
                 }
             }
             let mut delta_used = false;
-            if !sid.is_empty() {
+            if use_delta {
                 let (delta_out, applied) =
                     apply_native_cmd_delta(&sid, &cmd_str, &served, code, &host);
                 served = delta_out;
@@ -1568,13 +1591,14 @@ fn run_exec_mode(raw_args: &[String]) -> i32 {
             let cleaned_err = compress::dedup_compiler_notes(&cleaned_err);
             let cleaned_err = compress::apply_stream_filters(&cleaned_err, &cmd_str);
             let cleaned_err = compress::elide_workspace_paths(&cleaned_err, ws_opt);
-            let mut served_err = if cleaned_err.len() < (stderr_str.len() * 90) / 100 {
+            let served_err = if cleaned_err.len() < (stderr_str.len() * 90) / 100 {
                 cleaned_err
             } else {
                 stderr_str.into_owned()
             };
             if served_err.len() > 16384 {
-                served_err = compress::error_pinned_window(&served_err, 16384);
+                let _ = io::stderr().write_all(&output.stderr);
+                return code;
             }
             let _ = io::stderr().write_all(served_err.as_bytes());
             if !served_err.ends_with('\n') {
@@ -1601,13 +1625,14 @@ fn run_exec_mode(raw_args: &[String]) -> i32 {
         }
         let cap = compress::window_limit(&cmd_str, 12000);
         if compressed.len() > cap {
-            let raw_arch = archive_raw_sidecar(&stdout_str);
-            compressed = compress::error_pinned_window(&compressed, cap);
-            if let Some((aid, _rp)) = raw_arch {
+            if let Some((aid, _rp)) = archive_raw_sidecar(&stdout_str) {
+                compressed = compress::error_pinned_window(&compressed, cap);
                 compressed.push_str(&archived_hint(&aid));
+            } else {
+                compressed = stdout_str.to_string();
             }
         }
-        if !sid.is_empty() {
+        if use_delta {
             let (delta_out, _applied) =
                 apply_native_cmd_delta(&sid, &cmd_str, &compressed, 0, &host);
             compressed = delta_out;
@@ -1659,8 +1684,22 @@ fn run_compress_mode(raw_args: &[String]) -> i32 {
 }
 
 fn main() {
+    let os_args = env::args_os().skip(1).collect::<Vec<_>>();
+    match os_args.as_slice() {
+        [mode, exec, args @ ..] if mode == "--codex-cli" && exec == "exec" => {
+            std::process::exit(codex_exec::run_cli(args));
+        }
+        [exec, flag, host, args @ ..] if exec == "exec" && flag == "--host" && host == "codex" => {
+            std::process::exit(codex_exec::run_cli(args));
+        }
+        _ => {}
+    }
     let all_args: Vec<String> = env::args().skip(1).collect();
     if let Some(first) = all_args.first().map(String::as_str) {
+        if first == "--codex-exec-protocol" {
+            println!("1");
+            return;
+        }
         if first == "--codex-hook-protocol" {
             println!("1");
             return;
@@ -1691,6 +1730,9 @@ fn main() {
     if !cfg.enabled {
         return;
     }
+    if std::str::from_utf8(&raw_stdin).is_ok_and(compress::has_reserved_number_key) {
+        std::process::exit(delegate_to_python(&args, &raw_stdin, &cfg));
+    }
 
     // Fast-path only handles PreToolUse, PostToolUse, PostToolUseFailure, SubagentStart, SubagentStop
     if !matches!(
@@ -1716,8 +1758,17 @@ fn main() {
     };
 
     let host = detect_host(&payload, args.host.as_deref());
-    // Keep stateful Codex decisions in the Python adapter.
+    config::set_savings_session(session_id(&payload, &host));
+    // Codex observes the original result. Fast paths only return hook metadata.
     if host == "codex" {
+        if args.event == "PostToolUse" {
+            if let DispatchResult::Done(output) = codex_post_fast_path(&payload, &cfg) {
+                if let Some(value) = output {
+                    println!("{value}");
+                }
+                return;
+            }
+        }
         if args.event == "PreToolUse" {
             let tool = payload
                 .get("tool_name")
@@ -1771,6 +1822,119 @@ fn main() {
             std::process::exit(delegate_to_python(&args, &raw_stdin, &cfg));
         }
     }
+}
+
+fn codex_post_fast_path(payload: &Map<String, Value>, cfg: &Config) -> DispatchResult {
+    let tool = payload
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let empty = |value: Option<&Value>| {
+        matches!(value, None | Some(Value::Null | Value::Bool(false)))
+            || value.and_then(Value::as_str) == Some("")
+            || value.and_then(Value::as_i64) == Some(0)
+    };
+    if !empty(payload.get("error")) {
+        return DispatchResult::Delegate;
+    }
+    let response = payload.get("tool_response").and_then(Value::as_object);
+    if response.is_some_and(|response| {
+        !empty(response.get("error"))
+            || !empty(response.get("isError"))
+            || response.get("success").and_then(Value::as_bool) == Some(false)
+            || ["exit_code", "returncode"].iter().any(|key| {
+                !empty(response.get(*key))
+                    && response.get(*key).and_then(Value::as_str) != Some("0")
+            })
+    }) {
+        return DispatchResult::Delegate;
+    }
+    if matches!(
+        tool,
+        "update_plan" | "request_user_input" | "list_mcp_resources" | "list_mcp_resource_templates"
+    ) {
+        return DispatchResult::Done(None);
+    }
+    // Use the shared loop state for eligible successful results. Failures, refetch
+    // verification, and input shapes without identical signatures go to the adapter.
+    if response.is_none() || !payload.get("session_id").is_some_and(Value::is_string) {
+        return DispatchResult::Delegate;
+    }
+    let Some(input) = payload.get("tool_input").and_then(Value::as_object) else {
+        return DispatchResult::Delegate;
+    };
+    if tool.starts_with("mcp__") && tool.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        let explicit_reuse = input
+            .get("args")
+            .and_then(|args| args.get("reuse_visible_result"))
+            == Some(&Value::Bool(true));
+        if !cfg.shadow && cfg.mcp_refetch_guard && (cfg.codex_mcp_refetch_guard || explicit_reuse) {
+            return DispatchResult::Delegate;
+        }
+        if input
+            .iter()
+            .all(|(key, value)| plain_json_string(key) && plain_json_value(value))
+        {
+            return codex_loop_result(payload, tool, input, cfg);
+        }
+    }
+    if !matches!(
+        tool,
+        "Bash" | "PowerShell" | "shell" | "exec_command" | "run_command"
+    ) {
+        return DispatchResult::Delegate;
+    }
+    let Some(command) = input.get("command").and_then(Value::as_str) else {
+        return DispatchResult::Delegate;
+    };
+    let lower = command.to_ascii_lowercase();
+    if input.contains_key("CommandLine")
+        || command.trim().is_empty()
+        || !command
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" _-./:\\".contains(&byte))
+        || ["sed", "perl", "patch", "tee", "apply"]
+            .iter()
+            .any(|word| lower.contains(word))
+    {
+        return DispatchResult::Delegate;
+    }
+    codex_loop_result(payload, tool, input, cfg)
+}
+
+fn plain_json_string(value: &str) -> bool {
+    value.bytes().all(|b| (b' '..=b'~').contains(&b))
+}
+
+fn plain_json_value(value: &Value) -> bool {
+    match value {
+        Value::String(string) => plain_json_string(string),
+        Value::Number(number) => {
+            number.as_i64().is_some_and(|n| n != 0)
+                || number.as_u64().is_some_and(|n| n != 0)
+                || number == &serde_json::Number::from(0)
+        }
+        Value::Array(items) => items.iter().all(plain_json_value),
+        Value::Object(items) => items
+            .iter()
+            .all(|(key, value)| plain_json_string(key) && plain_json_value(value)),
+        _ => true,
+    }
+}
+
+fn codex_loop_result(
+    payload: &Map<String, Value>,
+    tool: &str,
+    input: &Map<String, Value>,
+    cfg: &Config,
+) -> DispatchResult {
+    let sid = session_id(payload, "codex");
+    let output = loop_guard::record_tool_event(&sid, tool, input, false, cfg).map(|nudge| {
+        json!({
+            "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": nudge}
+        })
+    });
+    DispatchResult::Done(output)
 }
 
 #[cfg(test)]

@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="586" viewBox="0 0 1000 586" role="img" aria-labelledby="title desc">
+  <title id="title">Token savings by workload</title>
+  <desc id="desc">Unchanged file re-read: 98.9%; Git lockfile diff: 98.1%; Small-edit delta: 97.4%; SmartCrusher JSON: 97.4%; MCP tool schemas: 95.9%; Documentation outline: 94.2%; Cargo build log: 92.4%; Archive search: 91.9%; Columnar JSON folding: 88.3%; Code outline: 80.8%; Repeated pytest run: 75.8%</desc>
+  <defs>
+    <radialGradient id="background" cx="100%" cy="0%" r="112%">
+      <stop stop-color="#163c48"/><stop offset=".64" stop-color="#101b2b"/><stop offset="1" stop-color="#0a101c"/>
+    </radialGradient>
+    <linearGradient id="teal">
+      <stop stop-color="#12b8ae"/><stop offset="1" stop-color="#8bffe8"/>
+    </linearGradient>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r=".8" fill="#8cd9e5" opacity=".16"/>
+    </pattern>
+  </defs>
+  <rect x=".5" y=".5" width="999" height="585" rx="24" fill="url(#background)" stroke="#355469"/>
+  <rect x="1" y="1" width="998" height="584" rx="23" fill="url(#dots)"/>
+  <g fill="#eafaff" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+    <text x="42" y="63" font-size="32" font-weight="700">Token savings by workload</text>
+    <line x1="369" y1="124" x2="369" y2="557" stroke="#335368"/>
+    <text x="369" y="106" text-anchor="middle" fill="#a8c7d6" font-size="16">0%</text>
+    <line x1="495.25" y1="124" x2="495.25" y2="557" stroke="#335368"/>
+    <text x="495.25" y="106" text-anchor="middle" fill="#a8c7d6" font-size="16">25%</text>
+    <line x1="621.5" y1="124" x2="621.5" y2="557" stroke="#335368"/>
+    <text x="621.5" y="106" text-anchor="middle" fill="#a8c7d6" font-size="16">50%</text>
+    <line x1="747.75" y1="124" x2="747.75" y2="557" stroke="#335368"/>
+    <text x="747.75" y="106" text-anchor="middle" fill="#a8c7d6" font-size="16">75%</text>
+    <line x1="874" y1="124" x2="874" y2="557" stroke="#335368"/>
+    <text x="874" y="106" text-anchor="middle" fill="#a8c7d6" font-size="16">100%</text>
+    <text x="42" y="153" font-size="20">Unchanged file re-read</text>
+    <rect x="369" y="139" width="499.67" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="153" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">98.9%</text>
+    <text x="42" y="191" font-size="20">Git lockfile diff</text>
+    <rect x="369" y="177" width="495.57" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="191" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">98.1%</text>
+    <text x="42" y="229" font-size="20">Small-edit delta</text>
+    <rect x="369" y="215" width="491.97" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="229" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">97.4%</text>
+    <text x="42" y="267" font-size="20">SmartCrusher JSON</text>
+    <rect x="369" y="253" width="491.62" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="267" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">97.4%</text>
+    <text x="42" y="305" font-size="20">MCP tool schemas</text>
+    <rect x="369" y="291" width="484.45" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="305" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">95.9%</text>
+    <text x="42" y="343" font-size="20">Documentation outline</text>
+    <rect x="369" y="329" width="475.77" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="343" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">94.2%</text>
+    <text x="42" y="381" font-size="20">Cargo build log</text>
+    <rect x="369" y="367" width="466.59" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="381" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">92.4%</text>
+    <text x="42" y="419" font-size="20">Archive search</text>
+    <rect x="369" y="405" width="463.91" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="419" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">91.9%</text>
+    <text x="42" y="457" font-size="20">Columnar JSON folding</text>
+    <rect x="369" y="443" width="445.88" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="457" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">88.3%</text>
+    <text x="42" y="495" font-size="20">Code outline</text>
+    <rect x="369" y="481" width="408.01" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="495" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">80.8%</text>
+    <text x="42" y="533" font-size="20">Repeated pytest run</text>
+    <rect x="369" y="519" width="383.00" height="16" rx="4" fill="url(#teal)"/>
+    <text x="956" y="533" text-anchor="end" fill="#a5ffec" font-size="20" font-weight="700">75.8%</text>
+  </g>
+</svg>

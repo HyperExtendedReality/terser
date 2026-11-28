@@ -171,12 +171,17 @@ def _archive_full_output(raw_text: str, command: str = "", env: dict[str, str] |
         except OSError:
             pass
         from runtime import context_sandbox
+        from runtime.config import _mkstemp
 
-        safe_text = context_sandbox.redact_text(raw_text, is_command=False)
-        safe_cmd = context_sandbox.redact_text(command, is_command=True) if command else ""
-        aid = hashlib.sha256(f"{now}:{safe_cmd}:{len(safe_text)}".encode("utf-8")).hexdigest()[:10]
-        header = f"# command: {safe_cmd}\n# bytes: {len(safe_text)}\n\n" if safe_cmd else ""
-        (adir / f"{aid}.txt").write_text(header + safe_text, encoding="utf-8", errors="replace")
+        safe = context_sandbox.redact_text(raw_text, is_command=False).encode("utf-8", errors="replace")
+        aid = hashlib.sha256(safe).hexdigest()[:12]
+        fd, temporary = _mkstemp(prefix=".archive.", suffix=".tmp", dir=str(adir))
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(safe)
+            os.replace(temporary, adir / f"{aid}.txt")
+        finally:
+            Path(temporary).unlink(missing_ok=True)
         return aid
     except OSError:
         return None
@@ -189,29 +194,9 @@ def read_archived_output(
     end_line: int | None = None,
     env: dict[str, str] | None = None,
 ) -> str | None:
-    if not re.match(r"^[0-9a-f]{6,32}$", str(archive_id or "")):
-        return None
-    try:
-        from runtime import context_sandbox
+    from runtime import context_sandbox
 
-        hit = context_sandbox.expand_output(archive_id, start_line=start_line, end_line=end_line, env=env)
-        if hit is not None:
-            return hit
-    except Exception:
-        pass
-    p = state_home(env) / "archive" / f"{archive_id}.txt"
-    try:
-        if not p.is_file():
-            return None
-        text = p.read_text(encoding="utf-8", errors="replace")
-        if start_line is None and end_line is None:
-            return text
-        lines = text.splitlines()
-        s = max(0, (start_line - 1) if start_line else 0)
-        e = min(len(lines), end_line) if end_line else len(lines)
-        return "\n".join(f"L{idx}: {ln}" for idx, ln in enumerate(lines[s:e], start=s + 1))
-    except OSError:
-        return None
+    return context_sandbox.expand_output(archive_id, start_line=start_line, end_line=end_line, env=env)
 
 
 # Specialized stream noise filters (strip zero-signal build/install chatter, keep 100% of errors/summaries)
@@ -678,7 +663,9 @@ def fold_base64_blobs(
         return text, None
 
     aid = _archive_full_output(text, command=command or "base64_output", env=env)
-    arch_tag = f" archive:{aid}" if aid else ""
+    if not aid:
+        return text, None
+    arch_tag = f" archive:{aid}"
 
     def _repl(m: re.Match[str]) -> str:
         blob = m.group(0)
@@ -1016,8 +1003,9 @@ def compress_output(
         if pruned is not None:
             if lossy_aid is None:
                 lossy_aid = _archive_full_output(text, command=command, env=env)
-            hint = f"\n[terser: lossy JSON view (nulls, empties, trace ids, long strings cut); original: {_retrieval_hint(lossy_aid)}]" if lossy_aid else ""
-            cur = pruned + hint
+            if lossy_aid:
+                hint = f"\n[terser: lossy JSON view (nulls, empties, trace ids, long strings cut); original: {_retrieval_hint(lossy_aid)}]"
+                cur = pruned + hint
 
     # Stage 2: lockfile diff elision + framework stack folding + compiler note dedup + base64 + web/table compaction + filters
     archive_id: str | None = lossy_aid
@@ -1071,14 +1059,14 @@ def compress_output(
     if not lossless_only and len(cur) > window:
         if archive_id is None:
             archive_id = _archive_full_output(text, command=command, env=env)
-        cur = _error_pinned_window(cur, max_chars=window, archive_id=archive_id)
+        cur = _error_pinned_window(cur, max_chars=window, archive_id=archive_id) if archive_id else text
 
     # Post-compression invariant check: if critical error/diff-hunk lines were lost, fall back safely.
     if not lossless_only and not _verify_signal_preserved(text, cur, returncode=returncode):
         if archive_id is None and len(text) > window:
             archive_id = _archive_full_output(text, command=command, env=env)
         safe_base = strip_ansi_and_progress(text) if enhanced else text
-        cur = _error_pinned_window(safe_base, max_chars=window, archive_id=archive_id) if len(safe_base) > window else safe_base
+        cur = _error_pinned_window(safe_base, max_chars=window, archive_id=archive_id) if archive_id and len(safe_base) > window else safe_base
 
     if len(cur) < raw_len:
         record_savings(
@@ -1110,12 +1098,6 @@ def _recheck_safe_argv(argv: list[str]) -> bool:
 def run_codex_exec(args: list[str]) -> int:
     """Run an explicit, non-interactive argv command with recoverable stdout deltas."""
     import subprocess
-    from runtime import cmd_delta
-    from runtime.config import load_config
-
-    from runtime import context_sandbox
-
-    context_sandbox.set_hint_host("codex")
     session_id = os.environ.get("TERSER_SESSION_ID") or os.environ.get("CODEX_THREAD_ID", "")
     if len(args) >= 2 and args[0] == "--sid":
         session_id = args[1]
@@ -1131,8 +1113,20 @@ def run_codex_exec(args: list[str]) -> int:
         return 127 if isinstance(exc, FileNotFoundError) else 126
 
     stdout = proc.stdout
+    if session_id and proc.returncode == 0 and not proc.stderr:
+        stdout = _codex_delta_stdout(session_id, argv, stdout)
+    sys.stdout.buffer.write(stdout)
+    sys.stderr.buffer.write(proc.stderr)
+    return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+
+
+def _codex_delta_stdout(session_id: str, argv: list[str], stdout: bytes) -> bytes:
+    from runtime import cmd_delta, context_sandbox
+    from runtime.config import load_config
+
+    context_sandbox.set_hint_host("codex")
     cfg = load_config()
-    if session_id and proc.returncode == 0 and not proc.stderr and cfg.get("enabled") and not cfg.get("shadow") and cfg.get("bash_compress") and cfg.get("cmd_delta"):
+    if cfg.get("enabled") and not cfg.get("shadow") and cfg.get("bash_compress") and cfg.get("cmd_delta"):
         try:
             compact, used = cmd_delta.apply_command_delta(
                 session_id, shlex.join(argv), stdout.decode("utf-8"), host="codex", argv=tuple(argv),
@@ -1141,9 +1135,7 @@ def run_codex_exec(args: list[str]) -> int:
                 stdout = (compact + "\n").encode("utf-8")
         except (UnicodeError, OSError, ValueError):
             pass
-    sys.stdout.buffer.write(stdout)
-    sys.stderr.buffer.write(proc.stderr)
-    return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+    return stdout
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1151,11 +1143,18 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["--codex-exec"]:
         return run_codex_exec(args[1:])
+    if len(args) >= 4 and args[0] == "--codex-delta" and args[2] == "--":
+        sys.stdout.buffer.write(_codex_delta_stdout(args[1], args[3:], sys.stdin.buffer.read()))
+        return 0
     # This wrapper only runs when a Terser hook rewrote an agent's shell command,
     # so retrieval hints should target the agent's MCP tools, not the shell CLI.
     from runtime import context_sandbox
+    from runtime.config import load_config, savings_session
 
-    context_sandbox.set_hint_host(os.environ.get("TERSER_HOST") or "agent")
+    host = os.environ.get("TERSER_HOST") or "cli"
+    if len(args) >= 2 and args[0] == "--host":
+        host, args = args[1], args[2:]
+    context_sandbox.set_hint_host(host if host != "cli" else "agent")
     session_id = os.environ.get("TERSER_SESSION_ID", "")
     if len(args) >= 3 and args[0] == "--sid" and args[2] == "--":
         session_id = args[1]
@@ -1188,21 +1187,31 @@ def main(argv: list[str] | None = None) -> int:
 
     stdout = proc.stdout or ""
     stderr = proc.stderr or ""
-    host = os.environ.get("TERSER_HOST", "cli")
+    token = savings_session.set(session_id)
+    try:
+        _write_wrapped_output(stdout, stderr, cmd_str, proc.returncode, host, session_id,
+                              use_delta=bool(session_id) and load_config().get("cmd_delta", True))
+    finally:
+        savings_session.reset(token)
+    return int(proc.returncode)
+
+
+def _write_wrapped_output(stdout: str, stderr: str, command: str, returncode: int, host: str,
+                          session_id: str, *, use_delta: bool) -> None:
     if stdout:
         comp_out, _ = compress_output(
             stdout,
-            command=cmd_str,
-            returncode=int(proc.returncode),
+            command=command,
+            returncode=returncode,
             stderr=stderr,
             host=host,
         )
-        if session_id:
+        if use_delta:
             try:
                 from runtime import cmd_delta
 
                 comp_out, _ = cmd_delta.apply_command_delta(
-                    session_id, cmd_str, comp_out, returncode=int(proc.returncode), host=host
+                    session_id, command, comp_out, returncode=returncode, host=host
                 )
             except Exception:
                 pass
@@ -1211,12 +1220,11 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write("\n")
         sys.stdout.flush()
     if stderr:
-        comp_err, _ = compress_output(stderr, command=cmd_str, max_chars=6000, host=os.environ.get("TERSER_HOST", "cli"))
+        comp_err, _ = compress_output(stderr, command=command, max_chars=6000, host=host)
         sys.stderr.write(comp_err)
         if not comp_err.endswith("\n"):
             sys.stderr.write("\n")
         sys.stderr.flush()
-    return int(proc.returncode)
 
 
 if __name__ == "__main__":

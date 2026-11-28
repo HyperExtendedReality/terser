@@ -134,6 +134,52 @@ class CodexOptimizationTests(unittest.TestCase):
         self.assertIn("src/worker.py:47: detail" * 800, response)
         self.assertIn("original warning", response)
 
+    def test_native_exec_keeps_argument_boundaries_and_binary_output(self):
+        native = ROOT / "bin" / ("terser-fast.exe" if os.name == "nt" else "terser-fast")
+        if not native.is_file():
+            self.skipTest("native executable is unavailable")
+        probe = subprocess.run([str(native), "--codex-exec-protocol"], input=b"", capture_output=True, timeout=5)
+        if probe.stdout.strip() != b"1":
+            self.skipTest("native executable predates the Codex exec path")
+        program = (
+            "import sys; assert not sys.stdin.read(); "
+            "sys.stdout.buffer.write(repr(sys.argv[1:]).encode()+bytes([255])); "
+            "sys.stderr.write('exact failure'); sys.exit(23)"
+        )
+        argv = [sys.executable, "-c", program, "argument with spaces", *map(str, range(12))]
+        expected = self._call(ROOT / "runtime/cli.py", "exec", "--", *argv)
+        actual = subprocess.run([str(native), "exec", "--host", "codex", "--", *argv],
+                                env=self.env, cwd=self.repo, capture_output=True, timeout=10)
+        self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                         (expected.returncode, expected.stdout, expected.stderr))
+
+    def test_native_codex_success_preserves_loop_guard_streak(self):
+        native = ROOT / "bin" / ("terser-fast.exe" if os.name == "nt" else "terser-fast")
+        if not native.is_file():
+            self.skipTest("native executable is unavailable")
+        hook = ROOT / "runtime/unified_hook.py"
+        payload = {"session_id": "repeat", "cwd": str(self.repo), "tool_name": "Bash",
+                   "tool_input": {"command": "cargo test"},
+                   "tool_response": {"stdout": "test passed", "stderr": "", "exit_code": 0}}
+        flags = ["--host", "codex", "--event", "PostToolUse"]
+        mcp = dict(payload, session_id="repeat-mcp", tool_name="mcp__plugin_terser_terser-index__search_symbols",
+                   tool_input={"query": "quote\" backslash\\", "limit": 4},
+                   tool_response={"content": [{"type": "text", "text": "matches"}]})
+        for event in (payload, mcp):
+            with self.subTest(tool=event["tool_name"]):
+                answers = []
+                for i, argv in enumerate(([sys.executable, str(hook)],
+                                          [str(native), "--python", sys.executable, "--script", str(hook)])):
+                    env = dict(self.env, TERSER_HOME=str(self.root / f"state-{i}"))
+                    sequence = []
+                    for _ in range(3):
+                        result = subprocess.run([*argv, *flags], input=json.dumps(event).encode(),
+                                                capture_output=True, env=env, timeout=10, check=True)
+                        sequence.append(json.loads(result.stdout or b"{}"))
+                    answers.append(sequence)
+                self.assertEqual(answers[1], answers[0])
+                self.assertIn("ran 3x identically", answers[0][-1]["hookSpecificOutput"]["additionalContext"])
+
     def test_filtered_exec_keeps_large_output_when_intent_has_no_matches(self):
         program = "import sys; assert not sys.stdin.read(); print('original stdout evidence' * 300)"
         result = index_mcp.dispatch_action("execute_filtered", {

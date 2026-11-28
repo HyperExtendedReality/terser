@@ -48,7 +48,7 @@ pub fn strip_ansi_and_progress(text: &str) -> String {
                     continue;
                 }
                 _ => {
-                    i += 2;
+                    i += 1 + text[i + 1..].chars().next().unwrap().len_utf8();
                     continue;
                 }
             }
@@ -327,12 +327,10 @@ pub fn apply_stream_filters(text: &str, command: &str) -> String {
     joined
 }
 
-fn normalize_for_dedup(line: &str) -> String {
-    // Strip digits so timestamped/numbered identical log lines collapse cleanly
+fn dedup_bytes(line: &str) -> impl Iterator<Item = u8> + '_ {
     line.trim()
-        .chars()
-        .map(|c| if c.is_ascii_digit() { '#' } else { c })
-        .collect()
+        .bytes()
+        .map(|byte| if byte.is_ascii_digit() { b'#' } else { byte })
 }
 
 pub fn collapse_duplicate_lines(text: &str, min_run: usize) -> String {
@@ -340,14 +338,17 @@ pub fn collapse_duplicate_lines(text: &str, min_run: usize) -> String {
     if lines.len() < min_run {
         return text.to_string();
     }
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(text.len());
     let mut i = 0;
     let n = lines.len();
 
     while i < n {
         let line = lines[i];
         if is_signal_line(line) {
-            out.push(line.to_string());
+            out.push_str(line);
+            out.push('\n');
             i += 1;
             continue;
         }
@@ -356,25 +357,29 @@ pub fn collapse_duplicate_lines(text: &str, min_run: usize) -> String {
             while j < n && lines[j].trim().is_empty() {
                 j += 1;
             }
-            out.push(String::new());
+            out.push('\n');
             i = j;
             continue;
         }
-        let norm = normalize_for_dedup(line);
         let mut j = i + 1;
-        while j < n && !is_signal_line(lines[j]) && normalize_for_dedup(lines[j]) == norm {
+        while j < n && dedup_bytes(lines[j]).eq(dedup_bytes(line)) && !is_signal_line(lines[j]) {
             j += 1;
         }
         let run_len = j - i;
         if run_len >= min_run {
-            out.push(line.to_string());
-            out.push(format!("  [... repeated {}x more ...]", run_len - 1));
+            out.push_str(line);
+            out.push('\n');
+            let _ = writeln!(out, "  [... repeated {}x more ...]", run_len - 1);
         } else {
-            out.extend(lines[i..j].iter().map(|l| l.to_string()));
+            for line in &lines[i..j] {
+                out.push_str(line);
+                out.push('\n');
+            }
         }
         i = j;
     }
-    out.join("\n")
+    out.pop();
+    out
 }
 
 pub fn dedup_compiler_notes(text: &str) -> String {
@@ -747,7 +752,7 @@ pub fn compress_output(text: &str, command: &str) -> String {
     compress_output_with_ws(text, command, None)
 }
 
-/// Lossless native JSON minification & columnar folding for payloads <= 64 KB.
+/// Lossless native JSON/NDJSON minification & columnar folding for payloads <= 64 KB.
 /// Factors `_const` (identical across all rows), `_seq` (arithmetic integer step),
 /// and `_prefix` (common string prefix >= 10 chars across all rows).
 /// Returns `None` when not valid JSON or when savings are negligible.
@@ -758,11 +763,31 @@ pub fn crush_json_lossless(text: &str) -> Option<String> {
     if stripped.len() < 500 || stripped.len() > 65536 {
         return None;
     }
+    if has_reserved_number_key(stripped) {
+        return None;
+    }
     let first = stripped.as_bytes()[0];
     if first != b'{' && first != b'[' {
         return None;
     }
-    let val: Value = serde_json::from_str(stripped).ok()?;
+    let (mut value, ndjson): (Value, bool) = match serde_json::from_str(stripped) {
+        Ok(value) => (value, false),
+        Err(_) if first == b'{' => {
+            let mut rows = Vec::new();
+            for line in stripped
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                if rows.len() == 80 || !line.starts_with('{') || !line.ends_with('}') {
+                    return None;
+                }
+                rows.push(serde_json::from_str::<Value>(line).ok()?);
+            }
+            (Value::Array(rows), true)
+        }
+        Err(_) => return None,
+    };
 
     fn common_prefix(strings: &[&str]) -> Option<String> {
         let first = *strings.first()?;
@@ -802,32 +827,15 @@ pub fn crush_json_lossless(text: &str) -> Option<String> {
         for it in items {
             objs.push(it.as_object()?);
         }
-        let mut keys: Vec<String> = Vec::new();
-        for obj in &objs {
-            for k in obj.keys() {
-                if !keys.contains(k) {
-                    keys.push(k.clone());
-                }
-            }
-        }
-        if keys.is_empty() {
+        let fields = objs[0];
+        if fields.is_empty() || objs.iter().any(|obj| !obj.keys().eq(fields.keys())) {
             return None;
         }
         let mut consts = Map::new();
         let mut var_keys: Vec<String> = Vec::new();
-        for k in &keys {
-            let first = objs[0].get(k).unwrap_or(&Value::Null);
-            if objs.iter().all(|o| o.get(k).unwrap_or(&Value::Null) == first) {
-                let is_empty = match first {
-                    Value::Null => true,
-                    Value::String(s) => s.is_empty(),
-                    Value::Array(a) => a.is_empty(),
-                    Value::Object(m) => m.is_empty(),
-                    _ => false,
-                };
-                if !is_empty {
-                    consts.insert(k.clone(), first.clone());
-                }
+        for (k, first) in fields {
+            if objs.iter().all(|obj| obj.get(k) == Some(first)) {
+                consts.insert(k.clone(), first.clone());
             } else {
                 var_keys.push(k.clone());
             }
@@ -844,8 +852,14 @@ pub fn crush_json_lossless(text: &str) -> Option<String> {
                     None => return true,
                 }
             }
-            let step = ints[1] - ints[0];
-            if step != 0 && ints.windows(2).all(|w| w[1] - w[0] == step) {
+            let Some(step) = ints[1].checked_sub(ints[0]) else {
+                return true;
+            };
+            if step != 0
+                && ints
+                    .windows(2)
+                    .all(|w| w[1].checked_sub(w[0]) == Some(step))
+            {
                 let mut m = Map::new();
                 m.insert("start".into(), Value::from(ints[0]));
                 m.insert("step".into(), Value::from(step));
@@ -916,33 +930,58 @@ pub fn crush_json_lossless(text: &str) -> Option<String> {
         "items", "results", "data", "entries", "records", "files", "issues", "nodes", "events",
         "hits",
     ];
-    let mut folded_any = false;
-    let transformed = match &val {
-        Value::Array(arr) => {
-            if let Some(f) = fold_array(arr) {
-                folded_any = true;
-                f
+    fn fold_envelope(map: &mut Map<String, Value>, depth: usize, remaining: &mut usize) {
+        for key in ENVELOPE_KEYS {
+            if *remaining == 0 {
+                return;
+            }
+            if let Some(entry @ Value::Array(_)) = map.get_mut(*key) {
+                if let Some(folded) = entry.as_array().and_then(|rows| fold_array(rows)) {
+                    *entry = folded;
+                    *remaining -= 1;
+                }
+            }
+        }
+        if depth > 0 {
+            for (key, entry) in map {
+                // Columnar objects created in this pass contain their own `rows`, not input envelopes.
+                if entry.get("_format").and_then(Value::as_str) == Some("columnar")
+                    && ENVELOPE_KEYS.contains(&key.as_str())
+                {
+                    continue;
+                }
+                if let Value::Object(child) = entry {
+                    fold_envelope(child, depth - 1, remaining);
+                }
+            }
+        }
+    }
+
+    let folded_any = match &mut value {
+        Value::Array(rows) => {
+            if let Some(mut folded) = fold_array(rows) {
+                if ndjson {
+                    folded
+                        .as_object_mut()?
+                        .insert("_source".into(), Value::String("ndjson".into()));
+                }
+                value = folded;
+                true
+            } else if ndjson {
+                return None;
             } else {
-                val.clone()
+                false
             }
         }
         Value::Object(map) => {
-            let mut out = map.clone();
-            for ek in ENVELOPE_KEYS {
-                if let Some(Value::Array(arr)) = map.get(*ek) {
-                    if let Some(f) = fold_array(arr) {
-                        out.insert((*ek).to_string(), f);
-                        folded_any = true;
-                        break;
-                    }
-                }
-            }
-            Value::Object(out)
+            let mut remaining = 4;
+            fold_envelope(map, 5, &mut remaining);
+            remaining < 4
         }
         _ => return None,
     };
 
-    let encoded = serde_json::to_string(&transformed).ok()?;
+    let encoded = serde_json::to_string(&value).ok()?;
     let threshold_pct = if folded_any { 85 } else { 95 };
     if encoded.len() < (stripped.len() * threshold_pct) / 100
         && stripped.len().saturating_sub(encoded.len()) >= 40
@@ -952,9 +991,34 @@ pub fn crush_json_lossless(text: &str) -> Option<String> {
     None
 }
 
+pub fn has_reserved_number_key(text: &str) -> bool {
+    // With arbitrary_precision enabled, serde_json's Value visitor interprets
+    // this key as an internal number token, even in a real input object.
+    text.contains("$serde_json::private::Number")
+        || text.contains("\\u0024")
+        || (text.contains("\"$") && text.contains("\\u"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_objects_with_a_reserved_number_key() {
+        for key in [
+            r"$serde_json::private::Number",
+            r"$\u0073erde_json::private::Number",
+            r"\u0024serde_json::private::Number",
+        ] {
+            let input = format!(
+                r#"{{"items":[{}{{"{key}":"123","keep":true}}]}}"#,
+                " ".repeat(550)
+            );
+            assert!(has_reserved_number_key(&input));
+            assert!(crush_json_lossless(&input).is_none());
+        }
+        assert!(!has_reserved_number_key(r#"{"currency":"$100"}"#));
+    }
 
     #[test]
     fn scoped_reads_are_detected() {
@@ -1066,5 +1130,60 @@ mod tests {
             parsed["_prefix"]["url"],
             "https://api.example.com/v2/repositories/item-"
         );
+    }
+
+    #[test]
+    fn json_keeps_explicit_empty_fields_and_large_numbers() {
+        let row =
+            r#"{"empty":"", "missing_value":null, "wide_integer":123456789012345678901234567890}"#;
+        let input = format!("[\n{}\n]", [row; 12].join(",\n"));
+        let output = crush_json_lossless(&input).expect("constant columns should fold");
+        let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            value["_const"],
+            serde_json::from_str::<serde_json::Value>(row).unwrap()
+        );
+
+        let mixed = format!("[\n{},{}\n]", [row; 8].join(",\n"), " ".repeat(500) + "{}");
+        let minified = crush_json_lossless(&mixed).expect("pretty JSON should minify");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&minified).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&mixed).unwrap()
+        );
+    }
+
+    #[test]
+    fn unrecognized_escape_before_unicode_is_safe() {
+        assert_eq!(
+            strip_ansi_and_progress("before\x1b\u{00e9}after"),
+            "beforeafter"
+        );
+    }
+
+    #[test]
+    fn folds_complete_ndjson_and_nested_envelopes() {
+        let rows: Vec<_> = (0..12)
+            .map(|n| format!(r#"{{"id":{n},"kind":"common long message field","optional":null}}"#,))
+            .collect();
+        let ndjson = crush_json_lossless(&rows.join("\n")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
+        assert_eq!(value["_source"], "ndjson");
+        assert_eq!(value["rows"].as_array().unwrap().len(), rows.len());
+        assert!(value["_const"].get("optional").unwrap().is_null());
+
+        let nested = format!(
+            r#"{{"data":{{"queries":{{"nodes":[{}]}}}},"errors":[]}}"#,
+            rows.join(",")
+        );
+        let output = crush_json_lossless(&nested).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            value["data"]["queries"]["nodes"]["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            rows.len()
+        );
+        assert_eq!(value["errors"], serde_json::json!([]));
     }
 }

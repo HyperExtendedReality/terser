@@ -98,6 +98,21 @@ def _native_bin_path(plugin_dir: Path) -> Path:
     return plugin_dir / "bin" / _native_bin_name()
 
 
+def _mark_native_exec(binary: Path) -> None:
+    marker = binary.with_name(binary.name + ".codex-exec-v1")
+    try:
+        probe = subprocess.run([str(binary), "--codex-exec-protocol"], input=b"", capture_output=True, timeout=3)
+        if probe.returncode == 0 and probe.stdout.strip() == b"1":
+            marker.touch()
+            return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 # (os family, normalized arch) -> release asset. Must match .github/workflows/release.yml.
 _RELEASE_ASSETS = {
     ("linux", "x86_64"): "terser-fast-linux-x86_64",
@@ -212,12 +227,15 @@ def ensure_native(*, force_rebuild: bool = False) -> Path | None:
     """Ensure bin/terser-fast is ready: reuse existing -> build with cargo -> download release -> Python fallback."""
     existing = _native_bin_path(PLUGIN_ROOT)
     if existing.is_file() and not force_rebuild:
+        _mark_native_exec(existing)
         return existing
     built = build_native()
     if built:
+        _mark_native_exec(built)
         return built
     downloaded = _download_native()
     if downloaded:
+        _mark_native_exec(downloaded)
         return downloaded
     print("[Native] Rust hot-path unavailable (no cargo / offline) — using pure-Python fallback.")
     return None
@@ -487,8 +505,10 @@ def build_codex_marketplace(target: Path, *, use_native: bool = True) -> Path:
     if use_native and _supports_codex_hooks(native):
         staged.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(native, staged)
+        _mark_native_exec(staged)
     else:
         staged.unlink(missing_ok=True)
+        staged.with_name(staged.name + ".codex-exec-v1").unlink(missing_ok=True)
 
     market = target / ".agents" / "plugins" / "marketplace.json"
     market.parent.mkdir(parents=True, exist_ok=True)

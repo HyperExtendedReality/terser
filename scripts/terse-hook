@@ -15,7 +15,7 @@ if [ "${1:-}" = "--host" ] && [ "${2:-}" = "codex" ]; then
     IFS= read -r TERSER_PYTHON < "$PLUGIN_ROOT/runtime/codex-python.txt"
   fi
   case "${4:-}" in
-    PreToolUse|SubagentStart) ;;
+    PreToolUse|PostToolUse|SubagentStart) ;;
     *) FAST_BIN="" ;;
   esac
 fi

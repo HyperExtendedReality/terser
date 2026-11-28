@@ -191,16 +191,16 @@ def _conversation_db_path(
     return None
 
 
-def live_context_fill(
+def live_context(
     conversation_id: str,
     transcript_path: str = "",
     env: dict[str, str] | None = None,
-) -> float | None:
-    """Return latest context-window fill fraction (0.0..1.0) from Antigravity's conversation DB."""
+) -> dict | None:
+    """Return the latest usable context sample from Antigravity's conversation DB."""
     db = _conversation_db_path(conversation_id, transcript_path, env)
     if db is None:
         return None
-    uri = f"file:{db.as_posix()}?mode=ro"
+    uri = f"{db.resolve().as_uri()}?mode=ro"
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=0.25)
@@ -210,7 +210,7 @@ def live_context_fill(
                 continue
             rec = decode_gen_metadata(bytes(blob))
             if rec and isinstance(rec.get("context_fill"), float):
-                return rec["context_fill"]
+                return rec
     except (sqlite3.Error, OSError):
         return None
     finally:
@@ -220,3 +220,8 @@ def live_context_fill(
             except Exception:
                 pass
     return None
+
+
+def live_context_fill(conversation_id: str, transcript_path: str = "", env: dict[str, str] | None = None) -> float | None:
+    rec = live_context(conversation_id, transcript_path, env)
+    return rec["context_fill"] if rec else None

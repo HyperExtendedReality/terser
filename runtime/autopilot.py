@@ -165,8 +165,26 @@ def _tail_lines(path: Path, max_bytes: int = _TAIL_BYTES) -> list[str]:
 
 
 def _claude_window(model: str) -> int:
-    m = (model or "").lower()
-    return 1_000_000 if "[1m]" in m else 200_000
+    from runtime.model_catalog import window_for
+
+    return window_for(model)
+
+
+def status_context(payload: dict) -> tuple[float | None, int | None]:
+    """Prefer Claude Code's reported window and input-only context percentage."""
+    context = payload.get("context_window")
+    if not isinstance(context, dict):
+        return None, None
+    window = context.get("context_window_size")
+    window = window if isinstance(window, int) and window > 0 else None
+    percentage = context.get("used_percentage")
+    if isinstance(percentage, (float, int)) and 0 <= percentage <= 100:
+        return percentage / 100, window
+    usage = context.get("current_usage")
+    if window and isinstance(usage, dict):
+        used = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        return min(1.0, used / window), window
+    return None, window
 
 
 def context_fill(transcript_path: str | None, host: str) -> float | None:
@@ -206,7 +224,7 @@ def context_fill(transcript_path: str | None, host: str) -> float | None:
             used = sum(int(rec.get(k) or 0) for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens"))
             if used > 0:
                 m = str(rec.get("model") or "").lower()
-                window = 1_000_000 if ("gemini" in m or "[1m]" in m or used > 200_000) else 200_000
+                window = int(rec.get("model_context_window") or rec.get("context_window_size") or _claude_window(m))
                 return min(1.0, used / window)
             continue
         # Codex rollout: {"type":"event_msg","payload":{"type":"token_count","info":{...}}}
@@ -233,7 +251,8 @@ def context_fill(transcript_path: str | None, host: str) -> float | None:
             for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
         )
         if used > 0:
-            return min(1.0, used / _claude_window(str(msg.get("model") or "")))
+            window = int(rec.get("context_window_size") or _claude_window(str(msg.get("model") or "")))
+            return min(1.0, used / window)
     return None
 
 
@@ -251,26 +270,40 @@ FILL_85 = (
 # Session savings summary
 # ---------------------------------------------------------------------------
 
-def session_saved_tokens(since_ts: float, env: dict[str, str] | None = None) -> int:
-    log = state_home(env) / "savings.jsonl"
-    if not log.is_file():
-        return 0
+def normalize_savings_row(row: dict) -> dict | None:
     try:
-        lines = _tail_lines(log, max_bytes=1024 * 1024)
+        row["ts"] = float(row.get("ts") or 0)
+        row["saved_tok"] = int(row.get("saved_tok") or 0)
+        row["raw_tok"] = int(row.get("raw_tok") or 0)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return row
+
+
+def savings_rows(env: dict[str, str] | None = None):
+    """Stream retained events, tolerating interrupted writes and legacy rows."""
+    try:
+        with (state_home(env) / "savings.jsonl").open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    if isinstance(row, dict) and (row := normalize_savings_row(row)) is not None:
+                        yield row
+                except (ValueError, TypeError, OverflowError):
+                    continue
     except OSError:
+        return
+
+
+def session_saved_tokens(session_id: str, env: dict[str, str] | None = None) -> int:
+    if not session_id:
         return 0
-    total = 0
-    for line in reversed(lines):
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        if float(rec.get("ts") or 0.0) < since_ts:
-            break
-        total += int(rec.get("saved_tok") or 0)
-    return total
+    return sum(row["saved_tok"] for row in savings_rows(env) if belongs_to_session(row, session_id))
+
+
+def belongs_to_session(row: dict, session_id: str) -> bool:
+    recorded = row.get("session_id")
+    return bool(session_id) and isinstance(recorded, str) and (recorded == session_id or recorded.startswith(session_id + "--"))
 
 
 def next_milestone(saved: int, last_shown: int, *, floor: int = 5000) -> bool:

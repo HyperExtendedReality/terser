@@ -346,7 +346,7 @@ def apply_form_repair(
     """
     if not cfg.get("form_repair", True) or cfg.get("shadow"):
         return command, False
-    if not command or not command.strip() or not cwd:
+    if not command or not command.strip() or not cwd or "\n" in command or "\r" in command:
         return command, False
     try:
         ensure_vendor_paths()

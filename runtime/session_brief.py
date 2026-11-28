@@ -142,10 +142,10 @@ def build_session_brief(
     idx = workspace_index_summary(workspace, env)
     if idx:
         surface = cfg.get("index_surface", "counter")
-        hint = "use `order`/`route`" if surface == "counter" else "use `search_symbols`/`get_symbol_source`"
+        hint = "start repo work with `order(assemble_task_context)` or `search_symbols`" if surface == "counter" else "start repo work with `search_symbols`/`get_symbol_source`"
         # Prompt-cache stable: avoid volatile symbol counts in model context
         index_status = f"Code index: `{idx['repo']}` ready"
-        index_line = index_status + "."
+        index_line = f"{index_status} - {hint}. Reuse it on follow-ups."
         if host != "codex":
             sections.append(f"{index_status} — {hint}.")
             notice_parts.append(f"code index ready ({idx['symbols']} symbols)")

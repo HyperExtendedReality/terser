@@ -85,7 +85,7 @@ def _serve(text: str, *, label: str, intent: str, limit: int, env: dict[str, str
     return served, stats.get("archive_id"), False
 
 
-def _interpreter(language: str) -> list[str] | None:
+def _interpreter(language: str, env: dict[str, str] | None = None) -> list[str] | None:
     lang = language.lower()
     if lang in ("python", "py"):
         return [sys.executable, "-I", "-X", "utf8"]
@@ -93,12 +93,31 @@ def _interpreter(language: str) -> list[str] | None:
         exe = shutil.which("node")
         return [exe] if exe else None
     if lang in ("bash", "sh", "shell"):
-        exe = shutil.which("bash") or shutil.which("sh")
-        return [exe] if exe else None
+        e = os.environ if env is None else env
+        configured = e.get("TERSER_BASH", "").strip()
+        if configured and configured != "bash":
+            exe = shutil.which(configured, path=e.get("PATH"))
+            return [exe] if exe else None
+        return _bash_interpreter("bash" if configured == "bash" else lang, e)
     if lang in ("powershell", "pwsh", "ps1"):
         exe = shutil.which("pwsh") or shutil.which("powershell")
         return [exe, "-NoProfile", "-NonInteractive", "-File"] if exe else None
     return None
+
+
+def _bash_interpreter(lang: str, env: dict[str, str]) -> list[str] | None:
+    """Resolve Bash (or the host's POSIX sh for an explicit sh script)."""
+    name = "sh" if lang == "sh" else "bash"
+    exe = shutil.which(name, path=env.get("PATH"))
+    options = [] if lang == "sh" else ["--noprofile", "--norc"]
+    if os.name == "nt" and (not exe or Path(exe).parent.name.lower() in {"system32", "windowsapps"}):
+        for key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            if base := env.get(key):
+                git = Path(base) / ("Programs/Git" if key == "LOCALAPPDATA" else "Git") / "bin" / f"{name}.exe"
+                if git.is_file():
+                    return [str(git), *options]
+        return None
+    return [exe, *options] if exe else None
 
 
 _EXT = {"python": ".py", "py": ".py", "node": ".js", "javascript": ".js", "js": ".js",
@@ -132,7 +151,8 @@ t._finish()
 
 
 def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
-    from runtime.config import no_window_kwargs, record_savings, state_home
+    from runtime.config import no_window_kwargs, record_savings, state_home, telemetry_session_id
+    from runtime.tool_diagnostics import failure_kind, record_failure
 
     if not _enabled(env):
         return {"error": "Code Mode is off (`terse config set code_mode=true` to enable)."}
@@ -142,8 +162,12 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
     if len(code) > _MAX_CODE_CHARS:
         return {"error": f"Script is over {_MAX_CODE_CHARS} characters."}
     language = str(args.get("language") or "python").strip().lower()
-    interp = _interpreter(language)
+    child_env = dict(os.environ if env is None else env)
+    host = child_env.get("TERSER_CLIENT_ID", "mcp")
+    sid = telemetry_session_id(child_env, host=host)
+    interp = _interpreter(language, child_env)
     if interp is None:
+        record_failure(host, sid, "run_script", "interpreter_missing", env=env)
         return {"error": f"No interpreter found for `{language}` (python, node, bash, powershell)."}
     root, slug = _root_for(args, env)
     if not root.is_dir():
@@ -157,13 +181,15 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
     work.mkdir(parents=True, exist_ok=True)
     try:
         script = work / f"script{_EXT.get(language, '.txt')}"
-        script.write_text(code, encoding="utf-8")
-        if interp[0] == sys.executable:
+        # The tool contract uses LF scripts. Windows text-mode writes corrupt Bash heredoc delimiters.
+        if language in ("bash", "sh", "shell"):
+            code = code.replace("\r\n", "\n")
+        script.write_bytes(code.encode("utf-8"))
+        if language in ("python", "py"):
             boot = _PY_BOOTSTRAP.format(plugin=str(_PLUGIN_ROOT), root=str(root), apply=apply, repo=slug, script=str(script))
             argv = [*interp, "-c", boot]
         else:
             argv = [*interp, str(script)]
-        child_env = dict(os.environ if env is None else env)
         child_env.update({"PYTHONIOENCODING": "utf-8", "TERSER_CODE_MODE_ROOT": str(root)})
         try:
             proc = subprocess.run(
@@ -171,9 +197,12 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
                 encoding="utf-8", errors="replace", timeout=timeout, env=child_env, **no_window_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
+            record_failure(host, sid, "run_script", "timeout", env=env)
             out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            return {"error": f"Script timed out after {timeout}s; nothing written.", "stdout": out[-4000:]}
+            err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            return {"error": f"Script timed out after {timeout}s.", "stdout": out[-4000:], "stderr": err[-4000:]}
         except OSError as exc:
+            record_failure(host, sid, "run_script", "spawn_error", env=env)
             return {"error": f"Failed to start {argv[0]}: {exc}"}
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -191,6 +220,8 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
     if proc.returncode != 0:
         from runtime import context_sandbox
 
+        kind = failure_kind("bash" if language in ("sh", "shell") else language, {"command": code}, stderr)
+        record_failure(host, sid, "run_script", kind, exit_code=proc.returncode, env=env)
         both = stdout + ("\n--- stderr ---\n" + stderr if stderr else "")
         if len(both) > _FAIL_MAX_CHARS:
             aid = context_sandbox.store_output(both, command=label, env=env)

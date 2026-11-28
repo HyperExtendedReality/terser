@@ -2,8 +2,8 @@
 """Terser status line for Claude Code (``statusLine`` setting, also shown in the desktop app).
 
 Reads the status-line JSON Claude Code sends on stdin and prints one line, e.g.
-``Terser ▸ saved 48.2k this session · ctx 41%``. Cheap by design: it reads only the
-session flag file, the tail of ``savings.jsonl`` and the tail of the transcript.
+``Terser ▸ saved 48.2k this session · ctx 41%``. Reads the retained savings ledger
+and falls back to the transcript tail when the host has no context telemetry.
 
 Enable with ``python scripts/install.py --statusline`` or by hand in
 ``~/.claude/settings.json``::
@@ -22,22 +22,8 @@ _THIS = Path(__file__).resolve()
 if str(_THIS.parents[1]) not in sys.path:
     sys.path.insert(0, str(_THIS.parents[1]))
 
-from runtime.config import state_home  # noqa: E402
-
-
 def _fmt(n: int) -> str:
     return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.1f}k" if n >= 1e3 else str(n)
-
-
-def _started_at(session_id: str, env: dict[str, str]) -> float | None:
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)[:80]
-    p = state_home(env) / "session-flags" / f"{safe}.json"
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        v = data.get("started_at") if isinstance(data, dict) else None
-        return float(v) if v else None
-    except (OSError, ValueError, TypeError):
-        return None
 
 
 def render(payload: dict[str, Any], env: dict[str, str] | None = None) -> str:
@@ -46,14 +32,14 @@ def render(payload: dict[str, Any], env: dict[str, str] | None = None) -> str:
 
     parts = ["Terser"]
     sid = str(payload.get("session_id") or "")
-    started = _started_at(sid, env) if sid else None
-    if started:
-        parts.append(f"saved {_fmt(autopilot.session_saved_tokens(started, env))} this session")
+    if sid:
+        parts.append(f"saved {_fmt(autopilot.session_saved_tokens(sid, env))} this session")
     tp = str(payload.get("transcript_path") or "")
-    if tp:
+    fill, _ = autopilot.status_context(payload)
+    if fill is None and tp:
         fill = autopilot.context_fill(tp, "claude")
-        if fill is not None:
-            parts.append(f"ctx {fill:.0%}")
+    if fill is not None:
+        parts.append(f"ctx {fill:.0%}")
     if len(parts) == 1:
         parts.append("active")
     return parts[0] + " ▸ " + " · ".join(parts[1:])

@@ -20,8 +20,10 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import time
+from collections import defaultdict
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
@@ -74,7 +76,8 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     "search_symbols": {"args": '{"repo": "<name>", "query": "<terms>"}', "desc": "Search functions, classes, structs, methods"},
     "get_symbol_source": {"args": '{"repo": "<name>", "symbol_id": "<id>", "start_line": 1, "end_line": 20}', "desc": "Fetch exact symbol source. In Codex order.args, reuse_visible_result=true permits reuse of a verified same-turn result"},
     "get_symbols": {"args": '{"repo": "<name>", "symbol_ids": ["<id>"]}', "desc": "Fetch exact source for multiple symbols"},
-    "search_text": {"args": '{"repo": "<name>", "query": "<text>"}', "desc": "Fast text search across indexed files"},
+    "search_text": {"args": '{"repo": "<name>", "query": "<text>", "path": "<relative path>", "glob": "<pattern>", "limit": 40, "regex": false, "live": false, "case_sensitive": false}', "desc": "Search indexed files, or use live ripgrep with regex/glob"},
+    "hud": {"args": '{"session_id": "<optional session ID>", "cwd": "<workspace>"}', "desc": "Show Terser session savings and context usage"},
     "get_blast_radius": {"args": '{"repo": "<name>", "symbol": "<name>"}', "desc": "Find files referencing a symbol"},
     "assemble_task_context": {"args": '{"repo": "<name>", "task": "<desc>", "token_budget": 4000}', "desc": "Assemble top matching symbols within a token budget"},
     "invalidate_cache": {"args": '{"repo": "<name>"}', "desc": "Delete stored index for a repository"},
@@ -603,11 +606,13 @@ def _resolve_repo_slug(repo: str, *, env: dict[str, str] | None = None) -> tuple
                     continue
                 slug = str(m.get("repo") or mp.name[:-10])
                 sr = normalize_workspace(str(m.get("source_root") or ""))
-                if norm_cwd and sr and (norm_cwd == sr or norm_cwd.startswith(sr + "/") or sr.startswith(norm_cwd + "/")):
-                    return slug, m
                 all_metas.append((slug, m))
             except Exception:
                 continue
+        containing = [(slug, m) for slug, m in all_metas if (sr := normalize_workspace(m["source_root"]))
+                      and (norm_cwd == sr or norm_cwd.startswith(sr + "/"))]
+        if containing:
+            return max(containing, key=lambda item: len(item[1]["source_root"]))
         if len(all_metas) == 1:
             return all_metas[0]
         return None
@@ -781,9 +786,9 @@ def _db_query_def_files(slug: str, sym_name: str, *, env: dict[str, str] | None 
 
 
 def _init_index_db(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA temp_store=MEMORY")
+    from runtime.sqlite_store import configure_writer
+
+    configure_writer(conn)
     try:
         conn.execute("PRAGMA mmap_size=67108864")
     except sqlite3.Error:
@@ -848,60 +853,73 @@ def _write_index_db(
     import_edges: list[tuple[str, str]],
     file_digests: list[tuple[str, str]],
     *,
+    observed_paths: set[str],
     file_stats: list[tuple[str, int, int]] | None = None,
     bodies: dict[str, str] | None = None,
+    full_refresh: bool = True,
+    missing_paths: set[str] | None = None,
     env: dict[str, str] | None = None,
-) -> None:
+) -> tuple[int, int, set[str]]:
     """Write the repo index. `bodies` maps rel path -> lower-cased text for changed files only;
     unchanged files keep their existing trigram rows."""
     dbp = _db_path(slug, env)
-    try:
-        dbp.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(str(dbp), timeout=5.0)) as conn:
-            _init_index_db(conn)
-            fts = _content_fts_ready(conn)
-            with conn:
-                conn.execute("DELETE FROM files")
-                conn.execute("DELETE FROM file_digests")
-                conn.execute("DELETE FROM symbols")
-                conn.execute("DELETE FROM imports")
-                conn.execute("DELETE FROM file_stats")
-                if file_stats:
-                    conn.executemany("INSERT OR REPLACE INTO file_stats VALUES (?,?,?)", file_stats)
-                if fts:
-                    keep = set(files)
-                    stale = [
-                        r[0] for r in conn.execute("SELECT DISTINCT path FROM content_fts").fetchall()
-                        if r[0] not in keep or (bodies is not None and r[0] in bodies)
-                    ]
-                    conn.executemany("DELETE FROM content_fts WHERE path = ?", [(x,) for x in stale])
-                    if bodies:
-                        conn.executemany(
-                            "INSERT INTO content_fts(path, body) VALUES (?, ?)",
-                            sorted(bodies.items()),
-                        )
-                conn.executemany("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", [
-                    ("repo", slug),
-                    ("source_root", source_root),
-                    ("indexed_at", str(round(time.time(), 1))),
-                    ("extractor", _extractor_tag()),
+    dbp.parent.mkdir(parents=True, exist_ok=True)
+    target = str(dbp) if full_refresh else dbp.resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(target, uri=not full_refresh, timeout=5.0)) as conn:
+        _init_index_db(conn)
+        fts = _content_fts_ready(conn)
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            fresh_paths = set(files)
+            if full_refresh:
+                before = {r[0] for r in conn.execute("SELECT path FROM files")}
+                # Paths added by another writer after our snapshot belong to its newer result.
+                removed = (before & observed_paths) - fresh_paths
+                changed = removed | (fresh_paths - before) | {rel for rel, _ in file_digests}
+            else:
+                changed = observed_paths.copy()
+            # Keep a concurrent file update when this worker parsed an older version.
+            for rel, mtime, size in file_stats or []:
+                try:
+                    current = (Path(source_root) / rel).stat()
+                except OSError:
+                    changed.discard(rel)
+                    continue
+                if (current.st_mtime_ns, current.st_size) != (mtime, size):
+                    changed.discard(rel)
+            for rel in missing_paths or ():
+                if (Path(source_root) / rel).is_file():
+                    changed.discard(rel)
+            if not changed and conn.execute("SELECT 1 FROM meta WHERE k='repo'").fetchone():
+                return conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0], changed
+            conn.execute("CREATE TEMP TABLE changed_paths (path TEXT PRIMARY KEY)")
+            conn.executemany("INSERT INTO changed_paths VALUES (?)", ((rel,) for rel in changed))
+            for table, col in (("files", "path"), ("file_digests", "path"), ("symbols", "file"),
+                               ("imports", "src_file"), ("file_stats", "path"), ("content_fts", "path")):
+                if table != "content_fts" or fts:
+                    conn.execute(f"DELETE FROM {table} WHERE {col} IN (SELECT path FROM changed_paths)")
+            if file_stats:
+                conn.executemany("INSERT INTO file_stats VALUES (?,?,?)", (row for row in file_stats if row[0] in changed))
+            if fts and bodies:
+                conn.executemany("INSERT INTO content_fts(path, body) VALUES (?, ?)",
+                                 ((rel, body) for rel, body in sorted(bodies.items()) if rel in changed))
+            meta = [("indexed_at", str(round(time.time(), 1)))]
+            if full_refresh:
+                meta.extend([
+                    ("repo", slug), ("source_root", source_root), ("extractor", _extractor_tag()),
+                    ("fts_engine", "trigram" if fts else f"unavailable:{sqlite3.sqlite_version}"),
                 ])
-                conn.executemany("INSERT OR IGNORE INTO files(path) VALUES (?)", [(f,) for f in files])
-                conn.executemany("INSERT INTO file_digests VALUES (?,?)", file_digests)
-                conn.executemany(
-                    "INSERT OR REPLACE INTO symbols VALUES (?,?,?,?,?,?,?,?,?)",
-                    [
-                        (
-                            s.get("id", ""), s.get("name", ""), s.get("qualified_name", ""),
-                            s.get("kind", ""), s.get("file", ""), int(s.get("start_line") or 1),
-                            int(s.get("end_line") or 1), s.get("signature", ""), s.get("doc", ""),
-                        )
-                        for s in symbols
-                    ],
-                )
-                conn.executemany("INSERT INTO imports(src_file, token) VALUES (?, ?)", import_edges)
-    except sqlite3.Error:
-        pass
+            conn.executemany("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", meta)
+            conn.executemany("INSERT INTO files(path) VALUES (?)", ((f,) for f in files if f in changed))
+            conn.executemany("INSERT INTO file_digests VALUES (?,?)",
+                             ((rel, digest) for rel, digest in file_digests if digest and rel in changed))
+            conn.executemany(
+                "INSERT OR REPLACE INTO symbols VALUES (?,?,?,?,?,?,?,?,?)",
+                ((s["id"], s["name"], s["qualified_name"], s["kind"], s["file"], s["start_line"],
+                  s["end_line"], s["signature"], s["doc"]) for s in symbols if s["file"] in changed),
+            )
+            conn.executemany("INSERT INTO imports(src_file, token) VALUES (?, ?)", (row for row in import_edges if row[0] in changed))
+            return conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0], changed
 
 
 def _update_index_db_file(
@@ -915,10 +933,10 @@ def _update_index_db_file(
     stat: tuple[int, int] | None = None,
     body: str | None = None,
     env: dict[str, str] | None = None,
-) -> None:
+) -> bool:
     dbp = _db_path(slug, env)
     if not dbp.is_file():
-        return
+        return False
     try:
         with closing(sqlite3.connect(str(dbp), timeout=5.0)) as conn:
             _init_index_db(conn)
@@ -954,8 +972,9 @@ def _update_index_db_file(
                     conn.executemany("INSERT INTO imports(src_file, token) VALUES (?, ?)", [(rel, t) for t in imp_tokens])
                 else:
                     conn.execute("DELETE FROM files WHERE path = ?", (rel,))
+        return True
     except sqlite3.Error:
-        pass
+        return False
 
 
 def _query_db_importers(slug: str, tokens: set[str], *, env: dict[str, str] | None = None) -> set[str]:
@@ -972,6 +991,43 @@ def _query_db_importers(slug: str, tokens: set[str], *, env: dict[str, str] | No
             return {str(r[0]) for r in rows if r and r[0]}
     except sqlite3.Error:
         return set()
+
+
+def _file_stats(root: Path, paths: list[str]) -> dict[str, os.stat_result | None]:
+    """Read metadata once per file, reusing directory enumeration on dense Windows scopes."""
+    grouped: dict[str, dict[str, str]] = defaultdict(dict)
+    for rel in paths:
+        parent, _, name = rel.rpartition("/")
+        grouped[parent][name] = rel
+    result: dict[str, os.stat_result | None] = {}
+    for parent, names in grouped.items():
+        if os.name == "nt" and len(names) >= 8:
+            try:
+                found = 0
+                with os.scandir(root / parent) as entries:
+                    for entry in entries:
+                        rel = names.get(entry.name)
+                        if rel is not None:
+                            try:
+                                result[rel] = entry.stat()
+                            except OSError:
+                                continue
+                            found += 1
+                            if found == len(names):
+                                break
+            except OSError:
+                pass
+        for rel in names.values():
+            if rel not in result:
+                try:
+                    result[rel] = os.stat(os.path.join(root, rel))
+                except OSError:
+                    result[rel] = None
+    return result
+
+
+def _fingerprint(st: os.stat_result | None) -> tuple[int, int] | None:
+    return (st.st_mtime_ns, st.st_size) if st is not None else None
 
 
 def _text_candidates(
@@ -991,6 +1047,7 @@ def _text_candidates(
         return files
     try:
         with closing(sqlite3.connect(str(dbp), timeout=3.0)) as conn:
+            conn.execute("BEGIN")
             if not _content_fts_ready(conn):
                 return files
             stats = {
@@ -1003,30 +1060,62 @@ def _text_candidates(
             ).fetchall()}
     except sqlite3.Error:
         return files
-    out: list[str] = []
-    for rel in files:
-        if rel in matched:
-            out.append(rel)
-            continue
-        known = stats.get(rel)
-        if known is None:
-            out.append(rel)
-            continue
-        try:
-            st = (root / rel).stat()
-        except OSError:
-            continue  # Unreadable files never produce matches in the full scan either.
-        if (st.st_mtime_ns, st.st_size) != known:
-            out.append(rel)
-    return out
+    current = _file_stats(root, [rel for rel in files if rel not in matched and rel in stats])
+    return [rel for rel in files if rel not in current or _fingerprint(current[rel]) != stats[rel]]
 
 
 def _read_indexable_file(file_path: Path) -> bytes:
     with file_path.open("rb") as handle:
-        raw = handle.read(_MAX_FILE_BYTES + 1)
+        return _read_indexable_bytes(handle)
+
+
+def _read_indexable_bytes(handle) -> bytes:
+    raw = handle.read(_MAX_FILE_BYTES + 1)
     if len(raw) > _MAX_FILE_BYTES or b"\x00" in raw[:2048]:
         raise ValueError("File is oversized or binary")
     return raw
+
+
+def _search_repo_text(slug: str, root: Path, files: list[str], args: dict[str, Any], env: dict[str, str] | None) -> dict:
+    from runtime import user_filters
+
+    q = str(args.get("query") or "")
+    if not q:
+        return {"matches": []}
+    limit = max(1, min(100, int(args.get("limit") or 40)))
+    scope = str(args.get("path") or "")
+    if scope:
+        try:
+            scope = (root / scope).resolve().relative_to(root.resolve()).as_posix()
+        except (OSError, ValueError):
+            return {"error": "Search path must stay within the indexed repo."}
+    if args.get("regex") is True or args.get("glob") or args.get("live") is True:
+        from runtime.grep_search import search
+
+        return search(root, slug, q, scope, args, limit, env)
+    if scope and scope != ".":
+        files = [rel for rel in files if rel == scope or rel.startswith(scope + "/")]
+    exact = args.get("case_sensitive") is True
+    needle = q if exact else q.lower()
+    hits: list[dict[str, Any]] = []
+    has_ignore = user_filters.ignore_present(str(root), env)
+    for rel in _text_candidates(slug, root, files, q, env=env):
+        if has_ignore and user_filters.ignored_by(str(root / rel), str(root), env=env):
+            continue
+        try:
+            with (root / rel).open(encoding="utf-8", errors="replace") as stream:
+                for number, raw in enumerate(stream, 1):
+                    line = raw.rstrip("\r\n")
+                    found = (line if exact else line.lower()).find(needle)
+                    if found < 0:
+                        continue
+                    if len(hits) == limit:
+                        return {"repo": slug, "matches": hits, "truncated": True}
+                    start = max(0, found - 48) if found >= 160 else 0
+                    hits.append({"file": rel, "line": number, "text": line[start:start + 160]})
+        except OSError:
+            continue
+    return {"repo": slug, "matches": hits}
 
 
 def _index_single_file_with_imports(root: Path, file_path: Path) -> tuple[list[dict[str, Any]], set[str], str]:
@@ -1047,6 +1136,8 @@ def _index_single_file(root: Path, file_path: Path) -> list[dict[str, Any]]:
 
 
 _PARALLEL_MIN_FILES = 48
+_PREFETCH_MIN_FILES = 256
+_PREFETCH_BATCH = 32
 # Bump when symbol/import extraction output changes, so incremental re-index reparses everything.
 _EXTRACTOR_VERSION = 1
 
@@ -1063,18 +1154,29 @@ def _extractor_tag() -> str:
     return f"v{_EXTRACTOR_VERSION}-{'ts' if has_ts else 're'}"
 
 
-def _parse_job(job: tuple[str, str]) -> tuple[str, list[dict[str, Any]], list[str], str, tuple[int, int] | None, str | None]:
-    """Parse one file (top-level so it can run in a worker process)."""
+def _load_parse_input(job: tuple[str, str]) -> tuple[str, str, str, tuple[int, int] | None]:
     root_s, rel = job
     fp = Path(root_s) / rel
     try:
-        st = fp.stat()
-        raw = _read_indexable_file(fp)
+        with fp.open("rb") as handle:
+            st = os.fstat(handle.fileno())
+            raw = _read_indexable_bytes(handle)
     except (OSError, ValueError):
+        return rel, "", "", None
+    return rel, raw.decode("utf-8", errors="replace"), hashlib.sha256(raw).hexdigest(), (st.st_mtime_ns, st.st_size)
+
+
+def _parse_loaded_file(source: tuple[str, str, str, tuple[int, int] | None]) -> tuple:
+    rel, text, digest, fingerprint = source
+    if fingerprint is None:
         return rel, [], [], "", None, None
-    _, symbols, imports = _source_snapshot(rel, raw)
-    body = raw.decode("utf-8", errors="replace").lower()
-    return rel, list(symbols), sorted(imports), hashlib.sha256(raw).hexdigest(), (st.st_mtime_ns, st.st_size), body
+    symbols, imports = _extract_source(rel, text)
+    return rel, symbols, sorted(imports), digest, fingerprint, text.lower()
+
+
+def _parse_job(job: tuple[str, str]) -> tuple:
+    """Parse one file (top-level so it can run in a worker process)."""
+    return _parse_loaded_file(_load_parse_input(job))
 
 
 def _index_workers(job_count: int, env: dict[str, str] | None) -> int:
@@ -1099,6 +1201,18 @@ def _run_parse_jobs(root: Path, rels: list[str], env: dict[str, str] | None) -> 
                 return list(pool.map(_parse_job, jobs, chunksize=16))
         except Exception:
             pass  # Spawn-restricted hosts fall back to serial parsing.
+    elif os.name == "nt" and len(jobs) >= _PREFETCH_MIN_FILES and not (env if env is not None else os.environ).get("TERSER_INDEX_WORKERS"):
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Overlap filesystem work while keeping parser objects on their owning thread.
+        # Limit prefetched bodies so the executor cannot buffer an entire large repo.
+        results = []
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for start in range(0, len(jobs), _PREFETCH_BATCH):
+                results.extend(_parse_loaded_file(source) for source in pool.map(
+                    _load_parse_input, jobs[start:start + _PREFETCH_BATCH],
+                ))
+        return results
     return [_parse_job(j) for j in jobs]
 
 
@@ -1107,9 +1221,9 @@ def _skip_rel(rel: str) -> bool:
     return any(part in _SKIP_DIRS or part.startswith(".") for part in parts[:-1])
 
 
-def _list_source_files(root: Path, _depth: int = 0) -> list[str]:
+def _list_source_files(root: Path, _depth: int = 0, *, snapshot: dict | None = None) -> list[str]:
     """Source files under ``root`` minus project `[index] skip` globs and `.contextignore` matches."""
-    files = _list_source_files_raw(root, _depth)
+    files = _list_source_files_raw(root, _depth, snapshot=snapshot)
     if _depth:
         return files
     try:
@@ -1137,7 +1251,7 @@ def _project_exts(root: Path) -> frozenset[str]:
         return frozenset()
 
 
-def _list_source_files_raw(root: Path, _depth: int = 0) -> list[str]:
+def _list_source_files_raw(root: Path, _depth: int = 0, *, snapshot: dict | None = None) -> list[str]:
     """List candidate source files, honoring .gitignore when `root` is inside a git work tree.
 
     Submodules / nested repos show up in `git ls-files` as a single directory entry; they are
@@ -1158,17 +1272,20 @@ def _list_source_files_raw(root: Path, _depth: int = 0) -> list[str]:
         )
         if proc.returncode == 0:
             out: set[str] = set()
-            for item in proc.stdout.decode("utf-8", errors="replace").split("\0"):
-                rel = item.strip().rstrip("/")
-                if not rel or _skip_rel(rel + "/x"):
+            rels = [item.rstrip("/") for item in proc.stdout.decode("utf-8", errors="replace").split("\0")
+                    if item and not _skip_rel(item.rstrip("/") + "/x")]
+            for rel, st in _file_stats(root, rels).items():
+                if st is None:
                     continue
-                full = root / rel
-                if full.is_dir():
+                if stat.S_ISDIR(st.st_mode):
                     if _depth < 4 and not Path(rel).name.startswith("."):
-                        out.update(f"{rel}/{sub}" for sub in _list_source_files(full, _depth + 1))
+                        out.update(f"{rel}/{sub}" for sub in _list_source_files(root / rel, _depth + 1))
                     continue
-                if (Path(rel).suffix.lower() in _CODE_EXTS or Path(rel).suffix.lower() in extra_exts) and full.is_file():
+                suffix = Path(rel).suffix.lower()
+                if (suffix in _CODE_EXTS or suffix in extra_exts) and stat.S_ISREG(st.st_mode):
                     out.add(rel)
+                    if snapshot is not None:
+                        snapshot[rel] = st
             return sorted(out)
     except Exception:
         pass
@@ -1182,66 +1299,51 @@ def _list_source_files_raw(root: Path, _depth: int = 0) -> list[str]:
     return sorted(files)
 
 
-def _load_existing_rows(slug: str, env: dict[str, str] | None) -> dict[str, dict[str, Any]]:
-    """Existing per-file rows (stat, digest, symbols, imports) for incremental re-indexing."""
+def _load_existing_rows(slug: str, env: dict[str, str] | None) -> dict[str, tuple[int, int]]:
+    """Load fingerprints only. SQLite retains rows for unchanged files."""
     dbp = _db_path(slug, env)
     if not dbp.is_file():
         return {}
-    rows: dict[str, dict[str, Any]] = {}
     try:
         with closing(sqlite3.connect(str(dbp), timeout=5.0)) as conn:
-            conn.row_factory = sqlite3.Row
-            names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if not {"file_stats", "file_digests", "symbols", "imports", "meta"} <= names:
-                return {}
             tag = conn.execute("SELECT v FROM meta WHERE k = 'extractor'").fetchone()
             if not tag or tag[0] != _extractor_tag():
                 return {}  # Different extractor -> reparse everything for consistent symbols.
-            for r in conn.execute(
-                "SELECT s.path, s.mtime_ns, s.size, d.digest FROM file_stats s JOIN file_digests d ON d.path = s.path"
-            ).fetchall():
-                rows[r["path"]] = {
-                    "stat": (int(r["mtime_ns"]), int(r["size"])),
-                    "digest": r["digest"],
-                    "symbols": [],
-                    "imports": [],
-                }
-            for r in conn.execute(
-                "SELECT id, name, qualified_name, kind, file, start_line, end_line, signature, doc FROM symbols"
-            ).fetchall():
-                ent = rows.get(r["file"])
-                if ent is not None:
-                    ent["symbols"].append(dict(r))
-            for r in conn.execute("SELECT src_file, token FROM imports").fetchall():
-                ent = rows.get(r["src_file"])
-                if ent is not None:
-                    ent["imports"].append(r["token"])
+            if not _content_fts_ready(conn):
+                status = conn.execute("SELECT v FROM meta WHERE k = 'fts_engine'").fetchone()
+                if status != (f"unavailable:{sqlite3.sqlite_version}",):
+                    return {}  # Backfill when the SQLite build gains trigram support.
+            return {path: (int(mtime), int(size)) for path, mtime, size in conn.execute(
+                "SELECT s.path, s.mtime_ns, s.size FROM file_stats s JOIN file_digests d ON d.path = s.path"
+            )}
     except sqlite3.Error:
         return {}
-    return rows
 
 
-def index_folder(path: str, *, env: dict[str, str] | None = None) -> dict[str, Any]:
+def index_folder(path: str, *, env: dict[str, str] | None = None, max_files: int | None = None) -> dict[str, Any]:
     root = Path(os.path.expanduser(path)).resolve()
     if not root.is_dir():
         return {"error": f"Directory not found: {path}"}
 
     slug = _repo_slug(root)
-    rels = _list_source_files(root)
+    observed_paths = set(_db_query_files(slug, env=env) or [])
     existing = _load_existing_rows(slug, env)
+    current: dict[str, os.stat_result | None] = {}
+    rels = _list_source_files(root, snapshot=current)
+    if max_files is not None and len(rels) > max_files:
+        return {"repo": slug, "skipped": "file_limit", "files": len(rels)}
 
     # Incremental: reuse rows for files whose (mtime_ns, size) still match the indexed version.
-    reused: dict[str, dict[str, Any]] = {}
+    reused: set[str] = set()
     to_parse: list[str] = []
+    current.update(_file_stats(root, [rel for rel in rels if rel in existing and rel not in current]))
     for rel in rels:
         prev = existing.get(rel)
         if prev is not None:
-            try:
-                st = (root / rel).stat()
-            except OSError:
+            if current.get(rel) is None:
                 continue
-            if prev["stat"] == (st.st_mtime_ns, st.st_size):
-                reused[rel] = prev
+            if prev == _fingerprint(current[rel]):
+                reused.add(rel)
                 continue
         to_parse.append(rel)
 
@@ -1255,12 +1357,7 @@ def index_folder(path: str, *, env: dict[str, str] | None = None) -> dict[str, A
     bodies: dict[str, str] = {}
     for rel in rels:
         if rel in reused:
-            prev = reused[rel]
             files.append(rel)
-            symbols.extend(prev["symbols"])
-            import_edges.extend((rel, tok) for tok in prev["imports"])
-            file_digests.append((rel, prev["digest"]))
-            file_stats.append((rel, prev["stat"][0], prev["stat"][1]))
             continue
         res = parsed.get(rel)
         if res is None:
@@ -1269,23 +1366,25 @@ def index_folder(path: str, *, env: dict[str, str] | None = None) -> dict[str, A
         files.append(rel)
         symbols.extend(f_syms)
         import_edges.extend((rel, tok) for tok in f_imps)
-        if digest:
-            file_digests.append((rel, digest))
+        file_digests.append((rel, digest))
         if stat is not None and body is not None:
             file_stats.append((rel, stat[0], stat[1]))
             bodies[rel] = body
 
+    try:
+        file_count, symbol_count, _ = _write_index_db(
+            slug, str(root), files, symbols, import_edges, file_digests,
+            observed_paths=observed_paths, file_stats=file_stats, bodies=bodies, env=env,
+        )
+    except (OSError, sqlite3.Error) as exc:
+        return {"error": f"Cannot update index for {root}: {exc}"}
     meta = {
         "repo": slug,
         "source_root": str(root),
         "indexed_at": round(time.time(), 1),
-        "file_count": len(files),
-        "symbol_count": len(symbols),
+        "file_count": file_count,
+        "symbol_count": symbol_count,
     }
-    _write_index_db(
-        slug, str(root), files, symbols, import_edges, file_digests,
-        file_stats=file_stats, bodies=bodies, env=env,
-    )
     atomic_write_json(_meta_path(slug, env), meta)
     # Remove any legacy monolithic `<slug>.json` now superseded by `.db` + `.meta.json`
     try:
@@ -1295,8 +1394,8 @@ def index_folder(path: str, *, env: dict[str, str] | None = None) -> dict[str, A
     return {
         "repo": slug,
         "source_root": str(root),
-        "files": len(files),
-        "symbols": len(symbols),
+        "files": file_count,
+        "symbols": symbol_count,
         "reparsed": len(to_parse),
         "reused": len(reused),
     }
@@ -1369,6 +1468,75 @@ def _load_repo(repo: str, *, env: dict[str, str] | None = None) -> dict[str, Any
     return None
 
 
+def reindex_files(repo: str, paths: list[str], *, env: dict[str, str] | None = None) -> set[str]:
+    """Refresh the queued paths in one transaction, without walking the rest of the index."""
+    from runtime import index_analysis, user_filters
+
+    metadata_path = _meta_path(repo, env)
+    try:
+        meta = json.loads(metadata_path.read_text(encoding="utf-8"))
+        root = Path(meta["source_root"]).resolve()
+        if not _db_path(repo, env).is_file() or not root.is_dir():
+            return set()
+    except (OSError, KeyError, ValueError, TypeError):
+        return set()
+
+    skip, ext = index_analysis.index_rules(root)
+    has_ignore = user_filters.ignore_present(str(root), env)
+    relative: dict[str, str] = {}
+    jobs = []
+    missing_paths: set[str] = set()
+    for path in paths:
+        try:
+            file = Path(path).resolve()
+            rel = file.relative_to(root).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        relative[rel] = path
+        if not file.is_file():
+            missing_paths.add(rel)
+            continue
+        if (file.suffix.lower() in _CODE_EXTS or file.suffix.lower() in ext) and (
+            not _skip_rel(rel) and not any(index_analysis.glob_match(rel, rule) for rule in skip)
+            and not (has_ignore and user_filters.ignored_by(str(file), str(root), env=env))
+        ):
+            jobs.append(rel)
+
+    files = []
+    symbols = []
+    import_edges = []
+    file_digests = []
+    file_stats = []
+    bodies = {}
+    for rel, entries, imports, digest, fingerprint, body in _run_parse_jobs(root, jobs, env):
+        if fingerprint is None:
+            if (root / rel).is_file():
+                files.append(rel)
+                file_digests.append((rel, ""))
+            else:
+                missing_paths.add(rel)
+            continue
+        files.append(rel)
+        symbols.extend(entries)
+        import_edges.extend((rel, token) for token in imports)
+        file_digests.append((rel, digest))
+        file_stats.append((rel, *fingerprint))
+        bodies[rel] = body
+    if not relative:
+        return set()
+    try:
+        file_count, symbol_count, indexed = _write_index_db(
+            repo, str(root), files, symbols, import_edges, file_digests,
+            observed_paths=set(relative), file_stats=file_stats, bodies=bodies,
+            full_refresh=False, missing_paths=missing_paths, env=env,
+        )
+    except (OSError, sqlite3.Error):
+        return set()
+    meta.update(file_count=file_count, symbol_count=symbol_count, indexed_at=round(time.time(), 1))
+    atomic_write_json(metadata_path, meta)
+    return {relative[rel] for rel in indexed}
+
+
 def reindex_file(file_path: str, *, env: dict[str, str] | None = None) -> bool:
     fp = Path(file_path).resolve()
     if fp.suffix.lower() not in _CODE_EXTS:
@@ -1400,9 +1568,10 @@ def reindex_file(file_path: str, *, env: dict[str, str] | None = None) -> bool:
         except ValueError:
             continue
         _, j_syms, j_imps, digest, j_stat, j_body = _parse_job((str(root), rel))
-        _update_index_db_file(
+        if not _update_index_db_file(
             slug, rel, fp.is_file(), j_syms, set(j_imps), digest, stat=j_stat, body=j_body, env=env,
-        )
+        ):
+            return False
         try:
             with closing(sqlite3.connect(str(dbp), timeout=3.0)) as conn:
                 f_cnt = int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
@@ -1456,13 +1625,16 @@ def reindex_file(file_path: str, *, env: dict[str, str] | None = None) -> bool:
     return False
 
 
+def _extract_source(rel: str, text: str) -> tuple[list[dict[str, Any]], set[str]]:
+    if Path(rel).suffix.lower() == ".py":
+        return _extract_python_symbols_and_imports(rel, text)
+    return _extract_generic_symbols(rel, text), _extract_imports(rel, text)
+
+
 @lru_cache(maxsize=16)
 def _source_snapshot(rel: str, raw: bytes) -> tuple[list[str], list[dict[str, Any]], set[str]]:
     text = raw.decode("utf-8", errors="replace")
-    if Path(rel).suffix.lower() == ".py":
-        symbols, imports = _extract_python_symbols_and_imports(rel, text)
-    else:
-        symbols, imports = _extract_generic_symbols(rel, text), _extract_imports(rel, text)
+    symbols, imports = _extract_source(rel, text)
     return text.splitlines(), symbols, imports
 
 
@@ -1545,14 +1717,25 @@ def _assemble_sources(
     snapshots: dict[Path, bytes] = {}
     chunks: list[dict[str, Any]] = []
     used = 0
+    deferred: list[dict[str, Any]] = []
+    budget = max(1, min(16_000, budget))
     for symbol in matches:
         code = _read_symbol_code(repo_doc, symbol, snapshots=snapshots, env=env)
         tokens = max(1, len(str(code.get("source") or "")) // 4)
-        if used + tokens > budget and chunks:
-            break
+        if used + tokens > budget:
+            deferred.append({k: code.get(k) for k in ("id", "file", "start_line", "end_line")})
+            continue
         chunks.append(code)
         used += tokens
-    return {"repo": repo_doc["repo"], "approx_tokens": used, "symbols": chunks}
+    return {"repo": repo_doc["repo"], "approx_tokens": used, "symbols": chunks, "deferred": deferred}
+
+
+def _task_search_terms(task: str) -> list[str]:
+    words = re.findall(r"[A-Za-z_][\w.]{1,79}", task[:12000], re.ASCII)
+    common = {"the", "and", "for", "this", "with", "from", "when", "how", "what", "where", "fix",
+              "use", "code", "repo", "implement", "add", "look", "find", "test", "make", "into", "does", "is", "to", "in"}
+    quoted = re.findall(r"`([A-Za-z_][\w.]{1,79})`", task[:12000], re.ASCII)
+    return list(dict.fromkeys(w.rstrip(".").lower() for w in quoted + words if w.lower() not in common))[:12]
 
 
 def _exec_filtered(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -1560,7 +1743,8 @@ def _exec_filtered(args: dict[str, Any], *, env: dict[str, str] | None = None) -
     import shlex
     import subprocess
     from runtime import context_sandbox
-    from runtime.config import no_window_kwargs, record_savings
+    from runtime.config import no_window_kwargs, record_savings, telemetry_session_id
+    from runtime.tool_diagnostics import record_failure
 
     raw_argv = args.get("argv")
     if isinstance(raw_argv, list) and raw_argv:
@@ -1581,6 +1765,9 @@ def _exec_filtered(args: dict[str, Any], *, env: dict[str, str] | None = None) -
     cwd = str(args.get("cwd") or "").strip() or None
     timeout = max(1, min(60, int(args.get("timeout") or 30)))
     limit = max(1, min(10, int(args.get("limit") or 5)))
+    src = os.environ if env is None else env
+    host = src.get("TERSER_CLIENT_ID", "mcp")
+    sid = telemetry_session_id(env, host=host)
 
     try:
         proc = subprocess.run(
@@ -1596,12 +1783,14 @@ def _exec_filtered(args: dict[str, Any], *, env: dict[str, str] | None = None) -
             **no_window_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
+        record_failure(host, sid, "execute_filtered", "timeout", env=env)
         return {
             "error": f"Command timed out after {timeout}s", "argv": argv,
             "stdout": (exc.stdout or b"").decode("utf-8", errors="replace"),
             "stderr": (exc.stderr or b"").decode("utf-8", errors="replace"),
         }
     except OSError as exc:
+        record_failure(host, sid, "execute_filtered", "spawn_error", env=env)
         return {"error": f"Failed to execute {argv[0]}: {exc}"}
 
     stdout = proc.stdout or ""
@@ -1611,6 +1800,7 @@ def _exec_filtered(args: dict[str, Any], *, env: dict[str, str] | None = None) -
     raw_bytes = len(stdout.encode("utf-8"))
     # Preserve failure diagnostics without filtering or truncating either stream.
     if proc.returncode != 0:
+        record_failure(host, sid, "execute_filtered", "command_error", exit_code=proc.returncode, env=env)
         result = {"returncode": proc.returncode, "filtered": False, "raw_bytes": raw_bytes,
                   "stdout": stdout, "stderr": stderr}
         if raw_bytes + len(stderr.encode("utf-8")) > 8192:
@@ -1628,7 +1818,7 @@ def _exec_filtered(args: dict[str, Any], *, env: dict[str, str] | None = None) -
                 "fts_sandbox",
                 len(stdout),
                 len(matched),
-                host=os.environ.get("TERSER_CLIENT_ID", "mcp"),
+                host=host,
                 detail=argv[0],
                 env=env,
             )
@@ -1669,6 +1859,7 @@ def _exec_batch(args: dict[str, Any], *, env: dict[str, str] | None = None) -> d
         queries = [queries]
     intent = " ".join(str(q) for q in queries if str(q).strip())
     blocks: list[str] = []
+    failed = 0
     for cmd in commands:
         sub = {"cwd": args.get("cwd"), "timeout": args.get("timeout"), "limit": args.get("limit"), "intent": intent}
         if isinstance(cmd, list):
@@ -1679,8 +1870,10 @@ def _exec_batch(args: dict[str, Any], *, env: dict[str, str] | None = None) -> d
             label = str(cmd)
         res = _exec_filtered(sub, env=env)
         if "error" in res:
-            blocks.append(f"## {label}\nerror: {res['error']}")
+            failed += 1
+            blocks.append(f"## {label}\n{format_mcp_response('execute_filtered', res)}")
             continue
+        failed += int(res.get("returncode", 0) != 0)
         head = f"## {label} (exit {res.get('returncode', 0)}"
         head += f", {res.get('raw_bytes', 0)} B, filtered" if res.get("filtered") else ""
         head += f", archive {res['archive_id']}" if res.get("archive_id") else ""
@@ -1688,7 +1881,7 @@ def _exec_batch(args: dict[str, Any], *, env: dict[str, str] | None = None) -> d
         err = str(res.get("stderr") or "").rstrip()
         stderr_block = f"--- stderr ---\n{err}" if err else ""
         blocks.append("\n".join(x for x in (head + ")", body, stderr_block) if x))
-    return {"batch": "\n\n".join(blocks)}
+    return {"batch": "\n\n".join(blocks), "failed_commands": failed}
 
 
 # ---------------------------------------------------------------------------
@@ -2406,6 +2599,10 @@ def format_graph_response(action: str, p: dict[str, Any]) -> str | None:
 
 
 def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
+    if action == "hud":
+        from runtime import hud
+
+        return hud.snapshot(session_id=str(args.get("session_id") or ""), cwd=str(args.get("cwd") or os.getcwd()))
     if action in _GRAPH_ACTIONS:
         return _graph_action(action, args, env=env)
     if action in _CODE_MODE_ACTIONS:
@@ -2517,6 +2714,10 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
     resolved = _resolve_repo_slug(repo_name, env=env)
     if resolved is not None:
         r_slug, r_meta = resolved
+        if action == "search_text":
+            files = _db_query_files(r_slug, env=env)
+            if files is not None:
+                return _search_repo_text(r_slug, Path(r_meta["source_root"]), files, args, env)
         if action == "invalidate_cache":
             for ext in (".meta.json", ".json", ".db", ".db-wal", ".db-shm"):
                 try:
@@ -2563,8 +2764,7 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
                     "outline": db_outline,
                 }
         if action == "assemble_task_context":
-            task = str(args.get("task") or "").strip().lower()
-            terms = [t for t in re.split(r"\s+", task) if t]
+            terms = _task_search_terms(str(args.get("task") or ""))
             budget = int(args.get("token_budget") or 4000)
             db_matches = _db_query_search_symbols(r_slug, terms, 12, env=env)
             if db_matches is not None:
@@ -2663,23 +2863,7 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
         return {"symbols": found}
 
     if action == "search_text":
-        q = str(args.get("query") or "")
-        if not q:
-            return {"matches": []}
-        root = Path(doc["source_root"])
-        low_q = q.lower()
-        hits: list[dict[str, Any]] = []
-        for rel in _text_candidates(doc["repo"], root, list(doc.get("source_files", [])), q, env=env):
-            try:
-                lines = (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                continue
-            for idx, ln in enumerate(lines, start=1):
-                if low_q in ln.lower():
-                    hits.append({"file": rel, "line": idx, "text": ln.strip()[:160]})
-                    if len(hits) >= 40:
-                        return {"repo": doc["repo"], "matches": hits, "truncated": True}
-        return {"repo": doc["repo"], "matches": hits}
+        return _search_repo_text(doc["repo"], Path(doc["source_root"]), list(doc.get("source_files", [])), args, env)
 
     if action == "get_blast_radius":
         sym_name = str(args.get("symbol") or args.get("query") or "").strip()
@@ -2723,7 +2907,7 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
         return {"repo": doc["repo"], "symbol": sym_name, "impacted_files": impacted[:30]}
 
     if action == "assemble_task_context":
-        task = str(args.get("task") or "")
+        task = " ".join(_task_search_terms(str(args.get("task") or "")))
         budget = int(args.get("token_budget") or 4000)
         res = dispatch_action("search_symbols", {"repo": doc["repo"], "query": task, "limit": 12}, env=env)
         return _assemble_sources(doc, res.get("matches", []), budget, env=env)
@@ -2908,20 +3092,25 @@ def _hud_summary_text(data: dict[str, Any]) -> str:
     s = data.get("session") or {}
     lt = data.get("lifetime") or {}
     parts = [f"Terser HUD (v{data.get('version', SERVER_VERSION)}):"]
-    parts.append(f"saved {_t(s.get('saved_tok'))} ({_u(s.get('saved_usd'))}) this session")
+    if s.get("session_id"):
+        cost = f" ({_u(s['saved_usd'])} est.)" if s.get("saved_usd") is not None else ""
+        parts.append(f"saved {_t(s.get('saved_tok'))}{cost} this session")
     if s.get("cost_usd") is not None:
         parts.append(f"est. cost {_u(s.get('cost_usd'))}")
     if s.get("ctx_fill") is not None:
         parts.append(f"ctx {round(float(s['ctx_fill']) * 100)}%")
     if isinstance(s.get("grade"), dict):
         parts.append(f"grade {s['grade'].get('letter', '-')}")
-    parts.append(f"all-time {_t(lt.get('saved_tok'))} saved")
+    parts.append(f"{_t(lt.get('saved_tok'))} saved in retained records")
     return " · ".join(parts)
 
 
 def _handle_hud_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    import math
+
     from runtime import config as _cfg_mod
     from runtime import hud as _hud_mod
+    from runtime import subagent_verify
 
     cwd = str(arguments.get("cwd") or os.getcwd())
     session_id = str(arguments.get("session_id") or "")
@@ -2942,6 +3131,7 @@ def _handle_hud_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                     raise ValueError(f"{k} must be a string")
                 sv_val = v.strip()[:64]
                 allowed = {
+                    "subagent_cheap_model": (*subagent_verify.CLAUDE_SUBAGENT_MODELS, "flash", "flash_lite", "pro"),
                     "subagent_cheap_model_antigravity": ("flash_lite", "flash", "pro"),
                     "subagent_cheap_effort_antigravity": ("", "low", "medium", "high", "max"),
                     "subagent_cheap_effort": ("", "low", "medium", "high", "xhigh", "max"),
@@ -2957,7 +3147,7 @@ def _handle_hud_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                     fv = float(v)
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f"{k} must be a number") from exc
-                if fv < 0 or fv > 10000:
+                if not math.isfinite(fv) or fv < 0 or fv > 10000:
                     raise ValueError(f"{k} out of range")
                 cfg[k] = fv
                 changed[k] = fv
@@ -2965,8 +3155,8 @@ def _handle_hud_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"Unsupported HUD setting: {k}")
         if changed:
             _cfg_mod.save_config(cfg)
-    _hud_mod._touch_heartbeat()
-    snap = _hud_mod.snapshot(session_id=session_id, cwd=cwd, host="antigravity")
+    snap = _hud_mod.snapshot(session_id=session_id, cwd=cwd, host=os.environ.get("TERSER_CLIENT_ID") or "antigravity")
+    _hud_mod._touch_heartbeat((snap.get("session") or {}).get("session_id", ""))
     if name == "terser_hud" and arguments.get("view"):
         snap["initial_view"] = str(arguments["view"])
     return {
@@ -3070,7 +3260,11 @@ def format_mcp_response(action: str, payload: dict[str, Any], *, revision: bool 
         for fpath, hits in grouped.items():
             lines.append(f"{fpath}:")
             lines.extend(hits)
+        if payload.get("truncated"):
+            lines.append("Narrow with `path` or `glob`, or raise `limit` up to 100.")
         return "\n".join(lines)
+    if action == "hud":
+        return _hud_summary_text(payload)
 
     if action == "get_blast_radius" and isinstance(payload.get("impacted_files"), list):
         imp = payload["impacted_files"]
@@ -3100,6 +3294,8 @@ def format_mcp_response(action: str, payload: dict[str, Any], *, revision: bool 
         blocks: list[str] = []
         if action == "assemble_task_context":
             blocks.append(f"repo={payload.get('repo','')} (~{payload.get('approx_tokens', 0)} tok, {len(payload['symbols'])} symbols):")
+            for record in payload.get("deferred", []):
+                blocks.append(f"  Use ranged source for {record['id']} ({record['file']} L{record['start_line']}-{record['end_line']}).")
         for s in payload["symbols"]:
             if isinstance(s, dict) and isinstance(s.get("source"), str):
                 blocks.append(f"--- {s.get('id')} ({s.get('file')} L{s.get('start_line')}-{s.get('end_line')}) ---\n{s['source']}")
@@ -3394,7 +3590,7 @@ def _handle_request(req: Any) -> dict[str, Any] | None:
             except ValueError as exc:
                 return _rpc_error(req_id, -32602, str(exc))
             result = {"content": [{"type": "text", "text": message}]}
-            if "error" in payload:
+            if "error" in payload or payload.get("returncode", 0) != 0 or payload.get("failed_commands", 0):
                 result["isError"] = True
     elif method == "ping":
         result = {}
@@ -3416,6 +3612,10 @@ def _serve_stdio() -> int:
             try:
                 resp = _handle_request(req)
             except Exception as exc:
+                from runtime.tool_diagnostics import record_failure
+
+                record_failure(os.environ.get("TERSER_CLIENT_ID", "mcp"), os.environ.get("TERSER_SESSION_ID", ""),
+                               "terser-index", "mcp_internal_error")
                 print(f"{SERVER_NAME} request failed ({type(exc).__name__})", file=sys.stderr)
                 resp = _rpc_error(req["id"], -32603, "Internal index error") if isinstance(req, dict) and "id" in req else None
         if resp is not None:
@@ -3426,18 +3626,36 @@ def _serve_stdio() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) == 3 and args[0] == "index-dirty":
+        from runtime.index_queue import drain
+        from runtime.tool_diagnostics import record_failure
+
+        try:
+            completed = drain(index_dir() / "dirty", args[1], args[2], reindex_files)
+        except (OSError, ValueError, sqlite3.Error):
+            completed = False
+        if not completed:
+            record_failure("index", "", "index-dirty", "index_write_error")
+        return 0
     if len(args) >= 2 and args[0] == "index-file":
-        reindex_file(args[1])
+        if not reindex_file(args[1]):
+            from runtime.tool_diagnostics import record_failure
+
+            record_failure("index", "", "index-file", "index_write_error")
         return 0
     if len(args) >= 2 and args[0] == "index-folder":
         print(json.dumps(index_folder(args[1]), indent=2))
         return 0
     if len(args) >= 2 and args[0] == "auto-index":
-        # Background first-time index spawned by SessionStart; skip oversized repos.
+        # Background indexing preserves the existing snapshot if the checkout exceeds the cap.
         root = Path(os.path.expanduser(args[1])).resolve()
         cap = int(args[2]) if len(args) >= 3 and args[2].isdigit() else 5000
-        if root.is_dir() and len(_list_source_files(root)) <= cap:
-            index_folder(str(root))
+        if root.is_dir():
+            result = index_folder(str(root), max_files=cap)
+            if result.get("error"):
+                from runtime.tool_diagnostics import record_failure
+
+                record_failure("index", "", "auto-index", "index_write_error")
         return 0
     return _serve_stdio()
 

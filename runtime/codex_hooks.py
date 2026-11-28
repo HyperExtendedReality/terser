@@ -63,10 +63,13 @@ def tool_failed(payload: dict[str, Any]) -> bool:
         return True
     response = payload.get("tool_response")
     if isinstance(response, dict):
+        codes = (response.get(key) for key in ("exit_code", "returncode"))
         return bool(response.get("error") or response.get("isError") or response.get("success") is False
-                    or response.get("exit_code") or response.get("returncode"))
-    if isinstance(response, str) and payload.get("tool_name") == "Bash":
-        return bool(re.search(r"(?m)^(?:Process exited with code|Exit code:) [1-9]\d*\b", response[:512]))
+                    or any(code not in (None, 0, "0", "") for code in codes))
+    if isinstance(response, str) and str(payload.get("tool_name") or "").lower() in {
+        "bash", "powershell", "shell", "exec_command", "run_command",
+    }:
+        return bool(re.search(r"(?mi)^(?:Process exited with code|Exit code:) -?[1-9]\d*\b", response[:512]))
     return False
 
 

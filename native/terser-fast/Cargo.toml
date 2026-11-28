@@ -6,7 +6,7 @@ description = "Optional native Rust hot-path hook accelerator for Terser"
 license = "GPL-3.0-only"
 
 [dependencies]
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
 
 [profile.release]

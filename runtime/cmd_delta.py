@@ -222,5 +222,6 @@ def apply_command_delta(
             host=host,
             detail=command.split(maxsplit=1)[0],
             env=env,
+            session_id=session_id,
         )
     return result_text, applied

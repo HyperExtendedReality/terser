@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -40,38 +41,6 @@ def _started_at(session_id: str) -> float | None:
         return None
 
 
-def _savings(since: float = 0.0) -> tuple[int, int, int, dict[str, dict[str, int]]]:
-    """(events, raw_tok, saved_tok, by_cat) for savings.jsonl rows at or after ``since``."""
-    log = state_home() / "savings.jsonl"
-    by_cat: dict[str, dict[str, int]] = {}
-    events = raw = saved = 0
-    if not log.is_file():
-        return 0, 0, 0, {}
-    try:
-        text = log.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return 0, 0, 0, {}
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict) or float(rec.get("ts") or 0) < since:
-            continue
-        cat = str(rec.get("cat") or "other")
-        s, r = int(rec.get("saved_tok") or 0), int(rec.get("raw_tok") or 0)
-        c = by_cat.setdefault(cat, {"events": 0, "raw_tok": 0, "saved_tok": 0})
-        c["events"] += 1
-        c["raw_tok"] += r
-        c["saved_tok"] += s
-        events += 1
-        raw += r
-        saved += s
-    return events, raw, saved, by_cat
-
-
 def _cats(by_cat: dict[str, dict[str, int]]) -> list[dict[str, Any]]:
     out = []
     for cat, c in sorted(by_cat.items(), key=lambda kv: -kv[1]["saved_tok"]):
@@ -85,33 +54,63 @@ def _is_antigravity_transcript(path: Path) -> bool:
 
 
 def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: str = "") -> dict[str, Any]:
-    from runtime import analytics, autopilot
+    from runtime import analytics, antigravity_proto, autopilot, hud_cache, model_catalog
 
     cfg = load_config()
     price = analytics.pricing(cfg)
     reread = analytics.DEFAULT_REREAD_TURNS
     effective_host = (host or os.environ.get("TERSER_CLIENT_ID") or "").strip().lower()
+    if not effective_host:
+        if transcript:
+            effective_host = ("codex" if Path(transcript).name.startswith("rollout-") else
+                              "antigravity" if _is_antigravity_transcript(Path(transcript)) else "claude")
+        else:
+            effective_host = ("antigravity" if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") else
+                              "codex" if os.environ.get("CODEX_THREAD_ID") else "claude")
 
     if not transcript and effective_host == "antigravity":
+        session_id = session_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
         found = None
         if session_id:
+            custom = os.environ.get("ANTIGRAVITY_BRAIN_DIR")
+            if custom and Path(session_id).name == session_id and session_id not in {".", ".."}:
+                found = analytics._preferred_ag_transcript(Path(custom).expanduser() / session_id / ".system_generated/logs")
             ag_home = (os.environ.get("TOKEN_OPTIMIZER_ANTIGRAVITY_HOME") or "").strip()
             base = Path(os.path.expanduser(ag_home)) if ag_home else (Path.home() / ".gemini")
             for surf in ("antigravity", "antigravity-cli", "antigravity-ide"):
+                if found or Path(session_id).name != session_id or session_id in {".", ".."}:
+                    break
                 logs_dir = base / surf / "brain" / session_id / ".system_generated" / "logs"
                 found = analytics._preferred_ag_transcript(logs_dir)
                 if found is not None:
                     break
-        if found is None:
+        if found is None and not session_id:
             found = analytics.latest_antigravity_transcript()
         if found is not None:
             transcript = str(found)
 
-    l_events, _l_raw, l_saved, l_cats = _savings()
+    if not transcript and effective_host == "codex":
+        session_id = session_id or os.environ.get("CODEX_THREAD_ID", "")
+        paths: list[Path] = []
+        if re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", session_id):
+            for _, root, _ in analytics._transcript_roots("codex", dict(os.environ)):
+                paths.extend(root.rglob(f"rollout-*-{session_id}.jsonl"))
+        elif not session_id:
+            paths = [path for _, _, path in analytics._recent_files("codex", 30, 50, None)]
+        for path in paths:
+            if cwd and not session_id:
+                meta = next(analytics._iter_jsonl(path), {})
+                if os.path.normcase(os.path.normpath(cwd)) != os.path.normcase(os.path.normpath(str((meta.get("payload") or {}).get("cwd") or ""))):
+                    continue
+            transcript = str(path)
+            break
+
+    lifetime, groups = hud_cache.savings()
+    l_events, l_saved, l_cats = hud_cache.savings_totals(lifetime, groups)
     out: dict[str, Any] = {
         "version": __version__,
         "generated_at": time.time(),
-        "host": effective_host or "claude",
+        "host": effective_host,
         "enabled": bool(cfg.get("enabled", True)),
         "shadow": bool(cfg.get("shadow", False)),
         "price": {
@@ -123,7 +122,7 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
         },
         "lifetime": {
             "saved_tok": l_saved,
-            "saved_usd": round(analytics.saved_cost(l_saved, price, reread), 4),
+            "saved_usd": None,  # The retained ledger includes multiple models and unassigned rows.
             "events": l_events,
             "by_cat": _cats(l_cats),
         },
@@ -141,7 +140,8 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
         "funnel": [],
     }
 
-    if not session_id and transcript:
+    requested_session = session_id
+    if not session_id and transcript and effective_host != "codex":
         tp = Path(transcript)
         if _is_antigravity_transcript(tp) and len(tp.parents) >= 3:
             session_id = tp.parents[2].name
@@ -149,19 +149,35 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             session_id = tp.stem
     sess: dict[str, Any] = {}
     started = _started_at(session_id) if session_id else None
+    session_price = None
     if transcript and Path(transcript).is_file():
         try:
             tp = Path(transcript)
             is_ag = _is_antigravity_transcript(tp) or effective_host == "antigravity"
-            st = analytics.parse_antigravity_transcript(tp) if is_ag else analytics.parse_claude_transcript(tp)
+            parser = {"antigravity": analytics.parse_antigravity_transcript, "codex": analytics.parse_codex_rollout,
+                      "claude": analytics.parse_claude_transcript}[effective_host]
+            st = hud_cache.transcript(tp, effective_host, parser)
+            if requested_session and st.session_id and requested_session != st.session_id:
+                raise ValueError("transcript session mismatch")
+            session_id = st.session_id or session_id
+            started = _started_at(session_id) if session_id else None
             if not started and st.started:
                 started = st.started
-            served, retried = analytics.funnel_retry_ratio(st.started or 0.0)
+            served, retried = analytics.funnel_retry_ratio(st.started or 0.0, session_id=session_id)
             letter, score, reasons = analytics.quality_grade(st, served=served, retried=retried)
-            window = analytics.context_window(st)
-            fill = autopilot.context_fill(transcript, "antigravity" if is_ag else "claude")
-            model_price = analytics.pricing(cfg, model=st.model)
-            cost = analytics.session_cost(st, model_price)
+            window = (st.context_limit or None) if effective_host == "codex" else analytics.context_window(st)
+            live = antigravity_proto.live_context(session_id, transcript) if is_ag else None
+            if live:
+                window = live.get("max_context_tokens") or window
+            fill = live["context_fill"] if live else autopilot.context_fill(transcript, effective_host)
+            exact = model_catalog.api_rates(st.model, context_tokens=st.peak_context)
+            if exact or cfg.get("price_input_per_mtok") is not None:
+                session_price = analytics.pricing(cfg, model=st.model, base=exact)
+                out["price"].update(input_per_mtok=session_price["price_input_per_mtok"],
+                                    output_per_mtok=session_price["price_output_per_mtok"],
+                                    cache_read_mult=session_price["cache_read_mult"],
+                                    cache_write_mult=session_price["cache_write_mult"])
+            cost = analytics.hud_session_cost(st, cfg, session_price)
             sess.update(
                 session_id=st.session_id or session_id,
                 model=st.model,
@@ -170,7 +186,8 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
                 output_tok=st.output_tokens,
                 cache_read_tok=st.cache_read,
                 cache_write_tok=st.cache_write,
-                cost_usd=round(cost, 4),
+                cost_usd=round(cost, 4) if cost is not None else None,
+                cost_basis="standard API estimate" if cost is not None else None,
                 ctx_fill=round(fill, 4) if fill is not None else None,
                 ctx_window=window,
                 peak_ctx=st.peak_context,
@@ -190,16 +207,18 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             sess["cache_hit"] = round(st.cache_read / prompt, 4) if prompt else None
         except Exception as exc:  # a broken transcript must not break the band
             sess["error"] = f"transcript: {exc.__class__.__name__}"
-    if started:
-        s_events, _s_raw, s_saved, s_cats = _savings(started)
+    if session_id:
+        s_events, s_saved, s_cats = hud_cache.savings_totals(lifetime, groups, session_id)
         sess.update(
+            session_id=session_id,
             started_at=started,
             saved_tok=s_saved,
-            saved_usd=round(analytics.saved_cost(s_saved, price, reread), 4),
+            saved_usd=round(analytics.saved_cost(s_saved, session_price, reread), 4) if session_price is not None else None,
             events=s_events,
             by_cat=_cats(s_cats),
         )
     out["session"] = sess or None
+    out["price"].update(verified_at=model_catalog.VERIFIED, sources=model_catalog.SOURCES)
 
     if cwd:
         try:
@@ -212,7 +231,8 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             pass
     is_ag_host = (effective_host or "claude") == "antigravity"
     routing: dict[str, Any] = {
-        "enabled": bool(cfg.get("subagent_model_routing", False)),
+        "enabled": effective_host != "codex" and bool(cfg.get("subagent_model_routing", False)),
+        "supported": effective_host in ("antigravity", "claude"),
         "model": str(
             cfg.get("subagent_cheap_model_antigravity") or "flash"
             if is_ag_host
@@ -232,7 +252,11 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
 
         st = sv.stats()
         routing.update({k: st.get(k) for k in ("routed", "checked", "failed", "backed_off") if k in st})
-        routing["available_models"] = list(sv.AGY_SUBAGENT_MODELS if is_ag_host else sv.CLAUDE_SUBAGENT_MODELS)
+        routing["available_models"] = list(sv.AGY_SUBAGENT_MODELS if is_ag_host else sv.CLAUDE_SUBAGENT_MODELS) if routing["supported"] else []
+        routing["catalog_source"] = model_catalog.ROUTING_SOURCES.get(effective_host)
+        if is_ag_host:
+            routing["conversation_models"] = list(model_catalog.AG_PICKER)
+            routing["conversation_model_retirements"] = {m: "2026-11-30" for m in sorted(model_catalog.AG_RETIRING)}
         routing["available_efforts"] = list(sv.AGY_EFFORT_LEVELS if is_ag_host else sv.EFFORT_LEVELS)
     except Exception:
         pass
@@ -249,29 +273,55 @@ HEARTBEAT = "hud-heartbeat"
 HEARTBEAT_TTL_S = 300.0
 
 
-def is_active(env: dict[str, str] | None = None) -> bool:
+def _heartbeat_path(session_id: str, env: dict[str, str] | None = None) -> Path:
+    return state_home(env) / "session-flags" / f"{_safe_id(session_id)}.{HEARTBEAT}"
+
+
+def is_active(env: dict[str, str] | None = None, *, session_id: str = "") -> bool:
     """True while the desktop status band has pulled a snapshot in the last few minutes."""
     try:
-        return time.time() - (state_home(env) / HEARTBEAT).stat().st_mtime < HEARTBEAT_TTL_S
+        return bool(session_id) and time.time() - _heartbeat_path(session_id, env).stat().st_mtime < HEARTBEAT_TTL_S
     except OSError:
         return False
 
 
-def _touch_heartbeat() -> None:
+def _touch_heartbeat(session_id: str) -> None:
+    if not session_id:
+        return
     try:
-        p = state_home() / HEARTBEAT
+        p = _heartbeat_path(session_id)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(str(time.time()), encoding="utf-8")
     except OSError:
         pass
 
 
+def status_text(data: dict[str, Any]) -> str:
+    if data.get("error"):
+        return f"Terser HUD: {data['error']}"
+    session = data.get("session") or {}
+    retained = data.get("lifetime") or {}
+    parts = [f"Terser · {data.get('host', 'agent')}"]
+    if session.get("session_id"):
+        parts.append(f"{int(session.get('saved_tok') or 0):,} saved this session")
+    else:
+        parts.append(f"{int(retained.get('saved_tok') or 0):,} saved in retained records")
+    if session.get("model"):
+        parts.append(str(session["model"]))
+    if session.get("ctx_fill") is not None:
+        parts.append(f"ctx {session['ctx_fill']:.0%}")
+    if session.get("cost_usd") is not None:
+        parts.append(f"est. API cost ${session['cost_usd']:.4f}")
+    return " | ".join(parts)
+
+
 def main(argv: list[str]) -> int:
     transcript = session_id = cwd = host = ""
+    interval = 5
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--transcript", "--session", "--cwd", "--host") and i + 1 < len(argv):
+        if a in ("--transcript", "--session", "--cwd", "--host", "--interval") and i + 1 < len(argv):
             val = argv[i + 1]
             if a == "--transcript":
                 transcript = val
@@ -279,18 +329,41 @@ def main(argv: list[str]) -> int:
                 session_id = val
             elif a == "--host":
                 host = val
+            elif a == "--interval":
+                try:
+                    interval = min(60, max(2, int(val)))
+                except ValueError:
+                    print("HUD interval must be a number of seconds.", file=sys.stderr)
+                    return 2
             else:
                 cwd = val
             i += 2
         else:
             i += 1
-    if "--json" in argv:  # only the band asks with --json; it makes the Stop-hook notice redundant
-        _touch_heartbeat()
+    watch = "--watch" in argv
+    json_output = "--json" in argv or not watch
     try:
-        data = snapshot(transcript, session_id, cwd, host=host)
-    except Exception as exc:
-        data = {"error": f"{exc.__class__.__name__}: {exc}"}
-    sys.stdout.write(json.dumps(data, separators=(",", ":")) + "\n")
+        while True:
+            try:
+                data = snapshot(transcript, session_id, cwd, host=host)
+                if "--json" in argv:
+                    _touch_heartbeat((data.get("session") or {}).get("session_id", ""))
+            except Exception as exc:
+                data = {"error": f"{exc.__class__.__name__}: {exc}"}
+            if json_output:
+                print(json.dumps(data, separators=(",", ":")), flush=True)
+            elif sys.stdout.isatty():
+                print("\r\033[2K" + status_text(data), end="", flush=True)
+            else:
+                print(status_text(data), flush=True)
+            if not watch:
+                break
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        if watch and not json_output and sys.stdout.isatty():
+            print()
+    except BrokenPipeError:
+        pass
     return 0
 
 

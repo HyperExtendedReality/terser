@@ -9,6 +9,7 @@ const DEFAULT_ROOT = 'C:/Dev/Game Dev/plugins/terser'
 const hud = atom({ plugin: 'terser-hud', key: 'hud' } as const, null, { shape: 'hud-1' })
 const fetchError = atom({ plugin: 'terser-hud', key: 'fetchError' } as const, null)
 const isHidden = atom({ plugin: 'terser-hud', key: 'isHidden' } as const, false)
+const panePage = atom({ plugin: 'terser-hud', key: 'panePage' } as const, 'overview')
 // Session-scoped: set once the pane auto-opened, so a hot reload doesn't reopen a pane the person closed.
 const autoOpened = atom({ plugin: 'terser-hud', key: 'autoOpened' } as const, false)
 
@@ -16,14 +17,13 @@ const autoOpened = atom({ plugin: 'terser-hud', key: 'autoOpened' } as const, fa
 
 const tok = (n: number | undefined | null): string => {
   const v = n ?? 0
-  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`
-  if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M`
-  if (v >= 1e3) return `${(v / 1e3).toFixed(1)}k`
+  if (v >= 1e9) return `${Number((v / 1e9).toFixed(2))}B`
+  if (v >= 1e6) return `${Number((v / 1e6).toFixed(1))}M`
+  if (v >= 1e3) return `${Number((v / 1e3).toFixed(1))}k`
   return String(v)
 }
 const usd = (n: number | undefined | null): string => {
-  const v = n ?? 0
-  return v >= 100 ? `$${v.toFixed(0)}` : v >= 1 ? `$${v.toFixed(2)}` : `$${v.toFixed(3)}`
+  return n == null ? '—' : `$${n.toFixed(n > 0 && n < 0.01 ? 4 : 2)}`
 }
 const pct = (f: number | undefined | null): string => (f == null ? '–' : `${Math.round(f * 100)}%`)
 const meter = (f: number, width = 10, on = '▰', off = '▱'): string => {
@@ -33,7 +33,7 @@ const meter = (f: number, width = 10, on = '▰', off = '▱'): string => {
 const ctxColor = (f: number | null | undefined) =>
   f == null ? 'subtle' : f >= 0.85 ? 'error' : f >= 0.7 ? 'warning' : 'success'
 const gradeColor = (letter: string | undefined) =>
-  letter === 'A' ? 'success' : letter === 'B' ? 'suggestion' : letter === 'C' ? 'warning' : 'error'
+  !letter ? 'subtle' : letter === 'A' ? 'success' : letter === 'B' ? 'suggestion' : letter === 'C' ? 'warning' : 'error'
 const CAT_LABEL: Record<string, string> = {
   read_dedup: 'Read dedup',
   read_outline: 'Outline-first reads',
@@ -60,6 +60,10 @@ const FEATURE_LABEL: Record<string, string> = {
   toolprune: 'Tool prune',
   code_discipline: 'Code discipline',
 }
+const savingsMeta = (value: number | null | undefined) => value == null ? '' : ` · ≈ ${usd(value)}`
+const mode = (data: Hud | null, err: string | null) =>
+  err ? (data ? 'Stale snapshot' : 'Unavailable')
+    : !data ? 'Connecting' : data.enabled === false ? 'Disabled' : data.shadow ? 'Shadow mode' : 'Live telemetry'
 
 // ---------------------------------------------------------------- data feed
 
@@ -106,7 +110,7 @@ async function refresh($: EngineInterface): Promise<void> {
     try {
       const { transcriptPath } = await $.session.info()
       const cwd = await $.session.cwd()
-      const args = ['hud', '--json', '--cwd', cwd]
+      const args = ['--host', 'claude', 'hud', '--json', '--cwd', cwd]
       if (transcriptPath) args.push('--transcript', transcriptPath)
       const ran = await runCli($, args)
       if (!ran.ok) {
@@ -139,15 +143,18 @@ async function refresh($: EngineInterface): Promise<void> {
 // ---------------------------------------------------------------- router
 
 const MODEL_OPTIONS = [
-  { value: 'off', label: 'Router off' },
+  { value: 'off', label: 'Off' },
   { value: 'haiku', label: 'Haiku' },
   { value: 'sonnet', label: 'Sonnet' },
+  { value: 'opus', label: 'Opus' },
   { value: 'fable', label: 'Fable' },
 ] as const
 const EFFORT_OPTIONS = [
   { value: 'low', label: 'Low effort' },
   { value: 'medium', label: 'Medium effort' },
   { value: 'high', label: 'High effort' },
+  { value: 'xhigh', label: 'X-High effort' },
+  { value: 'max', label: 'Max effort' },
   { value: 'inherit', label: 'Inherit effort' },
 ] as const
 
@@ -155,6 +162,8 @@ const modelValue = (data: Hud | null): string => (!data?.routing?.enabled ? 'off
 const effortValue = (data: Hud | null): string => data?.routing?.effort || 'inherit'
 const withCurrent = (opts: readonly { value: string; label: string }[], current: string) =>
   opts.some(o => o.value === current) ? [...opts] : [...opts, { value: current, label: current }]
+const supportedOptions = (opts: typeof MODEL_OPTIONS | typeof EFFORT_OPTIONS, available: string[] | undefined, always: string) =>
+  available ? opts.filter(option => option.value === always || available.includes(option.value)) : opts
 
 async function runSteps($: EngineInterface, steps: string[][], ok: string): Promise<void> {
   for (const step of steps) {
@@ -215,136 +224,104 @@ export const register: Register = on => {
     return done
   })
 
-  // ------------------------------------------------------------ band
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey || (await read($, isHidden))) return next(e)
     const data = await read($, hud)
     const err = await read($, fetchError)
     const { Box, Text, Button, Select } = $.ui.resolve(e)
-    const s = data?.session ?? null
-
-    const divider = <Text color="subtle">│</Text>
-    const groups: RenderChildren[] = []
-
-    if (!data) {
-      groups.push(<Text color={err ? 'warning' : 'subtle'}>{err ? `⚠ ${err}` : 'Loading Terser stats…'}</Text>)
-    } else {
-      if (data.enabled === false || data.shadow) {
-        groups.push(<Text color="warning" bold>{data.enabled === false ? 'DISABLED' : 'SHADOW'}</Text>)
-      }
-      // Savings: the headline number.
-      groups.push(
-        <Text>
-          <Text color="success" bold>↓ {tok(s?.saved_tok ?? 0)}</Text>
-          <Text color="subtle"> saved · </Text>
-          <Text color="success">{usd(s?.saved_usd ?? 0)}</Text>
-        </Text>,
-      )
-      // API usage and cost.
-      if (s?.cost_usd != null) {
-        const prompt = (s.input_tok ?? 0) + (s.cache_read_tok ?? 0) + (s.cache_write_tok ?? 0)
-        groups.push(
-          <Text>
-            <Text bold>{usd(s.cost_usd)}</Text>
-            <Text color="subtle"> · {tok(prompt)} in · {tok(s.output_tok)} out</Text>
-          </Text>,
-        )
-      }
-      // Context and cache health.
-      if (s?.ctx_fill != null) {
-        groups.push(
-          <Text>
-            <Text color="subtle">ctx </Text>
-            <Text color={ctxColor(s.ctx_fill)}>{meter(s.ctx_fill, 8)} {pct(s.ctx_fill)}</Text>
-            {s.cache_hit != null && <Text color="subtle"> · cache {pct(s.cache_hit)}</Text>}
-          </Text>,
-        )
-      }
-      if (s?.grade) {
-        groups.push(
-          <Text color={gradeColor(s.grade.letter)} bold inverse>
-            {` ${s.grade.letter} `}
-          </Text>,
-        )
-      }
-      if (err) groups.push(<Text color="warning">⚠ stale</Text>)
-    }
+    const s = data?.session
+    const retained = s?.saved_tok == null
+    const width = e.props.bodyColumns ?? 80
+    const wide = width >= 96
+    const showRouter = width >= 80 && data?.routing && data.routing.supported !== false
+    const showMode = !data || err || data.enabled === false || data.shadow
+    const activeModel = modelValue(data)
 
     return (
       <Box flexDirection="row" alignItems="center" columnGap={1} flexWrap="wrap" paddingX={1}>
         <Text color="claude" bold>◆ Terser</Text>
-        {groups.flatMap(g => [divider, g])}
-        <Box flexGrow={1} />
+        {showMode && <Text color={err || data ? 'warning' : 'subtle'}>{mode(data, err)}</Text>}
         {data && (
-          <Box flexDirection="row" alignItems="center" columnGap={1}>
-            <Text color="subtle">Router</Text>
-            <Select key="router-model" options={withCurrent(MODEL_OPTIONS, modelValue(data))} value={modelValue(data)} onSelect={value => setModel($, value)} />
-            {modelValue(data) !== 'off' && (
-              <Select key="router-effort" options={withCurrent(EFFORT_OPTIONS, effortValue(data))} value={effortValue(data)} onSelect={value => setEffort($, value)} />
-            )}
-          </Box>
+          <Text>
+            <Text color="success" bold tabular>{tok(s?.saved_tok ?? data.lifetime?.saved_tok)}</Text>
+            <Text color="subtle">{retained ? ' retained' : ' saved'}</Text>
+            {wide && s?.saved_usd != null && <Text color="subtle">{savingsMeta(s.saved_usd)}</Text>}
+          </Text>
+        )}
+        {width >= 48 && s?.ctx_fill != null && (
+          <Text>
+            <Text color="subtle">Context </Text>
+            <Text color={ctxColor(s.ctx_fill)} tabular>{wide ? `${meter(s.ctx_fill, 5)} ${pct(s.ctx_fill)}` : pct(s.ctx_fill)}</Text>
+          </Text>
+        )}
+        {wide && s?.cache_hit != null && <Text color="subtle">Cache {pct(s.cache_hit)}</Text>}
+        {wide && s?.cost_usd != null && <Text tabular>{usd(s.cost_usd)} <Text color="subtle">est.</Text></Text>}
+        {width >= 66 && s?.grade && <Text color={gradeColor(s.grade.letter)} bold>Grade {s.grade.letter}</Text>}
+        <Box flexGrow={1} />
+        {showRouter && (
+          <Select key="router-model" label="Router" options={withCurrent(supportedOptions(MODEL_OPTIONS, data.routing?.available_models, 'off'), activeModel)} value={activeModel} onSelect={value => setModel($, value)} />
+        )}
+        {showRouter && wide && activeModel !== 'off' && (
+          <Select key="router-effort" options={withCurrent(supportedOptions(EFFORT_OPTIONS, data.routing?.available_efforts, 'inherit'), effortValue(data))} value={effortValue(data)} onSelect={value => setEffort($, value)} />
         )}
         <Button key="details" label="Details" variant="secondary" onPress={() => void openPane($)} />
-        <Button key="hide" label="✕" plain dimColor onPress={() => update($, isHidden, () => true)} />
+        <Button key="hide" label="Hide" plain dimColor onPress={() => update($, isHidden, () => true)} />
       </Box>
     )
   })
 
-  // ------------------------------------------------------------ details pane
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Select } = $.ui.resolve(e)
     const data = await read($, hud)
     const err = await read($, fetchError)
-    const s = data?.session ?? null
+    const bandHidden = await read($, isHidden)
+    const currentPage = await read($, panePage)
+    const s = data?.session
     const lt = data?.lifetime
     const cols = e.props.bodyColumns ?? 80
-    const cardWidth = cols >= 100 ? Math.floor((cols - 3) / 2) : cols
+    const cardWidth = cols >= 76 ? Math.floor((cols - 1) / 2) : cols
+    const tileCount = cols >= 76 ? 4 : cols >= 34 ? 2 : 1
+    const tileWidth = Math.floor((cols - tileCount + 1) / tileCount)
 
-    const card = (key: string, title: string, children: RenderChildren) => (
+    const card = (key: string, title: string, children: RenderChildren, color = 'claude') => (
       <Box key={key} flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1} width={cardWidth} marginBottom={1}>
-        <Text bold color="claude">{title}</Text>
+        <Text bold color={color}>{title}</Text>
         {children}
       </Box>
     )
-    const row = (k: string, v: RenderChildren, color?: string) => (
-      <Box flexDirection="row" justifyContent="space-between">
-        <Text color="subtle">{k}</Text>
-        <Text color={color} tabular>{v}</Text>
+    const row = (label: string, value: string, color?: string) => (
+      <Box key={label} flexDirection="row" flexWrap="wrap" justifyContent="space-between" columnGap={1}>
+        <Text color="subtle" wrap="wrap">{label}</Text>
+        <Text color={color} tabular wrap="wrap">{value}</Text>
       </Box>
     )
     const tile = (label: string, value: string, sub: string, color?: string) => (
-      <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1} flexGrow={1} minWidth={16}>
-        <Text color="subtle" size="caption">{label}</Text>
-        <Text bold color={color} size="heading">{value}</Text>
-        <Text color="subtle" size="caption">{sub}</Text>
+      <Box key={label} flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1} width={tileWidth}>
+        <Text color="subtle" size="caption" wrap="wrap">{label}</Text>
+        <Text color={color} bold size="heading" tabular>{value}</Text>
+        <Text color="subtle" size="caption" wrap="wrap">{sub}</Text>
       </Box>
     )
-    const catRows = (cats: Cat[]) => {
-      const max = Math.max(1, ...cats.map(c => c.saved_tok))
+    const catRows = (cats: Cat[] | undefined) => {
+      if (!cats?.length) return <Text color="subtle">No savings recorded yet.</Text>
       return cats.map(c => (
-        <Box flexDirection="column">
-          <Box flexDirection="row" justifyContent="space-between">
-            <Text>{catLabel(c.cat)}</Text>
-            <Text tabular>
-              <Text color="success" bold>{tok(c.saved_tok)}</Text>
-              <Text color="subtle"> · {c.pct}% · {c.events} hits</Text>
-            </Text>
-          </Box>
-          <Text color="success">{meter(c.saved_tok / max, Math.max(10, cardWidth - 6), '━', '─')}</Text>
+        <Box key={c.cat} flexDirection="column" marginTop={1}>
+          {row(catLabel(c.cat), `${tok(c.saved_tok)} tokens`, 'success')}
+          <Text color="success">{meter(c.pct / 100, Math.min(28, Math.max(1, cardWidth - 4)), '━', '─')}</Text>
+          <Text color="subtle" size="caption">{c.pct}% fewer tokens · {c.events} events</Text>
         </Box>
       ))
     }
 
     const header = (
-      <Box flexDirection="row" alignItems="center" columnGap={1} marginBottom={1}>
-        <Text bold color="claude">◆ Terser</Text>
-        <Text color="subtle">{data?.version ? `v${data.version}` : ''}</Text>
-        <Text color={data?.enabled === false || data?.shadow ? 'warning' : 'success'}>
-          {data ? (data.enabled === false ? '● disabled' : data.shadow ? '● shadow mode' : '● active') : '…'}
+      <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} marginBottom={1}>
+        <Text bold color="claude" size="heading">◆ Terser</Text>
+        <Text color={err || data?.enabled === false || data?.shadow ? 'warning' : data ? 'success' : 'subtle'}>
+          {mode(data, err)}
         </Text>
         <Box flexGrow={1} />
         <Button key="refresh" label="Refresh" variant="secondary" onPress={() => refresh($)} />
-        <Button key="band" label="Show band" plain onPress={() => update($, isHidden, () => false)} />
+        {bandHidden && <Button key="band" label="Show band" plain onPress={() => update($, isHidden, () => false)} />}
       </Box>
     )
 
@@ -352,130 +329,138 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column">
           {header}
-          <Text color={err ? 'warning' : 'subtle'}>{err ? `⚠ Could not read Terser: ${err}` : 'Loading Terser stats…'}</Text>
+          <Text color={err ? 'warning' : 'subtle'} wrap="wrap">{err ? `Could not load Terser stats. ${err}` : 'Loading Terser stats…'}</Text>
         </Box>
       )
     }
 
-    const window = s?.ctx_window ?? 200000
+    const grade = s?.grade
+    const retained = s?.saved_tok == null
+    const saved = s?.saved_tok ?? lt?.saved_tok
+    const cached = s?.cache_hit == null ? '' : `${pct(s.cache_hit)} cache hit`
+    const contextMeta = [s?.ctx_window ? `${tok(s.ctx_window)} window` : '', cached].filter(Boolean).join(' · ')
     const promptTok = (s?.input_tok ?? 0) + (s?.cache_read_tok ?? 0) + (s?.cache_write_tok ?? 0)
     const pr = data.price
     const features = Object.entries(data.features ?? {})
     const r = data.routing
+    const activeModel = modelValue(data)
 
     return (
       <Box flexDirection="column">
         {header}
-        {err && <Text color="warning">⚠ Last refresh failed: {err}</Text>}
+        {err && <Text color="warning" wrap="wrap">Last refresh failed. {err}</Text>}
+        {s?.error && <Text color="warning" wrap="wrap">Session telemetry is limited. {s.error}</Text>}
 
-        {/* KPI tiles */}
-        <Box flexDirection="row" flexWrap="wrap" columnGap={1} marginBottom={1}>
-          {tile('Saved this session', tok(s?.saved_tok), `≈ ${usd(s?.saved_usd)} · ${s?.events ?? 0} events`, 'success')}
-          {tile('Est. API cost', s?.cost_usd != null ? usd(s.cost_usd) : '–', `${s?.turns ?? 0} turns · ${s?.model || 'model ?'}`)}
-          {tile('Context', pct(s?.ctx_fill), `of ${tok(window)} · peak ${tok(s?.peak_ctx)}`, ctxColor(s?.ctx_fill))}
-          {tile('Quality', s?.grade ? s.grade.letter : '–', s?.grade ? `${s.grade.score}/100` : 'no transcript', gradeColor(s?.grade?.letter))}
+        <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={1} marginBottom={1}>
+          {tile(retained ? 'Retained savings' : 'Session savings', saved == null ? '—' : tok(saved), `Tokens${savingsMeta(s?.saved_usd)}`, 'success')}
+          {tile('Context used', pct(s?.ctx_fill), contextMeta || (s?.ctx_fill == null ? 'Awaiting context' : ''), ctxColor(s?.ctx_fill))}
+          {tile('Est. API cost', usd(s?.cost_usd), s?.turns == null ? 'Awaiting usage' : `${tok(promptTok)} in · ${tok(s.output_tok)} out`)}
+          {tile('Session quality', grade?.letter ?? '—', grade ? `${grade.score} / 100` : 'Awaiting turns', gradeColor(grade?.letter))}
         </Box>
 
-        <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
-          {s?.cost_usd != null &&
-            card('usage', 'API usage', (
+        <Box flexDirection="row" flexWrap="wrap" columnGap={1} marginBottom={1}>
+          {(['overview', 'quality', 'settings'] as const).map(page => {
+            const label = page === 'overview' ? 'Overview' : page === 'quality' ? 'Quality' : 'Settings'
+            const selection = currentPage === page ? { variant: 'secondary' } as const : { plain: true } as const
+            return <Button key={page} label={label} {...selection} onPress={() => update($, panePage, () => page)} />
+          })}
+        </Box>
+
+        {currentPage === 'overview' && (
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+            {!retained && card('session-savings', 'Session savings', catRows(s?.by_cat), 'success')}
+            {card('usage', 'API usage', s?.turns != null || s?.model ? (
               <Box flexDirection="column">
+                {s.model && <Text color="subtle" wrap="wrap">{s.model}</Text>}
+                {row('Turns', String(s.turns ?? '—'))}
                 {row('Uncached input', tok(s.input_tok))}
                 {row('Cache read', tok(s.cache_read_tok))}
                 {row('Cache write', tok(s.cache_write_tok))}
                 {row('Output', tok(s.output_tok))}
                 {row('Prompt total', tok(promptTok))}
-                {row('Cache hit rate', pct(s.cache_hit), s.cache_hit != null && s.cache_hit >= 0.8 ? 'success' : undefined)}
-                <Text color={ctxColor(s.ctx_fill)}>{meter(s.ctx_fill ?? 0, Math.max(10, cardWidth - 4))}</Text>
+                {row('Cache hit rate', pct(s.cache_hit), (s.cache_hit ?? 0) >= 0.8 ? 'success' : undefined)}
+                {row('Peak context', s.peak_ctx == null ? '—' : tok(s.peak_ctx))}
+                {s.ctx_fill != null && <Text color={ctxColor(s.ctx_fill)}>{meter(s.ctx_fill, Math.min(28, Math.max(1, cardWidth - 4)))}</Text>}
               </Box>
-            ))}
-
-          {card('session-savings', 'Savings · this session', (
-            <Box flexDirection="column">
-              {row('Kept out of context', `${tok(s?.saved_tok)} · ≈ ${usd(s?.saved_usd)}`, 'success')}
-              {s?.by_cat && s.by_cat.length > 0 ? catRows(s.by_cat) : <Text color="subtle">No savings yet this session.</Text>}
-            </Box>
-          ))}
-
-          {s?.grade &&
-            card('quality', 'Session quality', (
+            ) : <Text color="subtle" wrap="wrap">Usage appears when a session transcript is available.</Text>, 'suggestion')}
+            {lt && card('lifetime', 'Retained savings', (
               <Box flexDirection="column">
-                {row('Grade', `${s.grade.letter} · ${s.grade.score}/100`, gradeColor(s.grade.letter))}
-                {s.grade.reasons.length === 0 ? (
-                  <Text color="success">No avoidable rework detected.</Text>
-                ) : (
-                  s.grade.reasons.map(reason => <Text color="warning">• {reason}</Text>)
-                )}
-                {row('Tool calls', `${s.tool_calls ?? 0} · ${s.tool_errors ?? 0} failed`)}
-                {row('Repeated reads', String(s.repeated_reads ?? 0))}
-                {row('Quick re-runs', String(s.quick_reruns ?? 0))}
-                {row('Archive expands', String(s.archive_expands ?? 0))}
-                {row('Oversized results', String(s.big_results ?? 0))}
-                {s.top_tools && s.top_tools.length > 0 && (
-                  <Text color="subtle" wrap="wrap">Top: {s.top_tools.slice(0, 6).map(t => `${t.tool} ${t.n}`).join(' · ')}</Text>
-                )}
+                {row('Tokens kept out', tok(lt.saved_tok), 'success')}
+                {row('Recorded events', String(lt.events))}
+                {catRows(lt.by_cat)}
               </Box>
-            ))}
-
-          {r &&
-            card('router', 'Low-cost subagent router', (
-              <Box flexDirection="column" rowGap={1}>
-                <Box flexDirection="row" columnGap={1} flexWrap="wrap">
-                  <Select key="pane-router-model" label="Model" options={withCurrent(MODEL_OPTIONS, modelValue(data))} value={modelValue(data)} onSelect={value => setModel($, value)} />
-                  <Select key="pane-router-effort" label="Effort" options={withCurrent(EFFORT_OPTIONS, effortValue(data))} value={effortValue(data)} onSelect={value => setEffort($, value)} />
-                </Box>
-                <Box flexDirection="column">
-                  {row('Double check', r.verify ? 'on' : 'off')}
-                  {row('Last 7 days', `${r.routed ?? 0} routed · ${r.checked ?? 0} checked · ${r.failed ?? 0} failed`)}
-                  {r.backed_off && <Text color="warning">Auto backoff active: routing paused after failed checks.</Text>}
-                  <Text color="subtle" wrap="wrap">
-                    Only read-only lookups (Explore / research) that set no model are routed; never security, migrations or long briefs.
-                  </Text>
-                </Box>
-              </Box>
-            ))}
-
-          {card('lifetime', 'Savings · all time', (
-            <Box flexDirection="column">
-              {row('Kept out of context', `${tok(lt?.saved_tok)} · ≈ ${usd(lt?.saved_usd)}`, 'success')}
-              {row('Terser events', String(lt?.events ?? 0))}
-              {lt?.by_cat && lt.by_cat.length > 0 && catRows(lt.by_cat)}
-            </Box>
-          ))}
-
-          {(data.index || (data.funnel && data.funnel.length > 0)) &&
-            card('index', 'Code index & read funnel', (
+            ), 'success')}
+            {(data.index || data.funnel?.length) ? card('index', 'Code index & read funnel', (
               <Box flexDirection="column">
-                {data.index && row('Workspace', `${data.index.repo}`)}
+                {data.index && row('Workspace', data.index.repo ?? '—')}
                 {data.index && row('Indexed', `${data.index.files} files · ${data.index.symbols} symbols`)}
                 {(data.funnel ?? []).map(f =>
                   row(`Funnel ${f.tier}`, `${f.served ?? 0} served · ${f.retry ?? 0} retried${f.mismatch ? ` · ${f.mismatch} caught` : ''}`),
                 )}
               </Box>
-            ))}
+            )) : null}
+          </Box>
+        )}
 
-          {features.length > 0 &&
-            card('engines', 'Engines', (
-              <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
-                {features.map(([k, v]) => (
-                  <Text color={v === false ? 'subtle' : 'text'}>
-                    <Text color={v === false ? 'subtle' : 'success'}>{v === false ? '○' : '●'}</Text> {FEATURE_LABEL[k] ?? k}
-                    {typeof v === 'string' ? <Text color="subtle"> {v}</Text> : ''}
-                  </Text>
-                ))}
-              </Box>
-            ))}
-
-          {pr &&
-            card('price', 'Value model', (
+        {currentPage === 'quality' && (
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+            {card('quality', 'Quality breakdown', grade ? (
               <Box flexDirection="column">
-                {row('Input / output', `$${pr.input_per_mtok} / $${pr.output_per_mtok} per MTok`)}
-                {row('Cache write / read', `×${pr.cache_write_mult} / ×${pr.cache_read_mult}`)}
-                <Text color="subtle" wrap="wrap">
-                  A kept-out token counts as 1 cache write + {pr.reread_turns} re-reads. Set price_input_per_mtok and price_output_per_mtok in Terser config to match your model.
-                </Text>
+                {grade.reasons.length === 0 ? <Text color="success" wrap="wrap">No avoidable rework detected.</Text> :
+                  grade.reasons.map((reason, index) => <Text key={index} color="warning" wrap="wrap">• {reason}</Text>)}
+                {row('Tool calls', `${s?.tool_calls ?? 0} · ${s?.tool_errors ?? 0} failed`)}
+                {row('Repeated reads', String(s?.repeated_reads ?? 0))}
+                {row('Quick re-runs', String(s?.quick_reruns ?? 0))}
+                {row('Archive expands', String(s?.archive_expands ?? 0))}
+                {row('Oversized results', String(s?.big_results ?? 0))}
+              </Box>
+            ) : <Text color="subtle" wrap="wrap">Quality details appear after the first recorded turns.</Text>, 'suggestion')}
+            {s?.top_tools?.length ? card('tools', 'Most-used tools', (
+              <Box flexDirection="column">
+                {s.top_tools.slice(0, 6).map(t => row(t.tool, String(t.n)))}
+              </Box>
+            ), 'suggestion') : null}
+          </Box>
+        )}
+
+        {currentPage === 'settings' && (
+          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
+            {r && card('router', 'Subagent router', r.supported === false ? <Text color="subtle">Routing unavailable.</Text> : (
+              <Box flexDirection="column" rowGap={1}>
+                <Text color="subtle" wrap="wrap">Routes eligible read-only lookups to a lower-cost model.</Text>
+                <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+                  <Select key="pane-router-model" label="Model" options={withCurrent(supportedOptions(MODEL_OPTIONS, r.available_models, 'off'), activeModel)} value={activeModel} onSelect={value => setModel($, value)} />
+                  <Select key="pane-router-effort" label="Effort" options={withCurrent(supportedOptions(EFFORT_OPTIONS, r.available_efforts, 'inherit'), effortValue(data))} value={effortValue(data)} onSelect={value => setEffort($, value)} />
+                </Box>
+                <Box flexDirection="column">
+                  {row('Verify results', r.verify ? 'On' : 'Off')}
+                  {row('Routed · last 7 days', String(r.routed ?? 0))}
+                  {row('Verified / failed', `${r.checked ?? 0} / ${r.failed ?? 0}`)}
+                  {r.backed_off && <Text color="warning" wrap="wrap">Routing paused after failed checks.</Text>}
+                </Box>
               </Box>
             ))}
+            {features.length > 0 && card('engines', 'Optimization engines', (
+              <Box flexDirection="column">
+                {features.map(([key, value]) => {
+                  const active = Boolean(value) && value !== 'off'
+                  return row(FEATURE_LABEL[key] ?? key, typeof value === 'string' ? value : active ? 'On' : 'Off', active ? 'success' : 'subtle')
+                })}
+              </Box>
+            ))}
+            {pr && card('price', 'Pricing', (
+              <Box flexDirection="column">
+                {row('Input / output', `$${pr.input_per_mtok} / $${pr.output_per_mtok} per 1M tokens`)}
+                {row('Cache write / read', `×${pr.cache_write_mult} / ×${pr.cache_read_mult}`)}
+                <Text color="subtle" wrap="wrap">Savings value includes {pr.reread_turns} cached re-reads.</Text>
+              </Box>
+            ))}
+          </Box>
+        )}
+
+        <Box flexDirection="row" flexWrap="wrap" columnGap={1} justifyContent="space-between">
+          {data.generated_at ? <Text color="subtle" size="caption">Updated {new Date(data.generated_at * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</Text> : null}
+          {data.version && <Text color="subtle" size="caption">v{data.version}</Text>}
         </Box>
       </Box>
     )

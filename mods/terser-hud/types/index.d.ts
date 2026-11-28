@@ -5,7 +5,7 @@ export type Grade = { letter: string; score: number; reasons: string[] }
 export type HudSession = {
   started_at?: number
   saved_tok?: number
-  saved_usd?: number
+  saved_usd?: number | null
   events?: number
   by_cat?: Cat[]
   model?: string
@@ -14,9 +14,9 @@ export type HudSession = {
   output_tok?: number
   cache_read_tok?: number
   cache_write_tok?: number
-  cost_usd?: number
+  cost_usd?: number | null
   ctx_fill?: number | null
-  ctx_window?: number
+  ctx_window?: number | null
   peak_ctx?: number
   tool_calls?: number
   tool_errors?: number
@@ -43,14 +43,17 @@ export type Hud = {
     cache_read_mult: number
     reread_turns: number
   }
-  lifetime?: { saved_tok: number; saved_usd: number; events: number; by_cat: Cat[] }
+  lifetime?: { saved_tok: number; saved_usd: number | null; events: number; by_cat: Cat[] }
   features?: Record<string, string | boolean | number | null>
   session?: HudSession | null
   index?: { repo?: string; files?: number; symbols?: number } | null
   funnel?: { tier: string; served?: number; retry?: number; mismatch?: number }[]
   routing?: {
     enabled: boolean
+    supported?: boolean
     model: string
+    available_models?: string[]
+    available_efforts?: string[]
     effort?: string
     verify: boolean
     routed?: number
@@ -66,6 +69,7 @@ declare module 'claude-code' {
       hud: Shaped<Hud | null>
       fetchError: string | null
       isHidden: boolean
+      panePage: 'overview' | 'quality' | 'settings'
       autoOpened: boolean
     }
   }

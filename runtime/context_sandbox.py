@@ -241,6 +241,8 @@ def _ensure_fts_table(conn: sqlite3.Connection) -> bool:
 
 
 def _connect(env: dict[str, str] | None = None) -> sqlite3.Connection:
+    from runtime.sqlite_store import configure_writer
+
     p = _db_path(env)
     key = str(p)
     cached_ver = _INITIALIZED_DBS.get(key)
@@ -263,9 +265,11 @@ def _connect(env: dict[str, str] | None = None) -> sqlite3.Connection:
 
     def _open_and_init() -> sqlite3.Connection:
         c = sqlite3.connect(key, timeout=3.0)
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA synchronous=NORMAL")
-        c.execute("PRAGMA temp_store=MEMORY")
+        try:
+            configure_writer(c)
+        except sqlite3.Error:
+            c.close()
+            raise
         c.execute(
             """
             CREATE TABLE IF NOT EXISTS blobs (
@@ -282,7 +286,9 @@ def _connect(env: dict[str, str] | None = None) -> sqlite3.Connection:
 
     try:
         conn = _open_and_init()
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as exc:
+        if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            raise
         heal_sqlite_db(p)
         conn = _open_and_init()
     conn.execute(
@@ -461,7 +467,7 @@ def _ingest_raw_archive(conn: sqlite3.Connection, archive_id: str, env: dict[str
 
 
 def get_latest_archive_id(env: dict[str, str] | None = None) -> str | None:
-    """Return the most recently indexed archive ID across sandbox.db and Rust raw-archives."""
+    """Return the most recent ID across SQLite, native sidecars, and flat fallback files."""
     best_id: str | None = None
     best_ts: float = -1.0
     try:
@@ -473,11 +479,10 @@ def get_latest_archive_id(env: dict[str, str] | None = None) -> str | None:
                     best_ts = float(row[1] or 0.0)
     except Exception:
         pass
-    try:
-        rdir = _raw_archives_dir(env)
-        if rdir.is_dir():
-            for p in rdir.glob("*.txt"):
-                if not _ID_RE.match(p.stem):
+    for directory in (_raw_archives_dir(env), state_home(env) / "archive"):
+        try:
+            for p in directory.glob("*.txt"):
+                if not _ID_RE.fullmatch(p.stem):
                     continue
                 try:
                     mt = p.stat().st_mtime
@@ -486,8 +491,8 @@ def get_latest_archive_id(env: dict[str, str] | None = None) -> str | None:
                 if mt > best_ts:
                     best_ts = mt
                     best_id = p.stem
-    except OSError:
-        pass
+        except OSError:
+            pass
     return best_id
 
 
@@ -496,6 +501,18 @@ def _resolve_id(archive_id: str, env: dict[str, str] | None = None) -> str | Non
     if raw in ("--last", "last", "latest"):
         return get_latest_archive_id(env)
     return raw if _ID_RE.match(raw) else None
+
+
+def _read_disk_archive(archive_id: str, env: dict[str, str] | None) -> str | None:
+    if not _ID_RE.fullmatch(archive_id):
+        return None
+    for folder, raw_sidecar in ((state_home(env) / "archive", False), (_raw_archives_dir(env), True)):
+        try:
+            text = (folder / f"{archive_id}.txt").read_bytes().decode("utf-8", errors="replace")
+            return redact_text(text) if raw_sidecar else text
+        except OSError:
+            continue
+    return None
 
 
 def store_output(
@@ -516,8 +533,8 @@ def store_output(
     now = time.time()
     sess = (session_id if session_id is not None else _session_from_env(env))[:80]
     # Content-addressed ID: identical archived outputs reuse the existing row & FTS5 chunks
-    aid = hashlib.sha256(safe_text.encode("utf-8", errors="replace")).hexdigest()[:12]
-    lines = safe_text.splitlines()
+    encoded = safe_text.encode("utf-8", errors="replace")
+    aid = hashlib.sha256(encoded).hexdigest()[:12]
     try:
         with closing(_connect(env)) as conn:
             with conn:
@@ -529,11 +546,12 @@ def store_output(
                         (now, safe_cmd, sess, aid),
                     )
                     return aid
+                lines = safe_text.splitlines()
                 chunks = _chunk_lines(lines)
                 conn.execute(
                     "INSERT OR REPLACE INTO blobs (id, command, created_at, total_lines, total_bytes, content, session_id) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (aid, safe_cmd, now, len(lines), len(safe_text.encode("utf-8", errors="replace")), safe_text, sess),
+                    (aid, safe_cmd, now, len(lines), len(encoded), safe_text, sess),
                 )
                 _insert_chunks(conn, aid, chunks)
         return aid
@@ -700,7 +718,7 @@ def query_output(
                     (archive_id,),
                 ).fetchone()
             if meta is None:
-                return None
+                return _query_disk_archive(archive_id, query, limit, env, require_hit)
             cmd, total_lines, total_bytes = meta
             hits = _search_chunks(conn, archive_id, query, limit)
             corrected: str | None = None
@@ -728,7 +746,25 @@ def query_output(
                 parts.append(f"--- L{s_ln}-L{e_ln} ---\n{body}")
             return "\n".join(parts)
     except Exception:
+        return _query_disk_archive(archive_id, query, limit, env, require_hit)
+
+
+def _query_disk_archive(
+    archive_id: str, query: str, limit: int, env: dict[str, str] | None, require_hit: bool,
+) -> str | None:
+    from itertools import islice
+
+    content = _read_disk_archive(archive_id, env)
+    if content is None:
         return None
+    needle = query.strip().casefold()
+    hits = list(islice(
+        (f"L{index}: {line}" for index, line in enumerate(content.splitlines(), 1) if needle in line.casefold()),
+        max(0, limit),
+    ))
+    if hits:
+        return "\n".join([f"[Terser Sandbox `{archive_id}`]", *hits])
+    return None if require_hit else f"[Terser Sandbox `{archive_id}`]: no matches for `{query}`."
 
 
 def purge_archives(
@@ -740,7 +776,7 @@ def purge_archives(
 ) -> dict[str, Any]:
     """Delete archives by id (`--last` allowed), by session, or all of them.
 
-    Raw Rust sidecars (`raw-archives/<id>.txt`) for the deleted ids are removed too.
+    On-disk fallback files for the deleted ids are removed too.
     """
     if not (archive_id or session_id or everything):
         return {"error": "Provide `archive_id`, `session`, or `all: true`."}
@@ -770,20 +806,16 @@ def purge_archives(
     except Exception as exc:
         return {"error": f"Purge failed: {type(exc).__name__}"}
     raw_deleted = 0
-    rdir = _raw_archives_dir(env)
-    if everything:
-        targets = list(rdir.glob("*.txt")) if rdir.is_dir() else []
-    else:
-        targets = [rdir / f"{i}.txt" for i in ids]
-    for p in targets:
-        if not _ID_RE.match(p.stem):
-            continue
-        try:
-            if p.is_file():
+    for directory in (_raw_archives_dir(env), state_home(env) / "archive"):
+        targets = directory.glob("*.txt") if everything else (directory / f"{i}.txt" for i in ids)
+        for p in targets:
+            if not _ID_RE.fullmatch(p.stem):
+                continue
+            try:
                 p.unlink()
                 raw_deleted += 1
-        except OSError:
-            continue
+            except OSError:
+                continue
     return {"deleted": len(existing), "raw_deleted": raw_deleted, "ids": ids[:20]}
 
 
@@ -794,27 +826,29 @@ def expand_output(
     end_line: int | None = None,
     env: dict[str, str] | None = None,
 ) -> str | None:
-    """Return a targeted line range (or full text) from sandbox.db."""
+    """Return a targeted line range (or full text) from an archive."""
     resolved = _resolve_id(archive_id, env)
     if not resolved:
         return None
     archive_id = resolved
+    content = None
     try:
         with closing(_connect(env)) as conn:
             row = conn.execute("SELECT content FROM blobs WHERE id = ?", (archive_id,)).fetchone()
             if row is None and _ingest_raw_archive(conn, archive_id, env):
                 row = conn.execute("SELECT content FROM blobs WHERE id = ?", (archive_id,)).fetchone()
-            if row is None:
-                return None
-            content = str(row[0])
-            if start_line is None and end_line is None:
-                return content
-            lines = content.splitlines()
-            s = max(0, (start_line - 1) if start_line else 0)
-            e = min(len(lines), end_line) if end_line else len(lines)
-            return "\n".join(f"L{idx}: {ln}" for idx, ln in enumerate(lines[s:e], start=s + 1))
+            if row is not None:
+                content = str(row[0])
     except Exception:
-        return None
+        pass
+    if content is None:
+        content = _read_disk_archive(archive_id, env)
+    if content is None or (start_line is None and end_line is None):
+        return content
+    lines = content.splitlines()
+    s = max(0, (start_line - 1) if start_line else 0)
+    e = min(len(lines), end_line) if end_line else len(lines)
+    return "\n".join(f"L{idx}: {ln}" for idx, ln in enumerate(lines[s:e], start=s + 1))
 
 
 def record_session_event(

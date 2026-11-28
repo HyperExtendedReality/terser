@@ -34,11 +34,44 @@ class HudFeedTest(unittest.TestCase):
             for r in rows:
                 f.write(json.dumps(r) + "\n")
 
+    def test_hud_resumes_append_and_rebuilds_after_replacement(self) -> None:
+        transcript = self.home / "resume.jsonl"
+
+        def record(tokens):
+            return json.dumps({"type": "assistant", "sessionId": "resume", "message": {
+                "id": "same-message", "model": "claude-sonnet-4-6", "usage": {"input_tokens": tokens},
+            }}) + "\n"
+
+        transcript.write_text(record(100), encoding="utf-8")
+        self._savings([{"cat": "delta", "session_id": "resume", "saved_tok": 8, "raw_tok": 20}])
+        self.assertEqual(hud.snapshot(str(transcript))["session"]["input_tok"], 100)
+        with transcript.open("a", encoding="utf-8") as stream:
+            stream.write(record(120))
+        with (self.home / "savings.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write('{"cat":"delta","session_id":"resume--agent","saved_tok":5,"raw_tok":10}\n')
+        session = hud.snapshot(str(transcript))["session"]
+        self.assertEqual((session["input_tok"], session["turns"], session["saved_tok"]), (120, 1, 13))
+        transcript.write_text(record(200) + record(220), encoding="utf-8")
+        self._savings([{"cat": "delta", "session_id": "resume", "saved_tok": 3, "raw_tok": 20}])
+        session = hud.snapshot(str(transcript))["session"]
+        self.assertEqual((session["input_tok"], session["turns"], session["saved_tok"]), (220, 1, 3))
+
+    def test_malformed_savings_checkpoint_is_rebuilt(self) -> None:
+        self._savings([{"cat": "delta", "session_id": "resume", "saved_tok": 8, "raw_tok": 20}])
+        self.assertEqual(hud.snapshot(session_id="resume")["session"]["saved_tok"], 8)
+        checkpoint = next((self.home / "hud-checkpoints").glob("*.json"))
+        data = json.loads(checkpoint.read_text(encoding="utf-8"))
+        data["state"]["groups"]["resume"]["delta"] = [8]
+        checkpoint.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(hud.snapshot(session_id="resume")["session"]["saved_tok"], 8)
+        repaired = json.loads(checkpoint.read_text(encoding="utf-8"))
+        self.assertEqual(repaired["state"]["groups"]["resume"]["delta"], [1, 20, 8, 0])
+
     def test_lifetime_and_session_split(self) -> None:
         now = time.time()
         self._savings([
             {"ts": now - 1000, "cat": "read_dedup", "raw_tok": 1000, "saved_tok": 900},
-            {"ts": now - 10, "cat": "output_compress", "raw_tok": 200, "saved_tok": 80},
+            {"ts": now - 10, "cat": "output_compress", "raw_tok": 200, "saved_tok": 80, "session_id": "abc"},
         ])
         flags = self.home / "session-flags"
         flags.mkdir()
@@ -64,11 +97,70 @@ class HudFeedTest(unittest.TestCase):
 
     def test_main_prints_one_json_line_without_state(self) -> None:
         out = io.StringIO()
-        with mock.patch.object(sys, "stdout", out):
+        with mock.patch.object(sys, "stdout", out), mock.patch.dict(os.environ, {
+            "TERSER_CLIENT_ID": "", "CODEX_THREAD_ID": "", "ANTIGRAVITY_CONVERSATION_ID": "",
+        }):
             self.assertEqual(hud.main(["--json"]), 0)
         data = json.loads(out.getvalue())
         self.assertEqual(data["lifetime"]["saved_tok"], 0)
         self.assertIsNone(data["session"])
+
+    def test_codex_reads_rollout_and_uses_reported_window(self) -> None:
+        path = self.home / "rollout-fixture.jsonl"
+        self._savings([{"cat": "delta", "raw_tok": 100, "saved_tok": 80, "session_id": "fixture"},
+                       {"cat": "delta", "raw_tok": 100, "saved_tok": 90, "session_id": "different"}])
+        rows = [
+            {"type": "session_meta", "payload": {"id": "fixture"}},
+            {"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "model_context_window": 400_000,
+                "last_token_usage": {"input_tokens": 100_000},
+                "total_token_usage": {"input_tokens": 125_000, "cached_input_tokens": 90_000, "output_tokens": 500},
+            }}},
+        ]
+        path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        data = hud.snapshot(str(path), host="codex")
+        self.assertEqual(data["session"]["ctx_window"], 400_000)
+        self.assertEqual(data["session"]["ctx_fill"], .25)
+        self.assertEqual(data["session"]["saved_tok"], 80)
+        self.assertEqual(data["session"]["model"], "gpt-6.2-sol")
+        self.assertFalse(data["routing"]["supported"])
+
+    def test_statusline_prefers_native_context_and_isolates_savings(self) -> None:
+        from runtime import statusline
+
+        self._savings([{"cat": "delta", "raw_tok": 100, "saved_tok": 80, "session_id": "this"},
+                       {"cat": "delta", "raw_tok": 100, "saved_tok": 90, "session_id": "different"}])
+        text = statusline.render({"session_id": "this", "context_window": {"used_percentage": 12.5}})
+        self.assertIn("saved 80", text)
+        self.assertIn("ctx 12%", text)
+
+    def test_rates_use_provider_dates_and_prompt_sizes(self) -> None:
+        from datetime import date
+
+        from runtime import model_catalog
+
+        before = model_catalog.api_rates("gemini-4-carbon-medium", on=date(2026, 11, 30))
+        after = model_catalog.api_rates("gemini-4-carbon-medium", on=date(2026, 12, 1))
+        self.assertEqual((before["price_input_per_mtok"], after["price_input_per_mtok"]), (2, 4))
+        self.assertEqual(model_catalog.api_rates("claude-haiku-5-5", context_tokens=100_001)["price_input_per_mtok"], .50)
+
+    def test_antigravity_explicit_session_does_not_fall_through_to_latest(self) -> None:
+        with mock.patch("runtime.analytics.latest_antigravity_transcript") as latest:
+            session = hud.snapshot(session_id="missing", host="antigravity")["session"]
+        latest.assert_not_called()
+        self.assertEqual(session["session_id"], "missing")
+        self.assertNotIn("ctx_fill", session)
+
+    def test_claude_transcript_prefers_recorded_id_over_a_copied_filename(self) -> None:
+        path = self.home / "exported-transcript.jsonl"
+        path.write_text(json.dumps({"type": "assistant", "sessionId": "original-id", "message": {
+            "model": "claude-opus-5-5", "usage": {"input_tokens": 30_000},
+        }}), encoding="utf-8")
+        self._savings([{"session_id": "original-id", "raw_tok": 40, "saved_tok": 20}])
+        session = hud.snapshot(str(path), host="claude")["session"]
+        self.assertEqual(session["session_id"], "original-id")
+        self.assertEqual(session["saved_tok"], 20)
 
     def test_antigravity_transcript_auto_discovery_and_parsing(self) -> None:
         now = time.time()

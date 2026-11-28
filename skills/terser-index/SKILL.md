@@ -10,7 +10,7 @@ description: Symbol-first AST navigation, source retrieval, blast radius, and sa
 1. **Discover / route**: `route(task="...")` recommends an action; `menu(query="...")` prints exact arg shapes.
 2. **Locate symbols**: `search_symbols` → then fetch ONLY the exact body with `get_symbol_source` (`symbol_id`, optional `start_line`/`end_line`). Batch several with `get_symbols` (`symbol_ids`).
 3. **One-call task context**: `assemble_task_context` (`task`, `token_budget`).
-4. **Structure**: `get_repo_outline`, `get_file_tree`, `get_file_outline` (`file_path`), `search_text` (`query`).
+4. **Structure**: `get_repo_outline`, `get_file_tree`, `get_file_outline` (`file_path`), `search_text` (`query`, `path`, `limit`, `case_sensitive`). Set `regex: true`, `glob`, or `live: true` for live ripgrep.
 5. **Usage & graph**:
    - `find_references` (`symbol`): every line using the name, definition lines excluded.
    - `find_importers` (`module`: dotted name or repo-relative path): files importing it, tagged `[relative]`/`[name]` when the match is weaker than exact.
@@ -25,7 +25,7 @@ description: Symbol-first AST navigation, source retrieval, blast radius, and sa
 7. **Review**: `get_changed_symbols` (`ref` default worktree vs index, `staged`, `include_untracked`) maps `git diff` hunks to symbols; `find_dead_code` (`limit`, `include_tests`) lists symbols whose name is never referenced. Both are name-based: dynamic dispatch and reflection are not seen.
 8. **Archived output** (from compressed tool results): `search_sandbox` (`archive_id` or `--last`, `query`) runs Porter + trigram search merged by reciprocal rank fusion, and retries once with a spelling correction when nothing matches; `expand_sandbox` reads a line range (omit lines for the full text); `index_sandbox_file` (`path`) indexes a large doc or log; `purge_sandbox` deletes by `archive_id`, `session`, or `all: true`.
 9. **Commands**: `execute_filtered` (`argv`, `intent`, `cwd`) runs a safe command and returns only the matching parts of large output. `execute_batch` (`commands` list, `queries`, `cwd`) runs up to 8 commands in one call the same way.
-10. **Index maintenance**: git repos are indexed automatically in the background at session start (up to `index_auto_init_max_files`). For other folders, or to force a refresh: `order(action="index_folder", args={"path": "<abs-path>"})`. `list_repos` lists indexes; `invalidate_cache` (`repo`) deletes one.
+10. **Index maintenance**: Git repos are indexed in the background at startup and refreshed during active sessions (up to `index_auto_init_max_files`). Reuse the repo ID on follow-ups. For other folders, or to force a refresh: `order(action="index_folder", args={"path": "<abs-path>"})`. `list_repos` lists indexes; `invalidate_cache` (`repo`) deletes one.
 11. **Code Mode** (the work runs locally; only the result comes back):
     - `run_script` (`code`, `language` python|node|bash|powershell, `intent`, `apply`): write a short script instead of reading files. Python scripts get `t`: `t.files(glob)`, `t.grep(rx, glob)`, `t.count(rx, glob)`, `t.symbols(q)`, `t.source(id)`, `t.refs(name)`, `t.read(p, start, end)`, `t.json/toml/csv/ini/py_ast(p)`, and staged edits `t.replace(p, old, new)`, `t.sub(p, rx, repl)`, `t.write(p, text)`, `t.edit_symbol(id, src)`. Print only what you need. Edits come back as a diff unless `apply: true`; a script that fails writes nothing.
     - `code_search` (`all`, `any`, `none` regex lists, `glob`, `mode` files|count|hits): "files that use X but not Y" in one call.
@@ -38,6 +38,7 @@ description: Symbol-first AST navigation, source retrieval, blast radius, and sa
     - `get_class_hierarchy` / `find_implementations` (`symbol`): ancestors, descendants, implementers.
     - `get_symbol_diff` (`symbol`, `ref`): one symbol's change. `get_pr_risk_profile` (`base`): changed symbols scored by refs, tests, churn, size.
     - `get_layer_violations` (`layers` or `[[layers]]` in `.terser/config.toml`), `list_workspaces`, `import_scip` (`path`: a `.scip` file, after which `find_references` is compiler-precise).
+13. **Session usage**: `hud` (`session_id`, `cwd`) shows attributed savings and current context usage when available.
 
 Rules:
 - On small files (< 250 lines) or when you already know exact line numbers, use targeted `read_file` / `Read` with line ranges directly.

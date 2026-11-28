@@ -1,975 +1,706 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Terser HUD</title>
 <style>
   :root {
-    --bg-1: var(--color-background-primary, #0f1117);
-    --bg-2: var(--color-background-secondary, #161a23);
-    --bg-3: var(--color-background-tertiary, #1f2533);
-    --fg-1: var(--color-text-primary, #e6edf3);
-    --fg-2: var(--color-text-secondary, #9aa4b2);
-    --fg-3: var(--color-text-tertiary, #6e7889);
-    --bd-1: var(--color-border-primary, rgba(255, 255, 255, 0.12));
-    --bd-2: var(--color-border-secondary, rgba(255, 255, 255, 0.07));
-    --accent: #14b8a6;
-    --accent-soft: rgba(20, 184, 166, 0.14);
-    --ok: var(--color-text-success, #34d399);
-    --ok-bg: var(--color-background-success, rgba(52, 211, 153, 0.14));
-    --warn: var(--color-text-warning, #fbbf24);
-    --warn-bg: var(--color-background-warning, rgba(251, 191, 36, 0.15));
-    --err: var(--color-text-danger, #f87171);
-    --err-bg: var(--color-background-danger, rgba(248, 113, 113, 0.15));
-    --info: var(--color-text-info, #60a5fa);
-    --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
-    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    --radius: 10px;
+    color-scheme: dark;
+    --surface: var(--color-background-primary, #101218);
+    --panel: var(--color-background-secondary, #181b24);
+    --raised: var(--color-background-tertiary, #222735);
+    --text: var(--color-text-primary, #f0f3fb);
+    --muted: var(--color-text-secondary, #aab4c6);
+    --line: var(--color-border-primary, #303746);
+    --accent: #83eac7;
+    --accent-ink: #0e2924;
+    --violet: #c6b8ff;
+    --warn: #ffc47f;
+    --error: #ff9aa7;
+    --hero: #172621;
+    --font: var(--font-sans, "Segoe UI", system-ui, sans-serif);
   }
-  [data-theme="light"] {
-    --bg-1: var(--color-background-primary, #ffffff);
-    --bg-2: var(--color-background-secondary, #f6f8fa);
-    --bg-3: var(--color-background-tertiary, #eaeef2);
-    --fg-1: var(--color-text-primary, #1f2328);
-    --fg-2: var(--color-text-secondary, #59636e);
-    --fg-3: var(--color-text-tertiary, #818b98);
-    --bd-1: var(--color-border-primary, rgba(31, 35, 40, 0.14));
-    --bd-2: var(--color-border-secondary, rgba(31, 35, 40, 0.08));
-    --accent: #0f766e;
-    --accent-soft: rgba(15, 118, 110, 0.10);
-    --ok: var(--color-text-success, #059669);
-    --ok-bg: var(--color-background-success, rgba(5, 150, 105, 0.12));
-    --warn: var(--color-text-warning, #d97706);
-    --warn-bg: var(--color-background-warning, rgba(217, 119, 6, 0.12));
-    --err: var(--color-text-danger, #dc2626);
-    --err-bg: var(--color-background-danger, rgba(220, 38, 38, 0.12));
-    --info: var(--color-text-info, #2563eb);
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --surface: var(--color-background-primary, #f3f5fa);
+    --panel: var(--color-background-secondary, #fff);
+    --raised: var(--color-background-tertiary, #e9edf5);
+    --text: var(--color-text-primary, #192130);
+    --muted: var(--color-text-secondary, #4f5c71);
+    --line: var(--color-border-primary, #cdd5e2);
+    --accent: #096b50;
+    --accent-ink: #fff;
+    --violet: #58439b;
+    --warn: #864908;
+    --error: #aa263f;
+    --hero: #e6f6ef;
   }
   * { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: var(--bg-1);
-    color: var(--fg-1);
-    font-family: var(--font);
-    font-size: 13px;
-    line-height: 1.45;
-    -webkit-font-smoothing: antialiased;
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--surface); color: var(--text); }
+  body { font: 13px/1.45 var(--font); -webkit-font-smoothing: antialiased; }
+  h1, h2, p, dl, dd { margin: 0; }
+  button, select, input { font: inherit; }
+  button, select, input[type="number"] {
+    min-width: 0; min-height: 34px; color: var(--text); background: var(--raised);
+    border: 1px solid var(--line); border-radius: 8px; padding: 5px 9px;
   }
-  .shell {
-    padding: 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    max-width: 1200px;
-    margin: 0 auto;
+  button, select, summary { cursor: pointer; }
+  button { font-weight: 600; }
+  :is(button, select, input, summary):focus-visible { outline: 2px solid var(--violet); outline-offset: 2px; }
+  :is(button, select):hover:not(:disabled) { border-color: var(--accent); }
+  :is(button, select, input):disabled, button[aria-disabled="true"] { opacity: .58; cursor: default; }
+  .shell { display: grid; gap: 12px; max-width: 940px; padding: 14px; margin: 0 auto; }
+  .masthead, .identity, .actions { display: flex; align-items: center; gap: 9px; }
+  .masthead { justify-content: space-between; flex-wrap: wrap; }
+  .identity { min-width: 0; }
+  .mark {
+    width: 34px; height: 34px; flex: 0 0 34px; border-radius: 10px;
+    background: linear-gradient(140deg, #aaf7da, #61d1b4 65%, #75add5);
+    color: #14362c; display: grid; place-items: center; position: relative;
   }
-
-  /* ---- Docked Status Bar Tab ---- */
-  .status-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px 10px;
-    padding: 8px 12px;
-    background: var(--bg-2);
-    border: 1px solid var(--bd-1);
-    border-radius: var(--radius);
+  .mark::before, .mark::after {
+    content: ""; position: absolute; width: 14px; height: 3px;
+    background: currentColor; transform: skewX(-28deg); border-radius: 1px;
   }
-  .brand {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-    color: var(--accent);
-    white-space: nowrap;
-  }
-  .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--ok);
-    display: inline-block;
-  }
-  .dot.warn { background: var(--warn); }
-  .dot.err { background: var(--err); }
-  .sep {
-    width: 1px;
-    height: 16px;
-    background: var(--bd-1);
-  }
-  .stat {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-  }
-  .stat .v { font-weight: 600; }
-  .stat .sub { color: var(--fg-2); font-size: 12px; }
-  .ok { color: var(--ok); }
+  .mark::before { translate: 1px -3px; }
+  .mark::after { width: 10px; translate: -2px 3px; }
+  h1 { font-size: 18px; font-weight: 750; letter-spacing: -.04em; line-height: 1.1; }
+  .connection, .meta, .label, .fine { color: var(--muted); font-size: 12px; }
+  .connection { display: flex; align-items: center; gap: 5px; margin-top: 4px; }
+  .dot { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: currentColor; }
+  .actions { gap: 6px; }
+  .action-toggle { display: inline-flex; align-items: center; gap: 6px; }
+  .chevron { width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; rotate: 45deg; translate: 0 -2px; }
+  [aria-expanded="true"] > .chevron { rotate: 225deg; translate: 0 1px; }
+  .refresh { min-width: 34px; font-size: 17px; line-height: 1; }
+  [aria-busy="true"] > .refresh-glyph { display: inline-block; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .banner { padding: 9px 11px; border: 1px solid currentColor; border-radius: 8px; overflow-wrap: anywhere; }
+  .ok { color: var(--accent); }
+  .info { color: var(--violet); }
   .warn { color: var(--warn); }
-  .err { color: var(--err); }
-  .info { color: var(--info); }
-  .muted { color: var(--fg-2); }
-
-  .meter-wrap {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
+  .err { color: var(--error); }
+  .overview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .hero, .metric, .card {
+    min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
   }
-  .meter {
-    width: 58px;
-    height: 6px;
-    border-radius: 999px;
-    background: var(--bg-3);
-    overflow: hidden;
-    border: 1px solid var(--bd-2);
+  .hero {
+    grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px; align-items: start; padding: 13px;
+    background:
+      radial-gradient(ellipse at 10% 0%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 70%),
+      repeating-linear-gradient(90deg, transparent 0 23px, color-mix(in srgb, var(--line) 22%, transparent) 23px 24px),
+      var(--hero);
+    border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
   }
-  .meter-fill {
-    height: 100%;
-    border-radius: 999px;
-    background: var(--ok);
-    transition: width 0.25s ease;
+  .hero-number, .metric-number { display: block; font-weight: 730; font-variant-numeric: tabular-nums; line-height: 1.14; letter-spacing: -.05em; overflow-wrap: anywhere; }
+  .hero-number { font-size: clamp(24px, 8vw, 38px); margin: 3px 0; }
+  .hero-context { display: grid; gap: 5px; }
+  .context-number { font-size: 22px; margin-top: 0; }
+  .metric { display: grid; align-content: start; gap: 4px; padding: 10px 12px; }
+  .metric-number { font-size: 22px; }
+  .label { font-weight: 650; }
+  .meta, .label, .fine, .kv, .chip, li { overflow-wrap: anywhere; }
+  .track { display: block; width: 100%; height: 5px; border-radius: 9px; background: var(--raised); overflow: hidden; }
+  .track > span { display: block; height: 100%; border-radius: inherit; background: currentColor; transition: width .25s ease; }
+  .ticker { display: flex; gap: 8px 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  #quick-router { display: flex; align-items: center; gap: 8px; }
+  .details { display: grid; gap: 10px; min-width: 0; }
+  .sections { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; background: var(--panel); padding: 4px; border: 1px solid var(--line); border-radius: 10px; }
+  .sections button { background: transparent; border-color: transparent; padding-inline: 3px; color: var(--muted); }
+  .sections button[aria-pressed="true"] { color: var(--text); border-color: var(--line); background: var(--raised); }
+  .cards { display: grid; gap: 8px; align-items: start; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); }
+  .card { padding: 12px; display: grid; gap: 9px; }
+  .kv { display: flex; justify-content: space-between; gap: 6px 10px; align-items: baseline; }
+  h2 { font-size: 14px; letter-spacing: -.012em; }
+  .kv + .kv { margin-top: 5px; }
+  .kv dt { min-width: min-content; color: var(--muted); overflow-wrap: break-word; }
+  .kv dd { min-width: 0; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .categories { display: grid; gap: 9px; }
+  .category { display: grid; gap: 4px; }
+  .chip-list { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip, .engine-pill { border-radius: 7px; background: var(--raised); border: 1px solid var(--line); }
+  .chip { padding: 3px 7px; color: var(--muted); font-size: 12px; }
+  .engine-pill { display: inline-flex; align-items: center; gap: 6px; text-align: left; }
+  .engine-pill[aria-pressed="true"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .engine-pill[aria-pressed="false"] .dot { background: transparent; border: 1px solid currentColor; }
+  .reasons { margin: 0; padding-inline-start: 18px; }
+  .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .field { display: grid; gap: 4px; min-width: 0; color: var(--muted); }
+  .field > :is(select, input) { width: 100%; }
+  #quick-router > select { width: auto; }
+  .save { background: var(--accent); color: var(--accent-ink); justify-self: start; }
+  summary { color: var(--violet); }
+  details ul { padding-inline-start: 18px; margin-block: 6px; }
+  .footer { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; justify-content: space-between; }
+  @media (min-width: 660px) {
+    .overview { grid-template-columns: minmax(0, 2.3fr) repeat(2, minmax(0, 1fr)); }
+    .hero { grid-column: auto; }
+    .metric { align-content: center; }
   }
-  .meter-fill.warn { background: var(--warn); }
-  .meter-fill.err { background: var(--err); }
-
-  .grade-badge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 22px;
-    height: 20px;
-    padding: 0 6px;
-    border-radius: 6px;
-    font-weight: 700;
-    font-size: 11px;
-    background: var(--ok-bg);
-    color: var(--ok);
+  @media (max-width: 300px) {
+    .shell { padding: 9px; }
+    .hero { gap: 8px; padding: 10px; }
+    .metric { padding: 8px; }
   }
-  .grade-badge.B { background: rgba(96, 165, 250, 0.16); color: var(--info); }
-  .grade-badge.C { background: var(--warn-bg); color: var(--warn); }
-  .grade-badge.D, .grade-badge.F { background: var(--err-bg); color: var(--err); }
-
-  .spacer { flex: 1 1 auto; }
-
-  .bar-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  select, button, input[type="number"] {
-    font-family: inherit;
-    font-size: 12px;
-    color: var(--fg-1);
-    background: var(--bg-3);
-    border: 1px solid var(--bd-1);
-    border-radius: 7px;
-    padding: 4px 8px;
-    outline: none;
-  }
-  select:focus, button:focus-visible, input:focus {
-    border-color: var(--accent);
-  }
-  button {
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-weight: 500;
-    transition: background 0.15s ease, border-color 0.15s ease;
-  }
-  button:hover { border-color: var(--accent); }
-  button.primary {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-    color: var(--accent);
-    font-weight: 600;
-  }
-  button.icon-btn {
-    padding: 4px 7px;
-  }
-
-  /* ---- Banner / Error ---- */
-  .banner {
-    padding: 8px 12px;
-    border-radius: 8px;
-    font-size: 12px;
-    background: var(--warn-bg);
-    color: var(--warn);
-    border: 1px solid var(--bd-1);
-  }
-  .hidden { display: none !important; }
-
-  /* ---- Details Dashboard ---- */
-  .details {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-    gap: 8px;
-  }
-  .kpi {
-    background: var(--bg-2);
-    border: 1px solid var(--bd-1);
-    border-radius: var(--radius);
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .kpi-label { font-size: 11px; color: var(--fg-2); text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi-val { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .kpi-sub { font-size: 11px; color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-  .cards {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-    gap: 10px;
-  }
-  .card {
-    background: var(--bg-2);
-    border: 1px solid var(--bd-1);
-    border-radius: var(--radius);
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .card-title {
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--accent);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .kv {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-    font-size: 12px;
-    font-variant-numeric: tabular-nums;
-  }
-  .kv .k { color: var(--fg-2); }
-  .kv .v { font-weight: 500; text-align: right; }
-
-  .cat-row {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-  .cat-bar {
-    width: 100%;
-    height: 5px;
-    border-radius: 999px;
-    background: var(--bg-3);
-    overflow: hidden;
-  }
-  .cat-bar > div {
-    height: 100%;
-    background: var(--ok);
-    border-radius: 999px;
-  }
-
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .chip {
-    font-size: 11px;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: var(--bg-3);
-    border: 1px solid var(--bd-2);
-    color: var(--fg-2);
-    font-family: var(--mono);
-  }
-  .engine-pill {
-    font-size: 11px;
-    padding: 4px 9px;
-    border-radius: 999px;
-    background: var(--bg-3);
-    border: 1px solid var(--bd-1);
-    color: var(--fg-2);
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .engine-pill.on {
-    background: var(--ok-bg);
-    border-color: rgba(52, 211, 153, 0.35);
-    color: var(--fg-1);
-  }
-  .engine-pill .pdot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--fg-3);
-  }
-  .engine-pill.on .pdot { background: var(--ok); }
-
-  .reasons {
-    margin: 0;
-    padding-left: 16px;
-    font-size: 12px;
-    color: var(--warn);
-  }
-  .price-form {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    margin-top: 2px;
-  }
-  .price-form input { width: 70px; font-variant-numeric: tabular-nums; }
-  .foot {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-size: 11px;
-    color: var(--fg-3);
-    padding: 0 2px;
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
   }
 </style>
 </head>
 <body>
-<div class="shell" id="app">
-  <!-- Docked Status Bar Tab -->
-  <div class="status-bar" role="region" aria-label="Terser Status Bar">
-    <span class="brand">
-      <span class="dot" id="status-dot"></span>
-      <span>◆ Terser</span>
-      <span class="muted" id="ver-label" style="font-weight:500;font-size:11px;"></span>
-    </span>
-    <span class="sep"></span>
-    <span class="stat" title="Tokens kept out of context this session">
-      <span class="v ok" id="bar-saved">↓ 0</span>
-      <span class="sub" id="bar-saved-usd">saved · $0.000</span>
-    </span>
-    <span class="sep"></span>
-    <span class="stat" id="bar-cost-wrap" title="Estimated session API cost and token usage">
-      <span class="v" id="bar-cost">–</span>
-      <span class="sub" id="bar-tokens"></span>
-    </span>
-    <span class="sep" id="sep-ctx"></span>
-    <span class="stat meter-wrap" id="bar-ctx-wrap" title="Current context window fill and cache hit rate">
-      <span class="sub">ctx</span>
-      <span class="meter"><span class="meter-fill" id="bar-ctx-fill" style="width:0%"></span></span>
-      <span class="v" id="bar-ctx-pct">–</span>
-      <span class="sub" id="bar-cache"></span>
-    </span>
-    <span class="grade-badge hidden" id="bar-grade" title="Session quality grade"></span>
-
-    <span class="spacer"></span>
-
-    <span class="bar-actions">
-      <select id="bar-router" aria-label="Low-cost subagent router" title="Low-cost subagent router">
-        <option value="off">Router: Off</option>
-        <option value="flash_lite">Router: Flash Lite</option>
-        <option value="flash">Router: Flash</option>
-        <option value="pro">Router: Pro</option>
-      </select>
-      <button type="button" id="btn-details" class="primary" aria-expanded="false">Details ▾</button>
-      <button type="button" id="btn-refresh" class="icon-btn" title="Refresh now" aria-label="Refresh">↻</button>
-    </span>
-  </div>
-
-  <div id="err-banner" class="banner hidden" role="status"></div>
-
-  <!-- Full Extras & Details Window / Panel -->
-  <div id="details-panel" class="details hidden" role="region" aria-label="Terser Extras Details">
-    <div class="kpi-grid" id="kpi-grid"></div>
-    <div class="cards" id="cards-grid"></div>
-    <div class="foot">
-      <span id="foot-meta">Live telemetry · auto-refresh every 15s</span>
-      <span id="foot-updated"></span>
+<main class="shell" id="app">
+  <header class="masthead">
+    <div class="identity">
+      <span class="mark" aria-hidden="true"></span>
+      <div>
+        <h1>Terser</h1>
+        <p class="connection"><span class="dot" id="status-dot" aria-hidden="true"></span><span id="connection">Connecting</span></p>
+      </div>
     </div>
+    <div class="actions">
+      <button type="button" id="btn-details" class="action-toggle" aria-controls="details-panel" aria-expanded="false" disabled><span id="details-label">Details</span><span class="chevron" aria-hidden="true"></span></button>
+      <button type="button" id="btn-refresh" class="refresh" title="Refresh now" aria-label="Refresh telemetry" disabled><span class="refresh-glyph" aria-hidden="true">↻</span></button>
+    </div>
+  </header>
+  <p id="err-banner" class="banner warn" role="status" hidden></p>
+  <section class="overview" id="telemetry" aria-label="Session overview" hidden>
+    <div class="hero">
+      <div>
+        <p class="label" id="savings-label">Session savings</p>
+        <strong class="hero-number ok" id="bar-saved">—</strong>
+        <p class="meta" id="savings-meta"></p>
+      </div>
+      <div class="hero-context">
+        <p class="label">Context used</p>
+        <strong class="hero-number context-number" id="bar-ctx-pct">—</strong>
+        <span class="track" id="context-track" aria-hidden="true"><span id="bar-ctx-fill"></span></span>
+        <p class="meta" id="context-meta"></p>
+      </div>
+    </div>
+    <div class="metric">
+      <p class="label">Est. API cost</p>
+      <strong class="metric-number" id="bar-cost">—</strong>
+      <p class="meta" id="bar-tokens"></p>
+    </div>
+    <div class="metric">
+      <p class="label">Session quality</p>
+      <strong class="metric-number" id="bar-grade">—</strong>
+      <p class="meta" id="quality-meta"></p>
+    </div>
+  </section>
+  <div class="ticker" id="ticker" hidden>
+    <label class="field" for="bar-router" id="quick-router">Router<select id="bar-router"></select></label>
+    <span class="fine" id="router-status"></span>
   </div>
-</div>
-
+  <section id="details-panel" class="details" aria-label="Terser details" hidden>
+    <nav class="sections" aria-label="HUD sections">
+      <button type="button" data-page="activity" aria-pressed="true" aria-controls="page-activity">Activity</button>
+      <button type="button" data-page="routing" aria-pressed="false" aria-controls="page-routing">Routing</button>
+      <button type="button" data-page="settings" aria-pressed="false" aria-controls="page-settings">Settings</button>
+    </nav>
+    <div class="cards" id="page-activity"></div>
+    <div class="cards" id="page-routing" hidden>
+      <section class="card">
+        <h2>Subagent router</h2>
+        <p class="meta">Routes eligible read-only lookups to a lower-cost model.</p>
+        <div class="fields">
+          <label class="field" for="card-router-model">Target model<select id="card-router-model"></select></label>
+          <label class="field" for="card-router-effort">Reasoning effort<select id="card-router-effort"></select></label>
+        </div>
+        <div id="verify-control"></div>
+        <dl id="routing-stats"></dl>
+      </section>
+      <details class="card" id="model-catalog" hidden>
+        <summary>Antigravity conversation models</summary>
+        <ul id="conversation-models"></ul>
+        <p class="meta">Availability depends on the plan.</p>
+      </details>
+    </div>
+    <div class="cards" id="page-settings" hidden>
+      <section class="card">
+        <h2>Optimization engines</h2>
+        <div class="chip-list" id="engine-controls"></div>
+      </section>
+      <section class="card">
+        <h2>Pricing</h2>
+        <form id="price-form" class="details">
+          <div class="fields">
+            <label class="field" for="price-in">Input $ / 1M tokens<input type="number" step="any" min="0" max="10000" required id="price-in"></label>
+            <label class="field" for="price-out">Output $ / 1M tokens<input type="number" step="any" min="0" max="10000" required id="price-out"></label>
+          </div>
+          <button type="submit" class="save" id="btn-save-price" disabled>Save rates</button>
+        </form>
+        <p class="meta" id="price-meta"></p>
+      </section>
+    </div>
+    <footer class="footer fine"><span id="foot-updated"></span><span id="ver-label"></span></footer>
+  </section>
+</main>
 <script>
 (() => {
   'use strict';
 
-  const CAT_LABEL = {
-    read_dedup: 'Read dedup',
-    read_outline: 'Outline-first reads',
-    read_delta: 'Read deltas',
-    output_compress: 'Output compression',
-    fts_sandbox: 'FTS sandbox',
-    cmd_delta: 'Command deltas',
-    form_repair: 'Form repair',
-    mcp_refetch: 'MCP refetch guard',
+  const byId = (id) => document.getElementById(id);
+  const setText = (id, text) => {
+    const element = byId(id);
+    if (element.textContent !== text) element.textContent = text;
   };
-
+  const show = (id, visible) => { byId(id).hidden = !visible; };
+  const inIframe = window.parent !== window;
+  const pages = [...document.querySelectorAll('[data-page]')];
+  const state = {
+    data: null, feedError: '', configError: '', connected: false, connecting: false, refreshing: false, saving: false,
+    detailsOpen: true, userToggledDetails: false, priceDirty: false, page: 'activity',
+  };
+  const CAT_LABEL = {
+    read_dedup: 'Read dedup', read_outline: 'Outline-first reads', read_delta: 'Read deltas',
+    output_compress: 'Output compression', fts_sandbox: 'FTS sandbox', cmd_delta: 'Command deltas',
+    form_repair: 'Form repair', mcp_refetch: 'MCP refetch guard',
+  };
   const FEATURE_LABEL = {
-    read_cache: 'Read cache',
-    delta_diff: 'Delta reads',
-    outline_first: 'Outline first',
-    form_repair: 'Form repair',
-    bash_compress: 'Shell compress',
-    cmd_delta: 'Cmd deltas',
-    fts_sandbox: 'FTS sandbox',
-    loop_guard: 'Loop guard',
-    mcp_refetch_guard: 'MCP refetch',
-    repo_map: 'Repo map',
-    index_auto_reindex: 'Auto reindex',
-    toolprune: 'Tool prune',
+    read_cache: 'Read cache', delta_diff: 'Delta reads', outline_first: 'Outline first',
+    form_repair: 'Form repair', bash_compress: 'Shell compression', cmd_delta: 'Command deltas',
+    fts_sandbox: 'FTS sandbox', loop_guard: 'Loop guard', mcp_refetch_guard: 'MCP refetch',
+    repo_map: 'Repo map', index_auto_reindex: 'Auto reindex', toolprune: 'Tool prune',
     code_discipline: 'Code discipline',
   };
-
-  const state = {
-    data: null,
-    error: null,
-    detailsOpen: window.innerWidth >= 720,
-    userToggledDetails: false,
-    busy: false,
-    hostCaps: {},
-    hostCtx: {},
-  };
-
-  // ---- Formatters ----
-  const fmtTok = (n) => {
+  const MODEL_LABEL = { flash_lite: 'Flash Lite', flash: 'Flash', pro: 'Pro', haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' };
+  const titleCase = (value) => value.replace(/(^|_)([a-z])/g, (_, prefix, c) => (prefix ? ' ' : '') + c.toUpperCase());
+  const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const compact = (value, digits, unit) => Number(value.toFixed(digits)) + unit;
+  const tok = (n) => {
     const v = Number(n || 0);
-    if (v >= 1e9) return (v / 1e9).toFixed(2) + 'B';
-    if (v >= 1e6) return (v / 1e6).toFixed(1) + 'M';
-    if (v >= 1e3) return (v / 1e3).toFixed(1) + 'k';
+    if (v >= 1e9) return compact(v / 1e9, 2, 'B');
+    if (v >= 1e6) return compact(v / 1e6, 1, 'M');
+    if (v >= 1e3) return compact(v / 1e3, 1, 'k');
     return String(Math.round(v));
   };
-  const fmtUsd = (n) => {
-    const v = Number(n || 0);
-    if (v >= 100) return '$' + v.toFixed(0);
-    if (v >= 1) return '$' + v.toFixed(2);
-    return '$' + v.toFixed(3);
-  };
-  const fmtPct = (f) => (f == null ? '–' : Math.round(Number(f) * 100) + '%');
-  const ctxCls = (f) => (f == null ? '' : f >= 0.85 ? 'err' : f >= 0.7 ? 'warn' : 'ok');
-  const catLabel = (c) => CAT_LABEL[c] || String(c).replace(/_/g, ' ');
-  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
-
-  // ---- Theme / Host Context ----
-  function applyHostContext(ctx) {
-    if (!ctx || typeof ctx !== 'object') return;
-    state.hostCtx = Object.assign({}, state.hostCtx, ctx);
-    if (ctx.theme === 'light' || ctx.theme === 'dark') {
-      document.documentElement.setAttribute('data-theme', ctx.theme);
-    }
-    const vars = ctx.styles && ctx.styles.variables;
-    if (vars && typeof vars === 'object') {
-      for (const [k, v] of Object.entries(vars)) {
-        if (typeof k === 'string' && k.startsWith('--') && typeof v === 'string') {
-          document.documentElement.style.setProperty(k, v);
-        }
-      }
+  const usd = (n) => n == null ? '—' : '$' + Number(n).toFixed(n > 0 && n < .01 ? 4 : 2);
+  const pct = (n) => n == null ? '—' : Math.round(n * 100) + '%';
+  const barWidth = (n) => Math.max(0, Math.min(100, n * 100));
+  const ctxTone = (n) => n == null ? '' : n >= .85 ? 'err' : n >= .7 ? 'warn' : 'ok';
+  const gradeTone = (letter) => ({ A: 'ok', B: 'info', C: 'warn', D: 'err', F: 'err' }[letter] || '');
+  function replaceMarkup(element, html) {
+    if (element.dataset.markup !== html) {
+      element.innerHTML = html;
+      element.dataset.markup = html;
     }
   }
 
-  // ---- SEP-1865 MCP Apps JSON-RPC Bridge ----
+  // MCP Apps JSON-RPC bridge. The host owns the tool connection.
   let nextRpcId = 1;
+  let snapshotScope = {};
+  let configRevision = 0;
+  let lastSize = '';
   const pending = new Map();
-  const inIframe = window.parent && window.parent !== window;
+  const post = (msg) => { if (inIframe) window.parent.postMessage({ jsonrpc: '2.0', ...msg }, '*'); };
+  const notify = (method, params = {}) => post({ method, params });
 
-  function postRpc(msg) {
-    if (!inIframe) return;
-    window.parent.postMessage(msg, '*');
-  }
-
-  function sendRequest(method, params) {
-    if (!inIframe) return Promise.reject(new Error('Not hosted in MCP App iframe'));
+  function request(method, params) {
     const id = nextRpcId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(new Error('Request timed out: ' + method));
+        reject(new Error('Request timed out.'));
       }, 15000);
-      pending.set(id, {
-        resolve: (v) => { clearTimeout(timer); resolve(v); },
-        reject: (e) => { clearTimeout(timer); reject(e); },
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        if (msg.error) reject(new Error(msg.error.message || 'Request failed.'));
+        else resolve(msg.result);
       });
-      postRpc({ jsonrpc: '2.0', id, method, params: params || {} });
+      post({ id, method, params });
     });
   }
 
-  function sendNotification(method, params) {
-    postRpc({ jsonrpc: '2.0', method, params: params || {} });
+  function applyHostContext(ctx) {
+    if (ctx?.theme === 'light' || ctx?.theme === 'dark') document.documentElement.dataset.theme = ctx.theme;
+    for (const [key, value] of Object.entries(ctx?.styles?.variables || {})) {
+      if (key.startsWith('--') && typeof value === 'string') document.documentElement.style.setProperty(key, value);
+    }
   }
 
-  function extractSnapshot(toolResult) {
-    if (!toolResult || typeof toolResult !== 'object') return null;
-    if (toolResult.structuredContent && typeof toolResult.structuredContent === 'object') {
-      return toolResult.structuredContent;
-    }
-    return null;
+  function extractSnapshot(result) {
+    const data = result?.structuredContent;
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
   }
 
-  function ingestSnapshot(snap) {
-    if (!snap) return;
-    state.data = snap;
-    state.error = snap.error && !snap.lifetime ? String(snap.error) : null;
-    if (!state.userToggledDetails && snap.initial_view) {
-      state.detailsOpen = snap.initial_view === 'details';
-    }
+  function ingestSnapshot(data) {
+    if (data.error && !data.lifetime) throw new Error(String(data.error));
+    state.data = data;
+    state.feedError = '';
+    if (!state.userToggledDetails && data.initial_view) state.detailsOpen = data.initial_view === 'details';
     render();
   }
 
   window.addEventListener('message', (event) => {
+    if (!inIframe || event.source !== window.parent) return;
     const msg = event.data;
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
     if ('id' in msg && !msg.method) {
-      const slot = pending.get(msg.id);
-      if (!slot) return;
+      const callback = pending.get(msg.id);
       pending.delete(msg.id);
-      if (msg.error) slot.reject(new Error(msg.error.message || 'RPC error'));
-      else slot.resolve(msg.result);
-      return;
-    }
-    if (msg.method === 'ping' && 'id' in msg) {
-      postRpc({ jsonrpc: '2.0', id: msg.id, result: {} });
-      return;
-    }
-    if (msg.method === 'ui/notifications/host-context-changed') {
+      callback?.(msg);
+    } else if (msg.method === 'ping' && 'id' in msg) {
+      post({ id: msg.id, result: {} });
+    } else if (msg.method === 'ui/notifications/host-context-changed') {
       applyHostContext(msg.params);
     } else if (msg.method === 'ui/notifications/tool-result') {
-      const snap = extractSnapshot(msg.params);
-      if (snap) ingestSnapshot(snap);
-    } else if (msg.method === 'ui/notifications/tool-input') {
-      const args = msg.params && msg.params.arguments;
-      if (args && args.view && !state.userToggledDetails) {
-        state.detailsOpen = args.view === 'details';
-        render();
+      const data = extractSnapshot(msg.params);
+      if (data) {
+        try { ingestSnapshot(data); } catch (error) {
+          state.feedError = error.message;
+          render();
+        }
       }
+    } else if (msg.method === 'ui/notifications/tool-input') {
+      const args = msg.params?.arguments;
+      if (!args) return;
+      const scope = {};
+      if (typeof args.cwd === 'string') scope.cwd = args.cwd;
+      if (typeof args.session_id === 'string') scope.session_id = args.session_id;
+      if (scope.cwd !== snapshotScope.cwd || scope.session_id !== snapshotScope.session_id) snapshotScope = scope;
+      if (args.view && !state.userToggledDetails) state.detailsOpen = args.view === 'details';
+      render();
     }
   });
 
-  async function callServerTool(name, args) {
-    const res = await sendRequest('tools/call', { name, arguments: args || {} });
-    const snap = extractSnapshot(res);
-    if (snap) ingestSnapshot(snap);
-    return res;
+  async function callTool(name, args) {
+    const result = await request('tools/call', { name, arguments: args });
+    if (result?.isError) throw new Error(result.content?.find((item) => item.type === 'text')?.text || 'Tool request failed.');
+    const data = extractSnapshot(result);
+    if (!data) throw new Error('No telemetry returned.');
+    if (data.error && !data.lifetime) throw new Error(String(data.error));
+    return data;
   }
 
   async function refresh() {
-    if (state.busy || !inIframe) return;
-    state.busy = true;
+    if (!state.connected || state.refreshing || state.saving) return;
+    const scope = snapshotScope;
+    const revision = configRevision;
+    const isCurrent = () => scope === snapshotScope && revision === configRevision;
+    state.refreshing = true;
+    renderState();
     try {
-      await callServerTool('terser_hud_snapshot', {});
-      state.error = null;
-    } catch (e) {
-      state.error = e instanceof Error ? e.message : String(e);
-      render();
+      const data = await callTool('terser_hud_snapshot', scope);
+      if (isCurrent()) ingestSnapshot(data);
+    } catch (error) {
+      if (isCurrent()) state.feedError = error.message;
     } finally {
-      state.busy = false;
+      state.refreshing = false;
+      renderState();
+      if (scope !== snapshotScope) void refresh();
     }
   }
 
-  async function updateConfig(updates) {
-    if (!inIframe) return;
+  async function updateConfig(updates, savesPrices = false) {
+    if (!state.connected || state.saving) return;
+    const scope = snapshotScope;
+    configRevision++;
+    state.saving = true;
+    state.configError = '';
+    renderState();
     try {
-      await callServerTool('terser_hud_set_config', { updates });
-      state.error = null;
-    } catch (e) {
-      state.error = e instanceof Error ? e.message : String(e);
+      const data = await callTool('terser_hud_set_config', { ...scope, updates });
+      if (savesPrices) state.priceDirty = false;
+      if (scope === snapshotScope) ingestSnapshot(data);
+    } catch (error) {
+      state.configError = error.message;
+    } finally {
+      state.saving = false;
       render();
+      if (scope !== snapshotScope) void refresh();
     }
   }
 
-  // ---- Auto-resize notification for inline mode ----
-  const reportSize = () => {
-    const h = Math.ceil(document.documentElement.scrollHeight);
-    const w = Math.ceil(document.documentElement.scrollWidth);
-    sendNotification('ui/notifications/size-changed', { width: w, height: h });
+  function reportSize() {
+    const width = Math.ceil(window.innerWidth);
+    const height = Math.ceil(byId('app').getBoundingClientRect().height);
+    const size = width + 'x' + height;
+    if (size === lastSize) return;
+    lastSize = size;
+    notify('ui/notifications/size-changed', { width, height });
+  }
+
+  const row = (label, value, tone = '') => `<div class="kv"><dt>${esc(label)}</dt><dd class="${tone}">${esc(value)}</dd></div>`;
+  const card = (title, body) => `<section class="card"><h2>${esc(title)}</h2>${body}</section>`;
+  const note = (text, tone = '') => `<p class="meta ${tone}">${esc(text)}</p>`;
+  const savings = (data) => {
+    const cats = data?.by_cat || [];
+    if (!cats.length) return note('No savings recorded yet.');
+    return `<div class="categories">${cats.map((cat) => `
+      <div class="category">
+        <dl>${row(CAT_LABEL[cat.cat] || titleCase(cat.cat), tok(cat.saved_tok) + ' tokens', 'ok')}</dl>
+        <span class="track" aria-hidden="true"><span class="ok" style="width:${barWidth(cat.pct / 100)}%"></span></span>
+        ${note(cat.pct + '% fewer tokens · ' + cat.events + ' events')}
+      </div>`).join('')}</div>`;
   };
-  if (typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(reportSize).observe(document.body);
+  const promptTokens = (s) => (s.input_tok || 0) + (s.cache_read_tok || 0) + (s.cache_write_tok || 0);
+
+  function renderSummary(data, s) {
+    const sessionSavings = s.saved_tok != null;
+    const saved = sessionSavings ? s.saved_tok : data.lifetime?.saved_tok;
+    const fill = s.ctx_fill;
+    const grade = s.grade;
+
+    setText('savings-label', sessionSavings ? 'Session savings' : 'Retained savings');
+    setText('bar-saved', saved == null ? '—' : tok(saved));
+    setText('savings-meta', s.saved_usd == null ? 'Tokens kept out' : 'Tokens · ≈ ' + usd(s.saved_usd));
+    setText('bar-ctx-pct', pct(fill));
+    byId('bar-ctx-pct').className = 'hero-number context-number ' + ctxTone(fill);
+    byId('bar-ctx-fill').className = ctxTone(fill);
+    byId('bar-ctx-fill').style.width = barWidth(fill ?? 0) + '%';
+    show('context-track', fill != null);
+    const ctx = [s.ctx_window ? tok(s.ctx_window) + ' window' : '', s.cache_hit == null ? '' : pct(s.cache_hit) + ' cache hit'].filter(Boolean);
+    setText('context-meta', ctx.join(' · ') || (fill == null ? 'Awaiting context data' : ''));
+    setText('bar-cost', usd(s.cost_usd));
+    const hasUsage = s.turns != null || s.input_tok != null || s.output_tok != null;
+    setText('bar-tokens', hasUsage ? tok(promptTokens(s)) + ' in · ' + tok(s.output_tok) + ' out' : 'Awaiting usage');
+    setText('bar-grade', grade?.letter || '—');
+    byId('bar-grade').className = 'metric-number ' + gradeTone(grade?.letter);
+    setText('quality-meta', grade ? grade.score + ' / 100' : 'Awaiting turns');
   }
 
-  // ---- Rendering ----
-  function renderRouterOptions(host, current) {
-    const sel = document.getElementById('bar-router');
-    const isAg = host === 'antigravity';
-    const opts = isAg
-      ? [
-          ['off', 'Router: Off'],
-          ['flash_lite', 'Router: Flash Lite'],
-          ['flash', 'Router: Flash'],
-          ['pro', 'Router: Pro'],
-        ]
-      : [
-          ['off', 'Router: Off'],
-          ['haiku', 'Router: Haiku'],
-          ['sonnet', 'Router: Sonnet'],
-          ['opus', 'Router: Opus'],
-        ];
-    if (!opts.some(([v]) => v === current)) opts.push([current, 'Router: ' + current]);
-    sel.innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
-    sel.value = current;
+  function renderActivity(data, s) {
+    const grade = s.grade;
+    const lifetime = data.lifetime;
+    const cards = [];
+    if (s.saved_tok != null) cards.push(card('Session savings', savings(s)));
+    if (s.turns != null || s.model) {
+      cards.push(card('API usage', (s.model ? note(s.model) : '') + '<dl>' +
+        row('Turns', s.turns ?? '—') + row('Uncached input', tok(s.input_tok)) +
+        row('Cache read', tok(s.cache_read_tok)) + row('Cache write', tok(s.cache_write_tok)) +
+        row('Output', tok(s.output_tok)) + row('Prompt total', tok(promptTokens(s))) +
+        row('Cache hit rate', pct(s.cache_hit)) + row('Peak context', s.peak_ctx == null ? '—' : tok(s.peak_ctx)) + '</dl>'));
+    } else {
+      cards.push(card('API usage', note('Usage appears when a session transcript is available.')));
+    }
+    if (grade) {
+      const reasons = grade.reasons?.length
+        ? `<ul class="reasons warn">${grade.reasons.map((reason) => `<li>${esc(reason)}</li>`).join('')}</ul>`
+        : note('No avoidable rework detected.', 'ok');
+      const tools = (s.top_tools || []).slice(0, 6).map((t) => `<span class="chip">${esc(t.tool)} ×${esc(t.n)}</span>`).join('');
+      cards.push(card('Quality breakdown', reasons + '<dl>' +
+        row('Tool calls', (s.tool_calls ?? 0) + ' · ' + (s.tool_errors ?? 0) + ' failed') +
+        row('Repeated reads', s.repeated_reads ?? 0) + row('Quick re-runs', s.quick_reruns ?? 0) +
+        row('Archive expands', s.archive_expands ?? 0) + row('Oversized results', s.big_results ?? 0) +
+        '</dl>' + (tools ? `<div class="chip-list">${tools}</div>` : '')));
+    }
+    if (lifetime) {
+      cards.push(card('Retained savings', '<dl>' + row('Tokens kept out', tok(lifetime.saved_tok), 'ok') +
+        row('Recorded events', lifetime.events ?? 0) + '</dl>' + savings(lifetime)));
+    }
+    if (data.index || data.funnel?.length) {
+      const index = data.index;
+      const indexRows = index ? row('Workspace', index.repo) + row('Indexed', index.files + ' files · ' + index.symbols + ' symbols') : '';
+      const funnelRows = (data.funnel || []).map((f) => row('Funnel ' + f.tier,
+        (f.served || 0) + ' served · ' + (f.retry || 0) + ' retried' + (f.mismatch ? ' · ' + f.mismatch + ' caught' : ''))).join('');
+      cards.push(card('Code index & read funnel', '<dl>' + indexRows + funnelRows + '</dl>'));
+    }
+    replaceMarkup(byId('page-activity'), cards.join(''));
   }
 
-  function renderCatRows(cats) {
-    if (!cats || cats.length === 0) return '<div class="muted" style="font-size:12px;">No savings recorded yet.</div>';
-    const max = Math.max(1, ...cats.map((c) => Number(c.saved_tok || 0)));
-    return cats.map((c) => {
-      const pctW = Math.max(4, Math.min(100, Math.round((Number(c.saved_tok || 0) / max) * 100)));
-      return `
-        <div class="cat-row">
-          <div class="kv">
-            <span>${esc(catLabel(c.cat))}</span>
-            <span><strong class="ok">${fmtTok(c.saved_tok)}</strong> <span class="muted">· ${esc(c.pct)}% · ${esc(c.events)} hits</span></span>
-          </div>
-          <div class="cat-bar"><div style="width:${pctW}%"></div></div>
-        </div>
-      `;
-    }).join('');
+  function selectOptions(id, options, selected) {
+    const select = byId(id);
+    const list = options.some(([key]) => key === selected) ? options : [...options, [selected, selected]];
+    replaceMarkup(select, list.map(([key, label]) => `<option value="${esc(key)}">${esc(label)}</option>`).join(''));
+    if (select.value !== selected) select.value = selected;
+  }
+
+  function syncToggles(container, toggles) {
+    const inactive = new Set(container.children);
+    const existing = new Map([...inactive].map((button) => [button.dataset.toggle, button]));
+    for (const { key, label, active, mode, unavailable } of toggles) {
+      let button = existing.get(key);
+      if (!button) {
+        button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'engine-pill';
+        button.dataset.toggle = key;
+        const dot = document.createElement('span');
+        dot.className = 'dot';
+        dot.setAttribute('aria-hidden', 'true');
+        button.append(dot, document.createTextNode(label));
+        container.append(button);
+      }
+      inactive.delete(button);
+      button.dataset.mode = mode || '';
+      button.dataset.unavailable = String(Boolean(unavailable));
+      button.setAttribute('aria-pressed', String(active));
+    }
+    for (const button of inactive) button.remove();
+  }
+
+  function renderControls(data) {
+    const r = data.routing || {};
+    const ag = (data.host || 'antigravity') === 'antigravity';
+    const models = r.available_models ?? (ag ? ['flash_lite', 'flash', 'pro'] : ['haiku', 'sonnet', 'opus', 'fable']);
+    const efforts = r.available_efforts ?? (ag ? ['low', 'medium', 'high', 'max'] : ['low', 'medium', 'high', 'xhigh', 'max']);
+    const activeModel = r.enabled ? r.model || (ag ? 'flash' : 'haiku') : 'off';
+    const modelOptions = [['off', 'Off'], ...models.map((key) => [key, MODEL_LABEL[key] || key])];
+    selectOptions('bar-router', modelOptions, activeModel);
+    selectOptions('card-router-model', modelOptions, activeModel);
+    selectOptions('card-router-effort', [['', 'Inherit'], ...efforts.filter(Boolean).map((key) => [key, key === 'xhigh' ? 'X-High' : titleCase(key)])], r.effort || '');
+    setText('router-status', r.supported === false ? 'Routing unavailable' : r.backed_off ? 'Router paused after failed checks' : '');
+    show('quick-router', r.supported !== false);
+    replaceMarkup(byId('routing-stats'), row('Routed · last 7 days', r.routed ?? 0) +
+      row('Verified', r.checked ?? 0) + row('Failed checks', r.failed ?? 0));
+    syncToggles(byId('verify-control'), [{ key: 'subagent_verify', label: 'Verify routed results', active: r.verify !== false, unavailable: r.supported === false }]);
+    show('model-catalog', Boolean(r.conversation_models?.length));
+    replaceMarkup(byId('conversation-models'), (r.conversation_models || []).map((model) => {
+      const retirement = r.conversation_model_retirements?.[model];
+      return `<li>${esc(model)}${retirement ? ' · retires ' + esc(retirement) : ''}</li>`;
+    }).join(''));
+
+    const engines = [
+      { key: 'enabled', label: 'Terser enabled', active: data.enabled !== false },
+      { key: 'shadow', label: 'Shadow mode', active: Boolean(data.shadow) },
+      ...Object.entries(data.features || {}).map(([key, value]) => ({
+        key, label: FEATURE_LABEL[key] || titleCase(key),
+        active: typeof value === 'string' ? value.toLowerCase() !== 'off' : Boolean(value),
+        mode: typeof value === 'string' ? (key === 'toolprune' ? 'propose' : 'minimal') : '',
+      })),
+    ];
+    syncToggles(byId('engine-controls'), engines);
+    const pr = data.price || {};
+    if (!state.priceDirty) {
+      byId('price-in').value = pr.input_per_mtok ?? '';
+      byId('price-out').value = pr.output_per_mtok ?? '';
+    }
+    const multipliers = pr.cache_write_mult != null && pr.cache_read_mult != null
+      ? `Cache write ×${pr.cache_write_mult} · cache read ×${pr.cache_read_mult}. ` : '';
+    setText('price-meta', multipliers + (pr.reread_turns == null ? '' : `Savings value includes ${pr.reread_turns} cached re-reads.`));
+  }
+
+  function renderState() {
+    const data = state.data;
+    const transcriptError = data?.session?.error;
+    const status = state.feedError ? (data ? 'Stale snapshot' : 'Unavailable') : !data ? 'Connecting'
+      : data.enabled === false ? 'Disabled' : data.shadow ? 'Shadow mode' : 'Live telemetry';
+    setText('connection', status);
+    byId('status-dot').className = 'dot ' + (state.feedError || data?.shadow ? 'warn' : data?.enabled === false ? 'err' : data ? 'ok' : '');
+    const error = state.configError ? 'Settings update failed. ' + state.configError
+      : state.feedError ? 'Could not refresh. ' + state.feedError
+      : transcriptError ? 'Session telemetry is limited. ' + transcriptError : '';
+    setText('err-banner', error);
+    show('err-banner', Boolean(error));
+    const refreshButton = byId('btn-refresh');
+    refreshButton.disabled = !inIframe;
+    refreshButton.setAttribute('aria-disabled', String(!inIframe || state.connecting || state.refreshing || state.saving));
+    refreshButton.setAttribute('aria-busy', String(state.connecting || state.refreshing));
+    const disableSettings = !state.connected || state.saving;
+    const disableRouter = disableSettings || data?.routing?.supported === false;
+    for (const id of ['bar-router', 'card-router-model', 'card-router-effort']) byId(id).disabled = disableRouter;
+    for (const id of ['price-in', 'price-out']) byId(id).disabled = disableSettings;
+    byId('btn-save-price').disabled = disableSettings || !state.priceDirty;
+    for (const button of document.querySelectorAll('[data-toggle]')) {
+      button.setAttribute('aria-disabled', String(disableSettings || button.dataset.unavailable === 'true'));
+    }
   }
 
   function render() {
-    const d = state.data;
-    const errEl = document.getElementById('err-banner');
-    if (state.error) {
-      errEl.textContent = '⚠ ' + state.error;
-      errEl.classList.remove('hidden');
-    } else {
-      errEl.classList.add('hidden');
+    const data = state.data;
+    const open = state.detailsOpen && Boolean(data);
+    show('telemetry', Boolean(data));
+    show('ticker', Boolean(data?.routing));
+    show('details-panel', open);
+    byId('btn-details').disabled = !data;
+    byId('btn-details').setAttribute('aria-expanded', String(open));
+    setText('details-label', open ? 'Hide details' : 'Details');
+    for (const button of pages) {
+      const selected = button.dataset.page === state.page;
+      button.setAttribute('aria-pressed', String(selected));
+      show('page-' + button.dataset.page, selected);
     }
-
-    const detailsBtn = document.getElementById('btn-details');
-    const detailsPanel = document.getElementById('details-panel');
-    detailsBtn.textContent = state.detailsOpen ? 'Hide Details ▴' : 'Details ▾';
-    detailsBtn.setAttribute('aria-expanded', String(state.detailsOpen));
-    detailsPanel.classList.toggle('hidden', !state.detailsOpen);
-
-    if (!d) {
-      reportSize();
-      return;
+    if (data) {
+      const session = data.session || {};
+      renderSummary(data, session);
+      renderControls(data);
+      if (open && state.page === 'activity') renderActivity(data, session);
+      setText('foot-updated', data.generated_at ? 'Updated ' + new Date(data.generated_at * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '');
+      setText('ver-label', data.version ? 'v' + data.version : '');
     }
-
-    const s = d.session || {};
-    const lt = d.lifetime || {};
-    const dot = document.getElementById('status-dot');
-    dot.className = 'dot' + (d.enabled === false ? ' err' : d.shadow ? ' warn' : '');
-    document.getElementById('ver-label').textContent = d.version ? 'v' + d.version : '';
-
-    document.getElementById('bar-saved').textContent = '↓ ' + fmtTok(s.saved_tok ?? lt.saved_tok ?? 0);
-    document.getElementById('bar-saved-usd').textContent =
-      (s.saved_tok != null ? 'session' : 'all-time') + ' · ' + fmtUsd(s.saved_usd ?? lt.saved_usd ?? 0);
-
-    const promptTok = Number(s.input_tok || 0) + Number(s.cache_read_tok || 0) + Number(s.cache_write_tok || 0);
-    if (s.cost_usd != null) {
-      document.getElementById('bar-cost').textContent = fmtUsd(s.cost_usd);
-      document.getElementById('bar-tokens').textContent = `${fmtTok(promptTok)} in · ${fmtTok(s.output_tok)} out`;
-    } else {
-      document.getElementById('bar-cost').textContent = fmtTok(lt.saved_tok || 0) + ' total';
-      document.getElementById('bar-tokens').textContent = fmtUsd(lt.saved_usd || 0) + ' saved';
-    }
-
-    const fill = s.ctx_fill;
-    const fillEl = document.getElementById('bar-ctx-fill');
-    const pctEl = document.getElementById('bar-ctx-pct');
-    if (fill != null) {
-      const cls = ctxCls(fill);
-      fillEl.style.width = Math.min(100, Math.round(fill * 100)) + '%';
-      fillEl.className = 'meter-fill ' + cls;
-      pctEl.textContent = fmtPct(fill);
-      pctEl.className = 'v ' + cls;
-      document.getElementById('bar-cache').textContent = s.cache_hit != null ? '· cache ' + fmtPct(s.cache_hit) : '';
-      document.getElementById('bar-ctx-wrap').classList.remove('hidden');
-      document.getElementById('sep-ctx').classList.remove('hidden');
-    } else {
-      document.getElementById('bar-ctx-wrap').classList.add('hidden');
-      document.getElementById('sep-ctx').classList.add('hidden');
-    }
-
-    const gradeEl = document.getElementById('bar-grade');
-    if (s.grade && s.grade.letter) {
-      gradeEl.textContent = s.grade.letter;
-      gradeEl.className = 'grade-badge ' + s.grade.letter;
-    } else {
-      gradeEl.className = 'grade-badge hidden';
-    }
-
-    const r = d.routing || {};
-    const curRouter = r.enabled ? (r.model || (d.host === 'antigravity' ? 'flash' : 'haiku')) : 'off';
-    renderRouterOptions(d.host || 'antigravity', curRouter);
-
-    if (!state.detailsOpen) {
-      reportSize();
-      return;
-    }
-
-    // ---- KPI Tiles ----
-    const win = s.ctx_window || 1000000;
-    document.getElementById('kpi-grid').innerHTML = `
-      <div class="kpi">
-        <div class="kpi-label">Saved · Session</div>
-        <div class="kpi-val ok">${fmtTok(s.saved_tok || 0)}</div>
-        <div class="kpi-sub">≈ ${fmtUsd(s.saved_usd || 0)} · ${s.events || 0} events</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Est. API Cost</div>
-        <div class="kpi-val">${s.cost_usd != null ? fmtUsd(s.cost_usd) : '–'}</div>
-        <div class="kpi-sub">${s.turns || 0} turns · ${esc(s.model || 'no transcript')}</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Context Fill</div>
-        <div class="kpi-val ${ctxCls(s.ctx_fill)}">${fmtPct(s.ctx_fill)}</div>
-        <div class="kpi-sub">of ${fmtTok(win)} · peak ${fmtTok(s.peak_ctx || 0)}</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Session Quality</div>
-        <div class="kpi-val ${s.grade ? (s.grade.letter === 'A' ? 'ok' : s.grade.letter === 'B' ? 'info' : s.grade.letter === 'C' ? 'warn' : 'err') : ''}">${s.grade ? esc(s.grade.letter) : '–'}</div>
-        <div class="kpi-sub">${s.grade ? esc(s.grade.score) + '/100' : 'awaiting turns'}</div>
-      </div>
-    `;
-
-    // ---- Cards ----
-    const cards = [];
-
-    if (s.cost_usd != null) {
-      cards.push(`
-        <div class="card">
-          <div class="card-title"><span>API Usage</span><span class="muted">${esc(s.model || '')}</span></div>
-          <div class="kv"><span class="k">Uncached input</span><span class="v">${fmtTok(s.input_tok)}</span></div>
-          <div class="kv"><span class="k">Cache read</span><span class="v">${fmtTok(s.cache_read_tok)}</span></div>
-          <div class="kv"><span class="k">Cache write</span><span class="v">${fmtTok(s.cache_write_tok)}</span></div>
-          <div class="kv"><span class="k">Output</span><span class="v">${fmtTok(s.output_tok)}</span></div>
-          <div class="kv"><span class="k">Prompt total</span><span class="v">${fmtTok(promptTok)}</span></div>
-          <div class="kv"><span class="k">Cache hit rate</span><span class="v ${s.cache_hit >= 0.8 ? 'ok' : ''}">${fmtPct(s.cache_hit)}</span></div>
-        </div>
-      `);
-    }
-
-    cards.push(`
-      <div class="card">
-        <div class="card-title"><span>Savings · This Session</span><span class="ok">${fmtTok(s.saved_tok || 0)} · ≈ ${fmtUsd(s.saved_usd || 0)}</span></div>
-        ${renderCatRows(s.by_cat)}
-      </div>
-    `);
-
-    cards.push(`
-      <div class="card">
-        <div class="card-title"><span>Savings · All Time</span><span class="ok">${fmtTok(lt.saved_tok || 0)} · ≈ ${fmtUsd(lt.saved_usd || 0)}</span></div>
-        <div class="kv"><span class="k">Total events</span><span class="v">${esc(lt.events || 0)}</span></div>
-        ${renderCatRows(lt.by_cat)}
-      </div>
-    `);
-
-    if (s.grade) {
-      const reasonsHtml = (s.grade.reasons || []).length === 0
-        ? '<div class="ok" style="font-size:12px;">No avoidable rework detected.</div>'
-        : `<ul class="reasons">${s.grade.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`;
-      const topHtml = (s.top_tools || []).length
-        ? `<div class="chips">${s.top_tools.slice(0, 6).map((t) => `<span class="chip">${esc(t.tool)} ×${esc(t.n)}</span>`).join('')}</div>`
-        : '';
-      cards.push(`
-        <div class="card">
-          <div class="card-title"><span>Session Quality &amp; Regret</span><span>${esc(s.grade.letter)} · ${esc(s.grade.score)}/100</span></div>
-          ${reasonsHtml}
-          <div class="kv"><span class="k">Tool calls / failed</span><span class="v">${esc(s.tool_calls || 0)} / ${esc(s.tool_errors || 0)}</span></div>
-          <div class="kv"><span class="k">Repeated reads</span><span class="v">${esc(s.repeated_reads || 0)}</span></div>
-          <div class="kv"><span class="k">Quick re-runs</span><span class="v">${esc(s.quick_reruns || 0)}</span></div>
-          <div class="kv"><span class="k">Archive expands</span><span class="v">${esc(s.archive_expands || 0)}</span></div>
-          <div class="kv"><span class="k">Oversized results</span><span class="v">${esc(s.big_results || 0)}</span></div>
-          ${topHtml}
-        </div>
-      `);
-    }
-
-    const isAgHost = (d.host || 'antigravity') === 'antigravity';
-    const modelOpts = isAgHost
-      ? [['off', 'Off (inherit parent)'], ['flash_lite', 'Flash Lite (cheapest)'], ['flash', 'Flash (recommended)'], ['pro', 'Pro (high)']]
-      : [['off', 'Off (inherit parent)'], ['haiku', 'Haiku (cheapest)'], ['sonnet', 'Sonnet (balanced)'], ['opus', 'Opus (high)']];
-    const effortOpts = isAgHost
-      ? [['', 'Inherit'], ['low', 'Low (fast lookup)'], ['medium', 'Medium (cross-check)'], ['high', 'High (thorough)'], ['max', 'Max (exhaustive)']]
-      : [['', 'Inherit'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'X-High'], ['max', 'Max']];
-    const curModelSel = r.enabled ? (r.model || (isAgHost ? 'flash' : 'haiku')) : 'off';
-    const curEffortSel = r.effort || '';
-    cards.push(`
-      <div class="card">
-        <div class="card-title"><span>Subagent Router</span><span class="muted">${r.enabled ? 'Active' : 'Off'}</span></div>
-        <div class="kv">
-          <span class="k">Target model</span>
-          <select id="card-router-model" style="max-width:170px;">
-            ${modelOpts.map(([v, l]) => `<option value="${esc(v)}" ${v === curModelSel ? 'selected' : ''}>${esc(l)}</option>`).join('')}
-          </select>
-        </div>
-        <div class="kv">
-          <span class="k">Reasoning effort</span>
-          <select id="card-router-effort" style="max-width:170px;">
-            ${effortOpts.map(([v, l]) => `<option value="${esc(v)}" ${v === curEffortSel ? 'selected' : ''}>${esc(l)}</option>`).join('')}
-          </select>
-        </div>
-        <div class="kv">
-          <span class="k">Double-check verify</span>
-          <button type="button" class="engine-pill ${r.verify !== false ? 'on' : ''}" data-toggle="subagent_verify" data-val="${r.verify !== false}"><span class="pdot"></span>${r.verify !== false ? 'On (0-token)' : 'Off'}</button>
-        </div>
-        <div class="kv"><span class="k">Last 7 days</span><span class="v">${esc(r.routed || 0)} routed · ${esc(r.checked || 0)} checked · ${esc(r.failed || 0)} failed</span></div>
-        ${r.backed_off ? '<div class="warn" style="font-size:12px;">Auto-backoff active after failed checks.</div>' : ''}
-        <div class="muted" style="font-size:11px;">Routes simple read-only lookups to a lower-cost model with automatic citation double-checking; never overrides explicit model choices.</div>
-      </div>
-    `);
-
-    if (d.index || (d.funnel && d.funnel.length)) {
-      const funnelRows = (d.funnel || []).map((f) =>
-        `<div class="kv"><span class="k">Funnel ${esc(f.tier)}</span><span class="v">${esc(f.served || 0)} served · ${esc(f.retry || 0)} retried${f.mismatch ? ' · ' + esc(f.mismatch) + ' caught' : ''}</span></div>`
-      ).join('');
-      cards.push(`
-        <div class="card">
-          <div class="card-title"><span>Code Index &amp; Read Funnel</span></div>
-          ${d.index ? `<div class="kv"><span class="k">Workspace</span><span class="v">${esc(d.index.repo)}</span></div>` : ''}
-          ${d.index ? `<div class="kv"><span class="k">Indexed</span><span class="v">${esc(d.index.files)} files · ${esc(d.index.symbols)} symbols</span></div>` : ''}
-          ${funnelRows}
-        </div>
-      `);
-    }
-
-    const featEntries = Object.entries(d.features || {});
-    const isFeatOn = (k, v) => (typeof v === 'string' ? v.toLowerCase() !== 'off' : v !== false);
-    const pills = [
-      `<button type="button" class="engine-pill ${d.enabled !== false ? 'on' : ''}" data-toggle="enabled" data-val="${d.enabled !== false}"><span class="pdot"></span>Master Enabled</button>`,
-      `<button type="button" class="engine-pill ${d.shadow ? 'on' : ''}" data-toggle="shadow" data-val="${Boolean(d.shadow)}"><span class="pdot"></span>Shadow Mode</button>`,
-      ...featEntries.map(([k, v]) => {
-        const on = isFeatOn(k, v);
-        const modeAttr = typeof v === 'string' ? ` data-str-on="${k === 'toolprune' ? 'propose' : 'minimal'}"` : '';
-        return `<button type="button" class="engine-pill ${on ? 'on' : ''}" data-toggle="${esc(k)}" data-val="${on}"${modeAttr}><span class="pdot"></span>${esc(FEATURE_LABEL[k] || k)}</button>`;
-      }),
-    ].join('');
-    cards.push(`
-      <div class="card">
-        <div class="card-title"><span>Engines</span><span class="muted">Click to toggle</span></div>
-        <div class="chips">${pills}</div>
-      </div>
-    `);
-
-    const pr = d.price || {};
-    cards.push(`
-      <div class="card">
-        <div class="card-title"><span>Value &amp; Cost Model</span><span class="muted">$/MTok</span></div>
-        <div class="kv"><span class="k">Cache write / read</span><span class="v">×${esc(pr.cache_write_mult)} / ×${esc(pr.cache_read_mult)}</span></div>
-        <div class="price-form">
-          <label class="muted">In $</label>
-          <input type="number" step="0.05" min="0" id="price-in" value="${esc(pr.input_per_mtok ?? 3)}" />
-          <label class="muted">Out $</label>
-          <input type="number" step="0.05" min="0" id="price-out" value="${esc(pr.output_per_mtok ?? 15)}" />
-          <button type="button" id="btn-save-price">Save</button>
-        </div>
-        <div class="muted" style="font-size:11px;">Kept-out tokens are valued as 1 cache write + ${esc(pr.reread_turns ?? 3)} re-reads.</div>
-      </div>
-    `);
-
-    document.getElementById('cards-grid').innerHTML = cards.join('');
-    document.getElementById('foot-updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
-
-    // Wire dynamic buttons inside cards
-    document.querySelectorAll('[data-toggle]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const key = btn.getAttribute('data-toggle');
-        const cur = btn.getAttribute('data-val') === 'true';
-        const strOn = btn.getAttribute('data-str-on');
-        if (strOn) {
-          updateConfig({ [key]: cur ? 'off' : strOn });
-        } else {
-          updateConfig({ [key]: !cur });
-        }
-      });
-    });
-    const cardModelSel = document.getElementById('card-router-model');
-    if (cardModelSel) {
-      cardModelSel.addEventListener('change', (e) => {
-        const val = e.target.value;
-        const mKey = (state.data && state.data.routing && state.data.routing.model_key)
-          || ((state.data && state.data.host) === 'antigravity' ? 'subagent_cheap_model_antigravity' : 'subagent_cheap_model');
-        if (val === 'off') {
-          void updateConfig({ subagent_model_routing: false });
-        } else {
-          void updateConfig({ subagent_model_routing: true, [mKey]: val });
-        }
-      });
-    }
-    const cardEffortSel = document.getElementById('card-router-effort');
-    if (cardEffortSel) {
-      cardEffortSel.addEventListener('change', (e) => {
-        const val = e.target.value;
-        const eKey = (state.data && state.data.routing && state.data.routing.effort_key)
-          || ((state.data && state.data.host) === 'antigravity' ? 'subagent_cheap_effort_antigravity' : 'subagent_cheap_effort');
-        void updateConfig({ [eKey]: val });
-      });
-    }
-    const savePrice = document.getElementById('btn-save-price');
-    if (savePrice) {
-      savePrice.addEventListener('click', () => {
-        const pin = parseFloat(document.getElementById('price-in').value);
-        const pout = parseFloat(document.getElementById('price-out').value);
-        if (!Number.isNaN(pin) && !Number.isNaN(pout)) {
-          updateConfig({ price_input_per_mtok: pin, price_output_per_mtok: pout });
-        }
-      });
-    }
-
-    reportSize();
+    renderState();
   }
 
-  // ---- Static Controls ----
-  document.getElementById('btn-details').addEventListener('click', () => {
+  byId('btn-details').addEventListener('click', () => {
     state.userToggledDetails = true;
     state.detailsOpen = !state.detailsOpen;
     render();
   });
-
-  document.getElementById('btn-refresh').addEventListener('click', () => {
-    void refresh();
+  byId('btn-refresh').addEventListener('click', () => {
+    if (state.connected) void refresh();
+    else if (inIframe) void connect();
+  });
+  for (const button of pages) button.addEventListener('click', () => {
+    state.page = button.dataset.page;
+    render();
+  });
+  byId('app').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-toggle]');
+    if (!button || button.getAttribute('aria-disabled') === 'true') return;
+    const active = button.getAttribute('aria-pressed') === 'true';
+    const { toggle, mode } = button.dataset;
+    void updateConfig({ [toggle]: mode ? (active ? 'off' : mode) : !active });
   });
 
-  document.getElementById('bar-router').addEventListener('change', (e) => {
-    const val = e.target.value;
-    const mKey = (state.data && state.data.routing && state.data.routing.model_key)
-      || ((state.data && state.data.host) === 'antigravity' ? 'subagent_cheap_model_antigravity' : 'subagent_cheap_model');
-    if (val === 'off') {
-      void updateConfig({ subagent_model_routing: false });
-    } else {
-      void updateConfig({ subagent_model_routing: true, [mKey]: val });
+  function setRouterModel(event) {
+    const value = event.target.value;
+    const key = state.data.routing?.model_key || ((state.data.host || 'antigravity') === 'antigravity' ? 'subagent_cheap_model_antigravity' : 'subagent_cheap_model');
+    void updateConfig(value === 'off' ? { subagent_model_routing: false } : { subagent_model_routing: true, [key]: value });
+  }
+  byId('bar-router').addEventListener('change', setRouterModel);
+  byId('card-router-model').addEventListener('change', setRouterModel);
+  byId('card-router-effort').addEventListener('change', (event) => {
+    const key = state.data.routing?.effort_key || ((state.data.host || 'antigravity') === 'antigravity' ? 'subagent_cheap_effort_antigravity' : 'subagent_cheap_effort');
+    void updateConfig({ [key]: event.target.value });
+  });
+  byId('price-form').addEventListener('input', () => {
+    state.priceDirty = true;
+    byId('btn-save-price').disabled = state.saving;
+  });
+  byId('price-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const input = byId('price-in').valueAsNumber;
+    const output = byId('price-out').valueAsNumber;
+    if (state.priceDirty && Number.isFinite(input) && Number.isFinite(output)) {
+      void updateConfig({ price_input_per_mtok: input, price_output_per_mtok: output }, true);
     }
   });
 
-  // ---- Connect on Load ----
-  async function boot() {
-    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
-      document.documentElement.setAttribute('data-theme', 'light');
-    }
-    if (!inIframe) {
-      state.error = 'Open Terser HUD inside Antigravity 2.0 (Side Pane "+" menu or Plugins sidebar) for live telemetry.';
-      render();
-      return;
-    }
+  async function connect() {
+    if (state.connected || state.connecting) return;
+    state.connecting = true;
+    state.feedError = '';
+    renderState();
     try {
-      const init = await sendRequest('ui/initialize', {
-        appInfo: { name: 'Terser HUD', version: '1.2.0' },
-        appCapabilities: {},
-        protocolVersion: '2026-01-26',
+      const init = await request('ui/initialize', {
+        appInfo: { name: 'Terser HUD', version: '1.2.0' }, appCapabilities: {}, protocolVersion: '2026-01-26',
       });
-      if (init && init.hostCapabilities) state.hostCaps = init.hostCapabilities;
-      if (init && init.hostContext) applyHostContext(init.hostContext);
-      sendNotification('ui/notifications/initialized', {});
+      applyHostContext(init?.hostContext);
+      state.connected = true;
+      notify('ui/notifications/initialized');
+      if (typeof ResizeObserver !== 'undefined') new ResizeObserver(reportSize).observe(byId('app'));
+      render();
       setTimeout(() => { if (!state.data) void refresh(); }, 400);
       setInterval(() => { if (!document.hidden) void refresh(); }, 15000);
-    } catch (e) {
-      state.error = e instanceof Error ? e.message : String(e);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) void refresh(); });
+    } catch (error) {
+      state.feedError = error.message;
+    } finally {
+      state.connecting = false;
       render();
     }
   }
 
-  void boot();
+  if (window.matchMedia('(prefers-color-scheme: light)').matches) document.documentElement.dataset.theme = 'light';
+  if (inIframe) void connect();
+  else {
+    state.feedError = 'Open Terser HUD from the Antigravity sidebar to connect.';
+    render();
+  }
 })();
 </script>
 </body>

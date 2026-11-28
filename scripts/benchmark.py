@@ -204,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--check", action="store_true", help="fail when any layer regresses vs benchmark_baseline.json")
     ap.add_argument("--write-baseline", action="store_true", help="record current served tokens as the new baseline")
+    ap.add_argument("--write-charts", action="store_true", help="regenerate the README's SVG benchmarks")
     args = ap.parse_args(argv)
     rows = run_benchmark()
     print("Terser — Measured Local Token-Savings Benchmark")
@@ -218,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{name:<38} {before:>8,} {after:>8,} {pct:>9.1f}%")
     print("-" * 74)
     tot_pct = (1 - tot_after / max(1, tot_before)) * 100
-    print(f"{'TOTAL (pooled across 8 layers)':<38} {tot_before:>8,} {tot_after:>8,} {tot_pct:>9.1f}%")
+    print(f"{f'TOTAL ({len(rows)} workloads)':<38} {tot_before:>8,} {tot_after:>8,} {tot_pct:>9.1f}%")
     if args.write_baseline:
         BASELINE_PATH.write_text(
             json.dumps({name: after for name, _, after, _ in rows}, indent=2, sort_keys=True) + "\n",
@@ -233,6 +234,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - {line}", file=sys.stderr)
             return 1
         print("No token regressions vs baseline.")
+    if args.write_charts:
+        from scripts.benchmark_charts import write_charts
+
+        write_charts(ROOT / "assets", rows)
+        print("Benchmark charts written to assets/.")
     return 0
 
 

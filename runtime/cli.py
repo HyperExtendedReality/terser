@@ -9,6 +9,8 @@ Commands:
   coach         Run project token-efficiency coaching
   grade         Quality grade (0-100) for the latest session
   statusline    One-line status for Claude Code's statusLine setting (reads stdin JSON)
+  hud --json    Session savings, context usage, and model catalog for the active host
+  failures [N] Recent local tool failure records, with command text and output omitted
   mcp-proxy -- <cmd>  Wrap a stdio MCP server and compress what it returns
   security-report  Secret-leak and config audit for this workspace
   dashboard     Generate/refresh local analytics dashboard
@@ -204,11 +206,15 @@ def _cmd_routing(args: list[str]) -> int:
         val = args[1].strip()
         low = val.lower()
         is_ag = host_override == "antigravity" or (not host_override and low in sv.AGY_SUBAGENT_MODELS)
+        allowed = sv.AGY_SUBAGENT_MODELS if is_ag else sv.CLAUDE_SUBAGENT_MODELS
+        if host_override == "codex" or low not in allowed:
+            print(f"Choose a supported Claude Code or Antigravity routing model ({', '.join(allowed)}).", file=sys.stderr)
+            return 2
         if is_ag:
-            cfg["subagent_cheap_model_antigravity"] = low if low in sv.AGY_SUBAGENT_MODELS else val
+            cfg["subagent_cheap_model_antigravity"] = low
             print(f"Antigravity 2.0 low-cost subagent model set to `{cfg['subagent_cheap_model_antigravity']}` ({save_config(cfg)}).")
         else:
-            cfg["subagent_cheap_model"] = val
+            cfg["subagent_cheap_model"] = low
             print(f"Claude Code low-cost tier set to `{val}` ({save_config(cfg)}).")
         return 0
     if op == "effort" and len(args) >= 2:
@@ -243,7 +249,8 @@ def _cmd_routing(args: list[str]) -> int:
           f"  (double check={'ON' if cfg.get('subagent_verify', True) else 'OFF'})")
     print(f"  Antigravity 2.0: model={cfg.get('subagent_cheap_model_antigravity', 'flash')} (available: {', '.join(sv.AGY_SUBAGENT_MODELS)}),"
           f" effort={cfg.get('subagent_cheap_effort_antigravity') or 'inherit'} (available: {', '.join(sv.AGY_EFFORT_LEVELS)}, inherit)")
-    print(f"  Claude Code    : model={cfg.get('subagent_cheap_model', 'haiku')}, effort={cfg.get('subagent_cheap_effort') or 'inherit'}")
+    print(f"  Claude Code    : model={cfg.get('subagent_cheap_model', 'haiku')} (available: {', '.join(sv.CLAUDE_SUBAGENT_MODELS)}),"
+          f" effort={cfg.get('subagent_cheap_effort') or 'inherit'}")
     print(f"  Last 7 days: {st['routed']} routed, {st['checked']} checked, {st['failed']} failed the double check"
           + ("  -> AUTO BACKOFF active (routing paused)" if st["backed_off"] else ""))
     print("  Routes only read-only lookups (Explore/research, or general-purpose with no write intent)")
@@ -476,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
         print(config_auditor.format_audit(config_auditor.audit_workspace(cwd)))
         return 0
     if cmd == "routing":
-        return _cmd_routing(sub)
+        return _cmd_routing(sub + (["--host", host] if host else []))
     if cmd == "route":
         if not sub:
             print('Usage: terse route "<task description>"', file=sys.stderr)
@@ -486,7 +493,14 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "hud":
         from runtime import hud
 
-        return hud.main(sub + (["--cwd", cwd] if "--cwd" not in sub else []))
+        hud_host = host or (eff_host if "--transcript" not in sub else "")
+        return hud.main(sub + (["--cwd", cwd] if "--cwd" not in sub else []) + (["--host", hud_host] if hud_host else []))
+    if cmd == "failures":
+        from runtime.tool_diagnostics import recent_failures
+
+        limit = min(100, max(1, int(sub[0]))) if sub and sub[0].isdigit() else 20
+        print(json.dumps(recent_failures(limit), indent=2))
+        return 0
     if cmd == "statusline":
         from runtime import statusline
 

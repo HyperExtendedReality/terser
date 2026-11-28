@@ -2024,6 +2024,11 @@ class NativeGateAndWorkerTests(unittest.TestCase):
 
         self._run("UserPromptSubmit", {"session_id": "p1", "prompt": "hi"}, script=self.probe)
         self.assertFalse(self._delegated(), "no queued nudge -> nothing to pop")
+        flags = self.state / "session-flags"
+        flags.mkdir()
+        (flags / "p-refresh.json").write_text(json.dumps({"started_at": 1.0, "index_refresh_checked": 1.0}), encoding="utf-8")
+        self._run("UserPromptSubmit", {"session_id": "p-refresh", "prompt": "hi"}, script=self.probe)
+        self.assertTrue(self._delegated(), "a running session with an overdue index refresh delegates")
         (self.state / "loop-state").mkdir(parents=True, exist_ok=True)
         (self.state / "loop-state" / "p1.json").write_text(json.dumps({"pending_nudge": "slow down"}), encoding="utf-8")
         self._run("UserPromptSubmit", {"session_id": "p1", "prompt": "hi"}, script=self.probe)

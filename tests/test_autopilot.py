@@ -204,12 +204,12 @@ class HealthTests(_Base):
 
 
 class SessionSummaryTests(_Base):
-    def _savings(self, *pairs: tuple[float, int]) -> None:
+    def _savings(self, *pairs: tuple[float, int], session_id: str = "sum-s") -> None:
         log = Path(self.env["TERSER_HOME"]) / "savings.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a", encoding="utf-8") as fh:
             for ts, saved in pairs:
-                fh.write(json.dumps({"ts": ts, "cat": "x", "saved_tok": saved}) + "\n")
+                fh.write(json.dumps({"ts": ts, "cat": "x", "saved_tok": saved, "session_id": session_id}) + "\n")
 
     def test_milestones(self) -> None:
         self.assertFalse(autopilot.next_milestone(4999, 0))
@@ -220,7 +220,7 @@ class SessionSummaryTests(_Base):
     def test_stop_shows_session_savings_at_milestones_only(self) -> None:
         unified_hook.dispatch("SessionStart", {"session_id": "sum-s", "cwd": str(self.tmp)}, host_hint="claude", env=self.env)
         start = time.time()
-        self._savings((start - 1000, 999_999))  # earlier session: excluded
+        self._savings((start + 1, 999_999), session_id="other-session")
         stop = {"session_id": "sum-s"}
         self.assertEqual(unified_hook.dispatch("Stop", stop, host_hint="claude", env=self.env), {})
         self._savings((start + 1, 6000))

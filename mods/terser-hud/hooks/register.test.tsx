@@ -94,10 +94,28 @@ test('the router dropdown switches Terser routing', async ($, on) => {
 
     argvs.length = 0
     const pane = await $.ui.mount({ ...PANE, surface })
+    await pane.press({ key: 'settings' })
     await pane.select({ key: 'pane-router-effort', value: 'medium' })
     expect(argvs.map(a => a.slice(4).join(' '))).toContain('routing effort medium')
     await pane.unmount()
   }
+})
+
+test('a narrow dock keeps quality and routing accessible', async ($, on) => {
+  await setup($, on)
+  const band = await $.ui.mount({ ...BAND, props: { ...BAND.props, bodyColumns: 38 }, surface: 'desktop' })
+  expect(await band.find({ key: 'details' })).toBeDefined()
+  expect(await band.find({ key: 'router-model' })).toBeUndefined()
+  await band.unmount()
+
+  const pane = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 38 }, surface: 'desktop' })
+  await pane.press({ key: 'quality' })
+  expect(await pane.find({ type: 'Text', text: /No avoidable rework/ })).toBeDefined()
+  await pane.press({ key: 'settings' })
+  expect(await pane.find({ key: 'pane-router-model' })).toBeDefined()
+  await pane.press({ key: 'overview' })
+  expect(await pane.find({ type: 'Text', text: /Retained savings/ })).toBeDefined()
+  await pane.unmount()
 })
 
 test('a Python failure names the file and line', async ($, on) => {

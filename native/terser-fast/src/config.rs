@@ -25,6 +25,7 @@ pub struct Config {
     pub fail_streak: i64,
     pub nudge_cooldown_s: f64,
     pub bash_compress: bool,
+    pub cmd_delta: bool,
     pub enhanced_compression: bool,
     pub archive_large_outputs: bool,
     pub archive_threshold_bytes: usize,
@@ -37,6 +38,7 @@ pub struct Config {
     pub fanout_checkpoint: bool,
     pub intent_hints: bool,
     pub session_summary: bool,
+    pub index_auto_init: bool,
 }
 
 impl Default for Config {
@@ -59,6 +61,7 @@ impl Default for Config {
             fail_streak: 3,
             nudge_cooldown_s: 45.0,
             bash_compress: true,
+            cmd_delta: true,
             enhanced_compression: true,
             archive_large_outputs: true,
             archive_threshold_bytes: 16384,
@@ -71,6 +74,7 @@ impl Default for Config {
             fanout_checkpoint: true,
             intent_hints: true,
             session_summary: true,
+            index_auto_init: true,
         }
     }
 }
@@ -211,6 +215,9 @@ pub fn load_config() -> Config {
             if let Some(b) = map.get("session_summary").and_then(|v| v.as_bool()) {
                 cfg.session_summary = b;
             }
+            if let Some(b) = map.get("index_auto_init").and_then(|v| v.as_bool()) {
+                cfg.index_auto_init = b;
+            }
             if let Some(n) = map.get("fail_streak").and_then(|v| v.as_i64()) {
                 cfg.fail_streak = n;
             }
@@ -219,6 +226,9 @@ pub fn load_config() -> Config {
             }
             if let Some(b) = map.get("bash_compress").and_then(|v| v.as_bool()) {
                 cfg.bash_compress = b;
+            }
+            if let Some(b) = map.get("cmd_delta").and_then(|v| v.as_bool()) {
+                cfg.cmd_delta = b;
             }
             if let Some(b) = map.get("enhanced_compression").and_then(|v| v.as_bool()) {
                 cfg.enhanced_compression = b;
@@ -391,12 +401,30 @@ pub fn record_funnel_event(tier: &str, event: &str, host: &str) {
     let ts = (now_secs() * 10.0).round() / 10.0;
     let tier: String = tier.chars().take(32).collect();
     let event: String = event.chars().take(16).collect();
-    let entry = json!({"ts": ts, "host": host, "tier": tier, "ev": event});
+    let mut entry = json!({"ts": ts, "host": host, "tier": tier, "ev": event});
+    add_telemetry_session(&mut entry);
     if let Ok(line) = serde_json::to_string(&entry) {
         if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&log) {
             let _ = writeln!(fh, "{line}");
         }
     }
+}
+
+thread_local! {
+    static SAVINGS_SESSION: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+pub fn set_savings_session(session: String) {
+    SAVINGS_SESSION.with(|sid| *sid.borrow_mut() = session);
+}
+
+fn add_telemetry_session(entry: &mut Value) {
+    SAVINGS_SESSION.with(|sid| {
+        let sid = sid.borrow();
+        if !sid.is_empty() {
+            entry["session_id"] = json!(sid.chars().take(96).collect::<String>());
+        }
+    });
 }
 
 pub fn record_savings(
@@ -417,7 +445,7 @@ pub fn record_savings(
     maybe_rotate_savings(&log);
     let trunc_detail: String = detail.chars().take(100).collect();
     let ts = (now_secs() * 10.0).round() / 10.0;
-    let entry = json!({
+    let mut entry = json!({
         "ts": ts,
         "host": host,
         "cat": category,
@@ -426,6 +454,7 @@ pub fn record_savings(
         "saved_tok": (saved_chars / 4).max(1),
         "detail": trunc_detail,
     });
+    add_telemetry_session(&mut entry);
     if let Ok(line) = serde_json::to_string(&entry) {
         if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&log) {
             let _ = writeln!(fh, "{line}");

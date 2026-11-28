@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import socket
 import statistics
 import subprocess
 import sys
@@ -27,6 +28,13 @@ def _fixtures(workspace: Path) -> list[tuple[str, dict]]:
     return [
         ("PreToolUse", dict(common, tool_name="update_plan", tool_input={"plan": []}, tool_use_id="plan-1")),
         ("PreToolUse", dict(common, **shell)),
+        ("PostToolUse", dict(common, tool_name="update_plan", tool_input={"plan": []},
+                             tool_use_id="plan-2", tool_response={"success": True})),
+        ("PostToolUse", dict(common, **dict(shell, tool_use_id="shell-ok"),
+                             tool_response={"stdout": "Tests passed\n", "stderr": "", "exit_code": 0})),
+        ("PostToolUse", dict(common, tool_name="mcp__plugin_terser_terser-index__search_symbols",
+                            tool_input={"query": "fixture", "limit": 3}, tool_use_id="mcp-ok",
+                            tool_response={"content": [{"type": "text", "text": "Found fixture"}]})),
         ("PostToolUse", dict(common, **shell, tool_response={
             "stdout": "Running tests\n" + "test tests::fixture ... ok\n" * 40,
             "stderr": "error: fixture failure\n", "exit_code": 1,
@@ -44,11 +52,15 @@ def _run_fixture(command: list[str], event: str, payload: dict, state: str) -> d
         env = {k: v for k, v in os.environ.items() if not k.startswith("TERSER_")}
         env["TERSER_HOME"] = work
         env["TERSER_PYTHON_WORKER"] = "0"  # A fresh state dir per sample: a warm worker never pays off
-        run = subprocess.run(
-            [*command, "--host", "codex", "--event", event],
-            input=json.dumps(dict(payload, hook_event_name=event)), text=True, encoding="utf-8",
-            env=env, capture_output=True, timeout=10, check=True,
-        )
+        return _invoke_hook(command, event, payload, env)
+
+
+def _invoke_hook(command: list[str], event: str, payload: dict, env: dict[str, str]) -> dict:
+    run = subprocess.run(
+        [*command, "--host", "codex", "--event", event],
+        input=json.dumps(dict(payload, hook_event_name=event)), text=True, encoding="utf-8",
+        env=env, capture_output=True, timeout=10, check=True,
+    )
     if run.stderr:
         raise ValueError(f"{event} wrote unexpected hook stderr")
     return json.loads(run.stdout) if run.stdout.strip() else {}
@@ -80,9 +92,60 @@ def _workload(path: Path) -> tuple[list[bytes], list[tuple[str | None, str | Non
     return prompts, settings
 
 
+def _sample(label: str, samples: list[float]) -> None:
+    p95 = sorted(samples)[math.ceil(len(samples) * 0.95) - 1]
+    print(f"{label:70} p50 {statistics.median(samples):6.1f} ms | p95 {p95:6.1f} ms")
+
+
+def _warm_worker(native, python, fixtures, expected, state, runs):
+    with tempfile.TemporaryDirectory(dir=state) as home:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TERSER_")}
+        env.update(TERSER_HOME=home, TERSER_PYTHON_WORKER="1")
+        key = hashlib.sha256(python[-1].encode()).hexdigest()[:12]
+        info = Path(home) / f"hook-worker-{key}.json"
+        worker = subprocess.Popen([*python, "--serve-worker", "--worker-key", key], env=env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                if info.is_file() or worker.poll() is not None:
+                    break
+                time.sleep(0.02)
+            try:
+                port = json.loads(info.read_bytes())["port"]
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    pass
+            except (OSError, ValueError, KeyError):
+                print("Warm worker benchmark skipped: local worker IPC is unavailable.")
+                return
+            (Path(home) / f"hook-worker-{key}.lease").touch()
+            address = info.read_bytes()
+            for (event, payload), evidence in zip(fixtures, expected):
+                if event != "PostToolUse":
+                    continue
+                samples = []
+                for i in range(runs + 1):
+                    current = dict(payload, session_id=f"warm-{payload.get('tool_use_id')}-{i}")
+                    started = time.perf_counter()
+                    result = _invoke_hook(native, event, current, env)
+                    elapsed = (time.perf_counter() - started) * 1000
+                    if _model_visible(event, current, result) != evidence:
+                        raise ValueError(f"Warm worker diverged for {payload.get('tool_name')}")
+                    if i:
+                        samples.append(elapsed)
+                _sample(f"Warm Rust {event} {payload.get('tool_name')}", samples)
+            if info.read_bytes() != address:
+                raise ValueError("Warm worker was replaced during the benchmark")
+        finally:
+            if worker.poll() is None:
+                worker.terminate()
+            worker.wait(timeout=5)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=10, help="samples per event and runtime")
+    parser.add_argument("--native", type=Path, help="test a specific locally built native binary")
+    parser.add_argument("--warm", action="store_true", help="also measure the persistent hook worker")
     parser.add_argument("--codex-rollouts", nargs=2, type=Path, metavar=("BASELINE", "CANDIDATE"))
     options = parser.parse_args(argv)
     if options.runs < 1:
@@ -98,12 +161,15 @@ def main(argv: list[str] | None = None) -> int:
     native = ROOT / "bin" / filename
     packaged = native.with_name(filename.replace("terser-fast", "terser-codex"))
     commands = {"Python": python}
-    for binary in (packaged, native):
+    candidates = [options.native.resolve()] if options.native else [packaged, native]
+    for binary in candidates:
         if binary.is_file():
             probe = subprocess.run([str(binary), "--codex-hook-protocol"], input=b"", capture_output=True, timeout=3)
             if probe.returncode == 0 and probe.stdout.strip() == b"1":
                 commands["Rust"] = [str(binary), "--python", sys.executable, "--script", python[-1]]
                 break
+    if options.native and "Rust" not in commands:
+        parser.error("the requested native binary does not support the Codex hook protocol")
 
     with tempfile.TemporaryDirectory() as state:
         workspace = Path(state) / "repo"
@@ -120,9 +186,10 @@ def main(argv: list[str] | None = None) -> int:
                     samples.append((time.perf_counter() - started) * 1000)
                     if actual != evidence:
                         raise ValueError(f"{name} diverged from Python for {event}")
-                p95 = sorted(samples)[math.ceil(len(samples) * 0.95) - 1]
-                print(f"{name:6} {event:14} {payload.get('tool_name', 'subagent'):44} "
-                      f"p50 {statistics.median(samples):6.1f} ms | p95 {p95:6.1f} ms")
+                _sample(f"{name:6} {event:14} {payload.get('tool_name', 'subagent')}", samples)
+
+        if options.warm and "Rust" in commands:
+            _warm_worker(commands["Rust"], python, fixtures, expected, state, options.runs)
 
         lines = ["def fixture():", *[f"    value_{i} = {i}" for i in range(150)], "    return value_87"]
         (workspace / "example.py").write_text("\n".join(lines) + "\n", encoding="utf-8")

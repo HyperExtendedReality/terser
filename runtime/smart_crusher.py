@@ -346,6 +346,8 @@ def _crush_item_list(
     if crushed is None:
         return None
     aid = context_sandbox.store_output(raw_for_archive, command=command or "json_payload", env=env)
+    if not aid:
+        return None
     if is_ndjson:
         crushed["_source"] = "ndjson"
     crushed["_total_items"] = total
@@ -353,8 +355,7 @@ def _crush_item_list(
     crushed["_kept_indices"] = kept_indices
     if error_count:
         crushed["_errors_preserved"] = error_count
-    if aid:
-        crushed["_retrieve"] = context_sandbox.retrieval_hint(aid, "query", env=env).strip("`")
+    crushed["_retrieve"] = context_sandbox.retrieval_hint(aid, "query", env=env).strip("`")
     return crushed
 
 

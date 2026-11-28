@@ -36,7 +36,7 @@ CONTRACT = (
 
 CHEAP_MODELS = {"claude": "haiku", "antigravity": "flash"}
 AGY_SUBAGENT_MODELS = ("flash_lite", "flash", "pro")
-CLAUDE_SUBAGENT_MODELS = ("haiku", "sonnet", "opus")
+CLAUDE_SUBAGENT_MODELS = ("haiku", "sonnet", "opus", "fable")
 # Reasoning effort levels a routed subagent may be pinned to ("" = inherit).
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 AGY_EFFORT_LEVELS = ("low", "medium", "high", "max")

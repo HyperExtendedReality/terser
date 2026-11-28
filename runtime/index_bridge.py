@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +43,7 @@ def find_index_cmd() -> list[str] | None:
 
 
 _AUTO_INDEX_COOLDOWN_S = 6 * 3600
+_REFRESH_INTERVAL_S = 60
 
 
 def _spawn_index_cmd(args: list[str], env: dict[str, str] | None) -> bool:
@@ -67,6 +71,7 @@ def spawn_auto_index(
     *,
     max_files: int = 5000,
     env: dict[str, str] | None = None,
+    refresh: bool = False,
 ) -> bool:
     """Fire-and-forget first-time AST index of an unindexed git workspace.
 
@@ -91,36 +96,79 @@ def spawn_auto_index(
     home = Path.home().resolve()
     if root == home or root.parent == root:
         return False
-    if workspace_index_summary(str(root), env=env) is not None:
+    existing = workspace_index_summary(str(root), env=env)
+    if existing and (existing.get("source_root") != normalize_workspace(str(root)) or not refresh):
         return False
     from runtime.config import workspace_hash
 
     stamp = state_home(env) / "auto-index" / f"{workspace_hash(str(root))}.stamp"
     try:
-        import time
-
-        if stamp.is_file() and time.time() - stamp.stat().st_mtime < _AUTO_INDEX_COOLDOWN_S:
-            return False
+        cooldown = _REFRESH_INTERVAL_S if existing else _AUTO_INDEX_COOLDOWN_S
         stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(str(root), encoding="utf-8")
-        return _spawn_index_cmd(["auto-index", str(root), str(max(1, int(max_files)))], env)
+        if stamp.is_file():
+            if time.time() - stamp.stat().st_mtime < cooldown:
+                return False
+            stamp.unlink(missing_ok=True)
+        with stamp.open("x", encoding="utf-8") as stream:
+            stream.write(str(root))
+        try:
+            return _spawn_index_cmd(["auto-index", str(root), str(max(1, int(max_files)))], env)
+        except OSError:
+            stamp.unlink(missing_ok=True)
+            raise
     except (OSError, ValueError):
         return False
 
 
 def spawn_reindex_file(file_path: str, *, env: dict[str, str] | None = None) -> bool:
-    """Fire-and-forget incremental AST re-indexing on code edits inside indexed repos."""
-    if not file_path or "\x00" in file_path or not _INDEX_MCP_PY.is_file():
+    return spawn_reindex_files([file_path], env=env)
+
+
+def spawn_reindex_files(paths: list[str], *, env: dict[str, str] | None = None) -> bool:
+    """Enqueue a tool's edits together and start at most one drainer per checkout."""
+    if not paths or not _INDEX_MCP_PY.is_file():
         return False
-    p = Path(file_path)
-    if p.suffix.lower() not in _CODE_EXTS:
-        return False
-    if workspace_index_summary(str(p.parent), env=env) is None:
-        return False
-    try:
-        return _spawn_index_cmd(["index-file", file_path], env)
-    except (OSError, ValueError):
-        return False
+    from runtime import index_queue
+
+    folder = code_index_dir(env)
+    groups: dict[str, list[Path]] = {}
+    indexes: dict[Path, dict[str, Any] | None] = {}
+    for item in paths:
+        if not item or "\x00" in item:
+            continue
+        p = Path(item)
+        if p.suffix.lower() not in _CODE_EXTS:
+            continue
+        try:
+            p = p.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if p.parent not in indexes:
+            indexes[p.parent] = workspace_index_summary(str(p.parent), env=env)
+        index = indexes[p.parent]
+        if index:
+            groups.setdefault(index["repo"], []).append(p)
+    queued = False
+    for repo, files in groups.items():
+        try:
+            if (folder / f"{repo}.db").is_file():
+                token = index_queue.enqueue(folder / "dirty", repo, files)
+                if token is not None:
+                    try:
+                        _spawn_index_cmd(["index-dirty", repo, token], env)
+                    except OSError:
+                        index_queue.release(folder / "dirty", repo, token)
+                        raise
+                queued = True
+                continue
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+        for path in files:
+            try:
+                queued = _spawn_index_cmd(["index-file", str(path)], env) or queued
+            except (OSError, ValueError):
+                pass
+    return queued
 
 
 def workspace_index_summary(workspace: str, env: dict[str, str] | None = None) -> dict[str, Any] | None:
@@ -135,6 +183,7 @@ def workspace_index_summary(workspace: str, env: dict[str, str] | None = None) -
         # Prefer tiny ~150B *.meta.json files first (<1ms) before falling back to legacy *.json
         meta_files = list(idx_dir.glob("*.meta.json"))
         legacy_files = [p for p in idx_dir.glob("*.json") if not p.name.endswith(".meta.json")]
+        best = None
         for meta_file in [*meta_files, *legacy_files]:
             if meta_file.name.startswith("_") or meta_file.name in ("config.json", "session_stats.json"):
                 continue
@@ -154,17 +203,24 @@ def workspace_index_summary(workspace: str, env: dict[str, str] | None = None) -
             sr = normalize_workspace(str(data.get("source_root") or ""))
             if not sr:
                 continue
-            if target == sr or target.startswith(sr + "/") or sr.startswith(target + "/"):
+            if target == sr or target.startswith(sr + "/"):
                 default_slug = meta_file.name[:-10] if meta_file.name.endswith(".meta.json") else meta_file.stem
                 repo_id = str(data.get("repo") or default_slug)
+                if meta_file.name.endswith(".meta.json") and not meta_file.with_name(default_slug + ".db").is_file():
+                    continue
                 sym_count = len(data.get("symbols") or []) if isinstance(data.get("symbols"), list) else int(data.get("symbol_count") or 0)
                 file_count = len(data.get("source_files") or []) if isinstance(data.get("source_files"), list) else int(data.get("file_count") or 0)
-                return {
+                candidate = {
                     "repo": repo_id,
                     "source_root": sr,
                     "symbols": sym_count,
                     "files": file_count,
                 }
+                if target == sr:
+                    return candidate
+                if best is None or len(sr) > len(best["source_root"]):
+                    best = candidate
+        return best
     except OSError:
         return None
     return None
@@ -176,14 +232,14 @@ _GREP_SCOPE_KEYS = (
 _GREP_REGEX_CHARS = set(r"*?[](){}^$\|.+")
 
 
-def _grep_answer_once(session_id: str, pattern: str) -> bool:
+def _grep_answer_once(session_id: str, pattern: str, env: dict | None = None) -> bool:
     """True the first time a session sees ``pattern``; an identical retry always runs the real Grep."""
     if not session_id:
         return False
     try:
         from runtime.config import state_home
 
-        d = state_home() / "grep-answer"
+        d = state_home(env) / "grep-answer"
         d.mkdir(parents=True, exist_ok=True)
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)[:80]
         f = d / f"{safe}.json"
@@ -199,20 +255,22 @@ def _grep_answer_once(session_id: str, pattern: str) -> bool:
         return False
 
 
-def try_answer_large_grep(tool_input: dict, cwd: str, session_id: str) -> str | None:
+def try_answer_large_grep(tool_input: dict, cwd: str, session_id: str, *, env: dict | None = None) -> str | None:
     """Answer a plain, repo-wide literal Grep from the index once (an identical retry runs Grep).
 
     Only answers when the result means the same as Grep's: no path/glob/type/case/context options,
     a literal (regex-free) pattern, the cwd is the indexed root, and hits are matched case-sensitively.
     """
-    pattern = str(tool_input.get("pattern") or "").strip()
+    pattern = str(tool_input.get("pattern") or "")
     if not pattern or len(pattern) < 3 or any(c in _GREP_REGEX_CHARS for c in pattern):
         return None
     if any(tool_input.get(k) not in (None, "", False) for k in _GREP_SCOPE_KEYS):
         return None
+    if any(k not in {"pattern", "path", "output_mode", *_GREP_SCOPE_KEYS} for k in tool_input):
+        return None
     if str(tool_input.get("output_mode") or "files_with_matches") == "count":
         return None
-    idx = workspace_index_summary(cwd)
+    idx = workspace_index_summary(cwd, env=env)
     if not idx or normalize_workspace(cwd) != idx.get("source_root"):
         return None  # an index of a sub- or parent folder covers a different file set
     path = str(tool_input.get("path") or "").strip()
@@ -221,9 +279,9 @@ def try_answer_large_grep(tool_input: dict, cwd: str, session_id: str) -> str | 
     try:
         from runtime import index_mcp
 
-        res = index_mcp.dispatch_action("search_text", {"repo": idx["repo"], "query": pattern})
+        res = index_mcp.dispatch_action("search_text", {"repo": idx["repo"], "query": pattern, "case_sensitive": True}, env=env)
         matches = [m for m in (res.get("matches") or []) if pattern in str(m.get("text", ""))]
-        if len(matches) < 25 or not _grep_answer_once(session_id, pattern):
+        if len(matches) < 25 or not _grep_answer_once(session_id, idx["repo"] + ":" + pattern, env):
             return None
         more = "at least " if res.get("truncated") else ""
         lines = [
@@ -235,3 +293,22 @@ def try_answer_large_grep(tool_input: dict, cwd: str, session_id: str) -> str | 
         return "\n".join(lines)
     except Exception:
         return None
+
+
+def task_index_hint(workspace: str, prompt: str, env: dict[str, str]) -> str:
+    """Automatically resolve explicit code identifiers in a prompt to index locations."""
+    terms = list(dict.fromkeys(re.findall(r"`([A-Za-z_][\w.]{1,79})`", prompt[:12000], re.ASCII)))[:5]
+    if not terms or not (idx := workspace_index_summary(workspace, env=env)):
+        return ""
+    from runtime import index_mcp
+    from runtime import user_filters
+
+    result = index_mcp.dispatch_action("search_symbols", {"repo": idx["repo"], "query": " ".join(terms), "limit": 8}, env=env)
+    needles = {term.lower() for term in terms}
+    anchors = []
+    for match in result.get("matches", []):
+        if needles.intersection({str(match.get("name", "")).lower(), str(match.get("qualified_name", "")).lower()}):
+            if user_filters.ignored_by(str(Path(idx["source_root"]) / match["file"]), idx["source_root"], env=env):
+                continue
+            anchors.append(f"{match['file']}:{match['start_line']} `{match['name']}`")
+    return f"[Terser] Index `{idx['repo']}` found " + ", ".join(anchors[:4]) if anchors else ""

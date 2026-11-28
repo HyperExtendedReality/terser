@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextvars import ContextVar
 import os
 import sys
 from pathlib import Path
@@ -277,6 +278,20 @@ def _maybe_rotate_savings(log: Path) -> None:
         pass
 
 
+savings_session: ContextVar[str] = ContextVar("savings_session", default="")
+
+
+def telemetry_session_id(env: dict[str, str] | None = None, *, host: str = "") -> str:
+    src = os.environ if env is None else env
+    hosts = {
+        "antigravity": ("ANTIGRAVITY_CONVERSATION_ID",),
+        "claude": ("CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"),
+        "codex": ("CODEX_THREAD_ID",),
+    }
+    keys = hosts.get(host, hosts.get(src.get("TERSER_CLIENT_ID", ""), ()))
+    return next((src[key].strip()[:96] for key in ("TERSER_SESSION_ID", *keys) if src.get(key, "").strip()), "")
+
+
 def record_savings(
     category: str,
     raw_chars: int,
@@ -285,6 +300,7 @@ def record_savings(
     host: str = "unknown",
     detail: str = "",
     env: dict[str, str] | None = None,
+    session_id: str = "",
 ) -> None:
     """Append a lightweight local-only savings event to ~/.terser/savings.jsonl."""
     saved_chars = max(0, int(raw_chars) - int(served_chars))
@@ -304,6 +320,9 @@ def record_savings(
             "saved_tok": max(1, saved_chars // 4),
             "detail": detail[:100],
         }
+        sid = session_id or savings_session.get() or telemetry_session_id(env, host=host)
+        if sid:
+            entry["session_id"] = sid[:96]
         with open(log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
     except OSError:
@@ -332,6 +351,9 @@ def record_funnel_event(
         except OSError:
             pass
         entry = {"ts": round(time.time(), 1), "host": host, "tier": tier[:32], "ev": event[:16]}
+        sid = savings_session.get() or telemetry_session_id(env, host=host)
+        if sid:
+            entry["session_id"] = sid[:96]
         with open(log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
     except OSError:

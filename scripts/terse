@@ -1,8 +1,19 @@
 #!/bin/sh
 # Terser — POSIX CLI launcher.
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-PLUGIN_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+case "$0" in
+  */*) SCRIPT_DIR="${0%/*}" ;;
+  *) SCRIPT_DIR="." ;;
+esac
+PLUGIN_ROOT="$SCRIPT_DIR/.."
 CLI_PY="$PLUGIN_ROOT/runtime/cli.py"
+
+if [ "${1:-}" = "exec" ] && { [ "${2:-}" = "--" ] || { [ "${2:-}" = "--sid" ] && [ "${4:-}" = "--" ]; }; }; then
+  for native in "$PLUGIN_ROOT/bin/terser-codex" "$PLUGIN_ROOT/bin/terser-fast"; do
+    if [ -x "$native" ] && [ -f "$native.codex-exec-v1" ]; then
+      exec "$native" --codex-cli "$@"
+    fi
+  done
+fi
 
 for py in "${TERSER_PYTHON:-}" python3 /usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3 python; do
   [ -n "$py" ] || continue
