@@ -14,7 +14,7 @@ fn is_error_line(line: &str) -> bool {
     for pfx in ["failed", "error", "fatal", "panic"] {
         if low.starts_with(pfx) {
             let after = trimmed.as_bytes().get(pfx.len()).copied();
-            if after.map_or(true, |b| !b.is_ascii_alphanumeric() && b != b'_') {
+            if after.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_') {
                 return true;
             }
         }
@@ -73,7 +73,7 @@ pub fn drops_error_lines(raw: &str, compressed: &str) -> bool {
             compressed.contains(&needle)
         })
         .count();
-    hits < ((sample.len() + 1) / 2).max(1)
+    hits < sample.len().div_ceil(2).max(1)
 }
 
 pub fn drops_protected_lines(raw: &str, compressed: &str) -> bool {

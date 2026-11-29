@@ -310,10 +310,8 @@ pub fn extract_imports(text: &str) -> Vec<String> {
             Some(rest.trim_end_matches(';'))
         } else if let Some(rest) = t.strip_prefix("import ") {
             Some(rest.trim_end_matches(';'))
-        } else if let Some(rest) = t.strip_prefix("from ") {
-            Some(rest)
         } else {
-            None
+            t.strip_prefix("from ")
         };
         if let Some(segment) = raw {
             for tok in segment.split(|c: char| {

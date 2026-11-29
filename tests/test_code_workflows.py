@@ -61,7 +61,7 @@ class CodeWorkflowTests(unittest.TestCase):
 
         def execute(args, *, env=None):
             barrier.wait(timeout=10)
-            self.assertEqual(Path(args["cwd"]), self.ws)
+            self.assertEqual(Path(args["cwd"]).resolve(), self.ws.resolve())
             if args["name"] == "clean":
                 return {"returncode": 0, "output": "passed"}
             return {"returncode": 2, "stderr": "diagnostic"}

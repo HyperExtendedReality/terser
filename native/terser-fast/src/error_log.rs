@@ -48,7 +48,7 @@ pub fn record_dispatch_stat(bucket: &str) {
     let cur = map.get(bucket).and_then(Value::as_u64).unwrap_or(0);
     map.insert(bucket.to_string(), Value::from(cur.saturating_add(1)));
     map.insert("updated_at".to_string(), Value::from(now_secs()));
-    let _ = atomic_write_json(&path, &Value::Object(map));
+    atomic_write_json(&path, &Value::Object(map));
 }
 
 #[cfg(test)]

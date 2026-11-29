@@ -77,7 +77,7 @@ fn split_simple_tokens(command: &str) -> Vec<String> {
     out
 }
 
-fn first_sub<'a>(toks: &'a [String]) -> &'a str {
+fn first_sub(toks: &[String]) -> &str {
     let rest = &toks[1..];
     if toks[0] == "git" {
         let mut i = 0;

@@ -721,6 +721,7 @@ pub fn host_inline_max_bytes(host: &str) -> Option<usize> {
 }
 
 /// Truncate `text` to `max_bytes` UTF-8 bytes using a newline-aligned 38% head / 62% tail split.
+#[allow(dead_code)]
 pub fn truncate_head_tail_utf8(text: &str, max_bytes: usize, notice: &str) -> String {
     if text.is_empty() || max_bytes == 0 {
         return String::new();
