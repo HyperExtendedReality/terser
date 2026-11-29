@@ -198,6 +198,145 @@ def check_regressions(rows: list[tuple[str, int, int, float]], baseline: dict[st
     return failures
 
 
+def run_native_speedup(runs: int = 7) -> list[tuple[str, float, float, float]]:
+    """Measure median wall-clock latency (ms) of native Rust binaries vs existing Python fallbacks."""
+    import os
+    import statistics
+    import subprocess
+    import time
+
+    fast_bin = ROOT / "bin" / ("terser-fast.exe" if os.name == "nt" else "terser-fast")
+    exec_bin = ROOT / "bin" / ("terser-exec.exe" if os.name == "nt" else "terser-exec")
+    if not fast_bin.is_file() or not exec_bin.is_file():
+        raise FileNotFoundError("Build native binaries first (bin/terser-fast and bin/terser-exec).")
+
+    def _median_ms(fn) -> float:
+        fn()  # warmup
+        samples = []
+        for _ in range(runs):
+            t0 = time.perf_counter()
+            fn()
+            samples.append((time.perf_counter() - t0) * 1000.0)
+        return statistics.median(samples)
+
+    rows: list[tuple[str, float, float, float]] = []
+    with tempfile.TemporaryDirectory(prefix="terser-native-bench-") as td:
+        tmp = Path(td)
+        state = tmp / "state"
+        ws = tmp / "repo"
+        ws.mkdir(parents=True)
+        (ws / ".git").mkdir()
+        (ws / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+        # Create 40 deterministic Rust/TS/Go files for repo scanning
+        for i in range(40):
+            ext = (".rs", ".ts", ".go")[i % 3]
+            if ext == ".rs":
+                body = f"use std::fs;\npub struct Svc{i} {{ id: usize }}\npub fn handle_{i}(x: usize) -> usize {{ x + {i} }}\n"
+            elif ext == ".ts":
+                body = f"import {{ core }} from './core';\nexport class Handler{i} {{ run() {{ return {i}; }} }}\nexport function run_{i}(a: number) {{ return a + {i}; }}\n"
+            else:
+                body = f"package svc\nimport \"fmt\"\ntype Worker{i} struct {{ ID int }}\nfunc Process{i}(n int) int {{ fmt.Println(n); return n + {i} }}\n"
+            (ws / f"mod_{i:02d}{ext}").write_text(body, encoding="utf-8")
+
+        base_env = {**os.environ, "TERSER_HOME": str(state), "TERSER_PYTHON_WORKER": "0"}
+        hook_py = str(ROOT / "runtime" / "unified_hook.py")
+        comp_py = str(ROOT / "runtime" / "output_compressor.py")
+
+        # Seed clean form-repair gate + session flags for fair native vs Python comparison
+        (state / "session-flags").mkdir(parents=True, exist_ok=True)
+        (state / "session-flags" / "bench-sid.json").write_text(
+            json.dumps({"brief_sent": True, "index_refresh_checked": time.time(), "started_at": time.time()}),
+            encoding="utf-8",
+        )
+        (state / "config.json").write_text(
+            json.dumps({"subagent_model_routing": True, "form_repair": False}),
+            encoding="utf-8",
+        )
+
+        # 1. PreToolUse (run_command wrap)
+        pre_cmd_payload = json.dumps({
+            "conversationId": "bench-sid",
+            "workspacePaths": [str(ws)],
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git status -sb"}},
+        }).encode("utf-8")
+        py_cmd_ms = _median_ms(lambda: subprocess.run(
+            [sys.executable, "-E", "-s", "-X", "utf8", hook_py, "--host", "antigravity", "--event", "PreToolUse"],
+            input=pre_cmd_payload, env=base_env, capture_output=True, check=False,
+        ))
+        rs_cmd_ms = _median_ms(lambda: subprocess.run(
+            [str(fast_bin), "--host", "antigravity", "--event", "PreToolUse"],
+            input=pre_cmd_payload, env=base_env, capture_output=True, check=False,
+        ))
+        rows.append(("PreToolUse (run_command)", py_cmd_ms, rs_cmd_ms, py_cmd_ms / max(0.1, rs_cmd_ms)))
+
+        # 2. PreInvocation (per-turn hook)
+        pre_inv_payload = json.dumps({
+            "conversationId": "bench-sid",
+            "workspacePaths": [str(ws)],
+            "invocationNum": 2,
+            "lastUserInput": "explain how caching works",
+        }).encode("utf-8")
+        py_inv_ms = _median_ms(lambda: subprocess.run(
+            [sys.executable, "-E", "-s", "-X", "utf8", hook_py, "--host", "antigravity", "--event", "PreInvocation"],
+            input=pre_inv_payload, env=base_env, capture_output=True, check=False,
+        ))
+        rs_inv_ms = _median_ms(lambda: subprocess.run(
+            [str(fast_bin), "--host", "antigravity", "--event", "PreInvocation"],
+            input=pre_inv_payload, env=base_env, capture_output=True, check=False,
+        ))
+        rows.append(("PreInvocation (per-turn)", py_inv_ms, rs_inv_ms, py_inv_ms / max(0.1, rs_inv_ms)))
+
+        # 3. PreToolUse (subagent routing)
+        sub_payload = json.dumps({
+            "conversationId": "bench-sid",
+            "workspacePaths": [str(ws)],
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {"TypeName": "research", "Prompt": "find where config is loaded"},
+            },
+        }).encode("utf-8")
+        py_sub_ms = _median_ms(lambda: subprocess.run(
+            [sys.executable, "-E", "-s", "-X", "utf8", hook_py, "--host", "antigravity", "--event", "PreToolUse"],
+            input=sub_payload, env=base_env, capture_output=True, check=False,
+        ))
+        rs_sub_ms = _median_ms(lambda: subprocess.run(
+            [str(fast_bin), "--host", "antigravity", "--event", "PreToolUse"],
+            input=sub_payload, env=base_env, capture_output=True, check=False,
+        ))
+        rows.append(("PreToolUse (subagent route)", py_sub_ms, rs_sub_ms, py_sub_ms / max(0.1, rs_sub_ms)))
+
+        # 4. Exec & compress (git status)
+        py_exec_ms = _median_ms(lambda: subprocess.run(
+            [sys.executable, "-E", "-s", comp_py, "--host", "antigravity", "git", "status", "-sb"],
+            cwd=str(ROOT), env=base_env, capture_output=True, check=False,
+        ))
+        rs_exec_ms = _median_ms(lambda: subprocess.run(
+            [str(exec_bin), "exec", "--host", "antigravity", "--", "git", "status", "-sb"],
+            cwd=str(ROOT), env=base_env, capture_output=True, check=False,
+        ))
+        rows.append(("Exec & compress (git status)", py_exec_ms, rs_exec_ms, py_exec_ms / max(0.1, rs_exec_ms)))
+
+        # 5. Repo scan & symbols (40 files)
+        py_scan_code = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(ROOT)!r}); from runtime import index_mcp as m; "
+            f"r = Path({str(ws)!r}); "
+            "rels = m._list_source_files(r); "
+            "[m._extract_generic_symbols(p, (r/p).read_text(encoding='utf-8')) for p in rels]"
+        )
+        py_scan_ms = _median_ms(lambda: subprocess.run(
+            [sys.executable, "-E", "-s", "-c", py_scan_code],
+            env=base_env, capture_output=True, check=False,
+        ))
+        rs_scan_ms = _median_ms(lambda: subprocess.run(
+            [str(exec_bin), "scan-index", str(ws), "--max-files", "500"],
+            env=base_env, capture_output=True, check=False,
+        ))
+        rows.append(("Repo scan & symbols (40 files)", py_scan_ms, rs_scan_ms, py_scan_ms / max(0.1, rs_scan_ms)))
+
+    return rows
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -205,7 +344,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check", action="store_true", help="fail when any layer regresses vs benchmark_baseline.json")
     ap.add_argument("--write-baseline", action="store_true", help="record current served tokens as the new baseline")
     ap.add_argument("--write-charts", action="store_true", help="regenerate the README's SVG benchmarks")
+    ap.add_argument("--native", action="store_true", help="measure native Rust vs Python wall-clock latency")
     args = ap.parse_args(argv)
+    if args.native:
+        speedups = run_native_speedup()
+        print("Terser — Native Rust vs Python Median Latency")
+        print("=" * 74)
+        print(f"{'Workload':<34} {'Python':>10} {'Rust':>10} {'Speedup':>10}")
+        print("-" * 74)
+        for label, py_ms, rs_ms, sp in speedups:
+            print(f"{label:<34} {py_ms:>8.1f}ms {rs_ms:>8.1f}ms {sp:>9.1f}x")
+        if args.write_charts:
+            from scripts.benchmark_charts import write_rust_speedup_chart
+
+            write_rust_speedup_chart(ROOT / "assets", speedups)
+            print("Rust speedup chart written to assets/rust-speedup.svg.")
+        if not args.check:
+            return 0
     rows = run_benchmark()
     print("Terser — Measured Local Token-Savings Benchmark")
     print("=" * 74)

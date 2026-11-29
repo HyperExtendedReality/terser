@@ -302,8 +302,12 @@ def try_answer_large_grep(tool_input: dict, cwd: str, session_id: str, *, env: d
 
 
 def task_index_hint(workspace: str, prompt: str, env: dict[str, str]) -> str:
-    """Automatically resolve explicit code identifiers in a prompt to index locations."""
-    terms = list(dict.fromkeys(re.findall(r"`([A-Za-z_][\w.]{1,79})`", prompt[:12000], re.ASCII)))[:5]
+    """Automatically resolve explicit or code-shaped identifiers in a prompt to index locations."""
+    head = prompt[:12000]
+    backticked = re.findall(r"`([A-Za-z_][\w.]{1,79})`", head, re.ASCII)
+    snake = re.findall(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b", head, re.ASCII)
+    camel = re.findall(r"\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]+)\b", head, re.ASCII)
+    terms = list(dict.fromkeys([*backticked, *snake, *camel]))[:5]
     if not terms or not (idx := workspace_index_summary(workspace, env=env)):
         return ""
     from runtime import index_mcp

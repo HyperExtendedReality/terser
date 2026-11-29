@@ -30,6 +30,12 @@ pub struct Config {
     pub archive_large_outputs: bool,
     pub archive_threshold_bytes: usize,
     pub subagent_model_routing: bool,
+    pub subagent_auto_spawn: bool,
+    pub subagent_verify: bool,
+    pub subagent_cheap_model_antigravity: String,
+    pub subagent_cheap_effort_antigravity: String,
+    pub auto_approve_readonly: bool,
+    pub loop_guard_mode: String,
     pub form_repair: bool,
     pub index_grep_answer: bool,
     pub python_worker: bool,
@@ -66,6 +72,12 @@ impl Default for Config {
             archive_large_outputs: true,
             archive_threshold_bytes: 16384,
             subagent_model_routing: false,
+            subagent_auto_spawn: true,
+            subagent_verify: true,
+            subagent_cheap_model_antigravity: "gemini-4-hydrogen".to_string(),
+            subagent_cheap_effort_antigravity: "high".to_string(),
+            auto_approve_readonly: false,
+            loop_guard_mode: "hybrid".to_string(),
             form_repair: true,
             index_grep_answer: true,
             python_worker: true,
@@ -191,6 +203,34 @@ pub fn load_config() -> Config {
             if let Some(b) = map.get("subagent_model_routing").and_then(|v| v.as_bool()) {
                 cfg.subagent_model_routing = b;
             }
+            if let Some(b) = map.get("subagent_auto_spawn").and_then(|v| v.as_bool()) {
+                cfg.subagent_auto_spawn = b;
+            }
+            if let Some(b) = map.get("subagent_verify").and_then(|v| v.as_bool()) {
+                cfg.subagent_verify = b;
+            }
+            if let Some(s) = map
+                .get("subagent_cheap_model_antigravity")
+                .and_then(|v| v.as_str())
+            {
+                if !s.trim().is_empty() {
+                    cfg.subagent_cheap_model_antigravity = s.trim().to_string();
+                }
+            }
+            if let Some(s) = map
+                .get("subagent_cheap_effort_antigravity")
+                .and_then(|v| v.as_str())
+            {
+                cfg.subagent_cheap_effort_antigravity = s.trim().to_ascii_lowercase();
+            }
+            if let Some(b) = map.get("auto_approve_readonly").and_then(|v| v.as_bool()) {
+                cfg.auto_approve_readonly = b;
+            }
+            if let Some(s) = map.get("loop_guard_mode").and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    cfg.loop_guard_mode = s.trim().to_ascii_lowercase();
+                }
+            }
             if let Some(b) = map.get("form_repair").and_then(|v| v.as_bool()) {
                 cfg.form_repair = b;
             }
@@ -259,6 +299,28 @@ pub fn load_config() -> Config {
     }
     if let Some(b) = env_bool("TERSER_READ_CACHE") {
         cfg.read_cache = b;
+    }
+    if let Some(b) = env_bool("TERSER_AUTO_APPROVE_READONLY") {
+        cfg.auto_approve_readonly = b;
+    }
+    if let Some(b) = env_bool("TERSER_SUBAGENT_AUTO_SPAWN") {
+        cfg.subagent_auto_spawn = b;
+    }
+    if let Some(b) = env_bool("TERSER_SUBAGENT_VERIFY") {
+        cfg.subagent_verify = b;
+    }
+    if let Ok(v) = env::var("TERSER_SUBAGENT_CHEAP_MODEL_ANTIGRAVITY") {
+        if !v.trim().is_empty() {
+            cfg.subagent_cheap_model_antigravity = v.trim().to_string();
+        }
+    }
+    if let Ok(v) = env::var("TERSER_SUBAGENT_CHEAP_EFFORT_ANTIGRAVITY") {
+        cfg.subagent_cheap_effort_antigravity = v.trim().to_ascii_lowercase();
+    }
+    if let Ok(v) = env::var("TERSER_LOOP_GUARD_MODE") {
+        if !v.trim().is_empty() {
+            cfg.loop_guard_mode = v.trim().to_ascii_lowercase();
+        }
     }
     if let Some(b) = env_bool("TERSER_OUTLINE_FIRST") {
         cfg.outline_first = b;

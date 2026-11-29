@@ -231,6 +231,46 @@ pub fn is_whitelisted(command: &str) -> bool {
     }
 }
 
+pub fn is_auto_approvable(command: &str) -> bool {
+    if command.trim().is_empty() || has_dangerous_chars(command) {
+        return false;
+    }
+    let toks = split_simple_tokens(command);
+    if toks.is_empty() {
+        return false;
+    }
+    let head = toks[0].as_str();
+    let rest = &toks[1..];
+    let sub = first_sub(&toks);
+    match head {
+        "git" => matches!(
+            sub,
+            "status"
+                | "diff"
+                | "log"
+                | "show"
+                | "branch"
+                | "tag"
+                | "rev-parse"
+                | "describe"
+                | "blame"
+                | "ls-files"
+                | "shortlog"
+        ),
+        "ls" | "dir" | "tree" | "rg" | "grep" | "wc" | "du" | "df" | "cat" | "head" | "tail"
+        | "stat" | "fd" | "which" | "where" | "pwd" | "echo" => true,
+        "find" => !rest
+            .iter()
+            .any(|t| matches!(t.as_str(), "-exec" | "-execdir" | "-ok" | "-delete")),
+        "cargo" => matches!(sub, "metadata" | "tree" | "pkgid" | "--version"),
+        "npm" | "pnpm" | "yarn" => matches!(sub, "ls" | "list" | "outdated" | "view" | "info"),
+        "pip" | "pip3" => matches!(sub, "list" | "show" | "freeze"),
+        "docker" => matches!(sub, "ps" | "images" | "version" | "info" | "inspect"),
+        "kubectl" => matches!(sub, "get" | "describe" | "version" | "explain" | "top"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

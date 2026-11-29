@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="474" viewBox="0 0 1000 474" role="img" aria-labelledby="title desc">
+  <title id="title">Native Rust vs Python latency</title>
+  <desc id="desc">PreToolUse (run_command): 126.3ms Python vs 40.2ms Rust (3.1x); PreInvocation (per-turn): 582.5ms Python vs 6.9ms Rust (84.6x); PreToolUse (subagent route): 128.5ms Python vs 9.0ms Rust (14.3x); Exec &amp; compress (git status): 164.9ms Python vs 72.8ms Rust (2.3x); Repo scan &amp; symbols (40 files): 180.3ms Python vs 11.4ms Rust (15.8x)</desc>
+  <defs>
+    <radialGradient id="background" cx="100%" cy="0%" r="112%">
+      <stop stop-color="#163c48"/><stop offset=".64" stop-color="#101b2b"/><stop offset="1" stop-color="#0a101c"/>
+    </radialGradient>
+    <linearGradient id="teal">
+      <stop stop-color="#12b8ae"/><stop offset="1" stop-color="#8bffe8"/>
+    </linearGradient>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r=".8" fill="#8cd9e5" opacity=".16"/>
+    </pattern>
+  </defs>
+  <rect x=".5" y=".5" width="999" height="473" rx="24" fill="url(#background)" stroke="#355469"/>
+  <rect x="1" y="1" width="998" height="472" rx="23" fill="url(#dots)"/>
+  <g fill="#eafaff" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+    <text x="42" y="60" font-size="32" font-weight="700">Native Rust vs Python latency</text>
+    <text x="42" y="94" fill="#a8c7d6" font-size="18">Median wall-clock time (ms, lower is faster) · same workloads, no old Python added</text>
+    <rect x="742" y="42" width="16" height="12" rx="3" fill="#49788e"/>
+    <text x="765" y="53" fill="#c7e1ea" font-size="16">Python</text>
+    <rect x="842" y="42" width="16" height="12" rx="3" fill="url(#teal)"/>
+    <text x="865" y="53" fill="#99ffeb" font-size="16">Rust</text>
+    <text x="42" y="156" font-size="19">PreToolUse (run_command)</text>
+    <rect x="340" y="138" width="108.43" height="14" rx="4" fill="#49788e"/>
+    <text x="456.43" y="150" fill="#c7e1ea" font-size="15">126.3 ms</text>
+    <rect x="340" y="158" width="34.48" height="14" rx="4" fill="url(#teal)"/>
+    <text x="382.48" y="170" fill="#99ffeb" font-size="15" font-weight="700">40.2 ms</text>
+    <text x="958" y="162" text-anchor="end" fill="#a5ffec" font-size="21" font-weight="700">3.1x</text>
+    <text x="42" y="218" font-size="19">PreInvocation (per-turn)</text>
+    <rect x="340" y="200" width="500.00" height="14" rx="4" fill="#49788e"/>
+    <text x="848.00" y="212" fill="#c7e1ea" font-size="15">582.5 ms</text>
+    <rect x="340" y="220" width="5.91" height="14" rx="4" fill="url(#teal)"/>
+    <text x="353.91" y="232" fill="#99ffeb" font-size="15" font-weight="700">6.9 ms</text>
+    <text x="958" y="224" text-anchor="end" fill="#a5ffec" font-size="21" font-weight="700">84.6x</text>
+    <text x="42" y="280" font-size="19">PreToolUse (subagent route)</text>
+    <rect x="340" y="262" width="110.29" height="14" rx="4" fill="#49788e"/>
+    <text x="458.29" y="274" fill="#c7e1ea" font-size="15">128.5 ms</text>
+    <rect x="340" y="282" width="7.69" height="14" rx="4" fill="url(#teal)"/>
+    <text x="355.69" y="294" fill="#99ffeb" font-size="15" font-weight="700">9.0 ms</text>
+    <text x="958" y="286" text-anchor="end" fill="#a5ffec" font-size="21" font-weight="700">14.3x</text>
+    <text x="42" y="342" font-size="19">Exec &amp; compress (git status)</text>
+    <rect x="340" y="324" width="141.52" height="14" rx="4" fill="#49788e"/>
+    <text x="489.52" y="336" fill="#c7e1ea" font-size="15">164.9 ms</text>
+    <rect x="340" y="344" width="62.49" height="14" rx="4" fill="url(#teal)"/>
+    <text x="410.49" y="356" fill="#99ffeb" font-size="15" font-weight="700">72.8 ms</text>
+    <text x="958" y="348" text-anchor="end" fill="#a5ffec" font-size="21" font-weight="700">2.3x</text>
+    <text x="42" y="404" font-size="19">Repo scan &amp; symbols (40 files)</text>
+    <rect x="340" y="386" width="154.75" height="14" rx="4" fill="#49788e"/>
+    <text x="502.75" y="398" fill="#c7e1ea" font-size="15">180.3 ms</text>
+    <rect x="340" y="406" width="9.79" height="14" rx="4" fill="url(#teal)"/>
+    <text x="357.79" y="418" fill="#99ffeb" font-size="15" font-weight="700">11.4 ms</text>
+    <text x="958" y="410" text-anchor="end" fill="#a5ffec" font-size="21" font-weight="700">15.8x</text>
+  </g>
+</svg>

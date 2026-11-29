@@ -278,10 +278,12 @@ def _wrap_command_for_compression(
         return None, False
 
     fast_bin = _PLUGIN_ROOT / "bin" / ("terser-fast.exe" if os.name == "nt" else "terser-fast")
+    exec_bin = _PLUGIN_ROOT / "bin" / ("terser-exec.exe" if os.name == "nt" else "terser-exec")
+    native_exec_bin = exec_bin if exec_bin.is_file() else fast_bin
     safe_sid = "".join(c for c in (session_id or "") if c.isalnum() or c in "-_.")[:96]
 
     def _prefer_native_exec(toks: list[str]) -> bool:
-        if not fast_bin.is_file() or not toks or has_user_filter:
+        if not native_exec_bin.is_file() or not toks or has_user_filter:
             return False
         head = Path(toks[0]).stem.lower()
         sub = toks[1].lower() if len(toks) > 1 else ""
@@ -313,7 +315,7 @@ def _wrap_command_for_compression(
             sid_arg = f" --sid {_ps_quote(safe_sid)}" if safe_sid else ""
             rewritten = (
                 "& "
-                + _ps_quote(str(fast_bin))
+                + _ps_quote(str(native_exec_bin))
                 + f" exec --host antigravity{sid_arg} -- "
                 + " ".join(_ps_quote(t) for t in tokens)
             )
@@ -344,7 +346,7 @@ def _wrap_command_for_compression(
         if _prefer_native_exec(tokens):
             sid_arg = f" --sid {shlex.quote(safe_sid)}" if safe_sid else ""
             rewritten = (
-                shlex.quote(str(fast_bin))
+                shlex.quote(str(native_exec_bin))
                 + f" exec --host antigravity{sid_arg} -- "
                 + " ".join(shlex.quote(t) for t in tokens)
             )
@@ -898,11 +900,17 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
                                 _set_flag(sid, "auto_spawn_prompt", env, user_fp)
                             steps.append(_ag_system_step(_sv.AUTO_SPAWN_HINT_AG))
 
-                if inv_num <= 1 and cfg.get("intent_hints", True):
+                if cfg.get("intent_hints", True) and user_fp and user_fp != _get_flag(sid, "intent_prompt_fp", env):
+                    if sid:
+                        _set_flag(sid, "intent_prompt_fp", env, user_fp)
                     hint = _ap.intent_hint(user_prompt, host)
                     if hint:
                         steps.append(_ag_system_step(hint))
-                if "`" in user_prompt:
+                if (
+                    "`" in user_prompt
+                    or "_" in user_prompt
+                    or any(a.islower() and b.isupper() for a, b in zip(user_prompt, user_prompt[1:]))
+                ):
                     if user_fp != _get_flag(sid, "index_prompt", env):
                         anchor = index_bridge.task_index_hint(ws, user_prompt, env)
                         if anchor:

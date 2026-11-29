@@ -276,3 +276,24 @@ pub fn record_tool_event(
     atomic_write_json(&p, &Value::Object(state));
     nudge
 }
+
+/// Pop and clear a pending loop-guard nudge for `sid`, matching `runtime/loop_guard.py::pop_pending_nudge`.
+pub fn pop_pending_nudge(sid: &str, cfg: &Config) -> Option<String> {
+    if !valid_sid(sid) || !cfg.loop_guard || cfg.shadow {
+        return None;
+    }
+    let p = state_path(sid);
+    let text = fs::read_to_string(&p).ok()?;
+    let mut state = match serde_json::from_str::<Value>(&text).ok()? {
+        Value::Object(m) => m,
+        _ => return None,
+    };
+    let pending = state
+        .get("pending_nudge")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)?;
+    state.insert("pending_nudge".into(), Value::Null);
+    atomic_write_json(&p, &Value::Object(state));
+    Some(pending)
+}

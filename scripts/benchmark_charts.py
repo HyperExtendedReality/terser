@@ -86,3 +86,36 @@ def write_charts(directory: Path, rows: list[tuple[str, int, int, float]]) -> No
         ))
     chart = _frame(bottom + 29, "Token savings by workload", "; ".join(summary), "\n".join(graph))
     (directory / "benchmark-savings.svg").write_text(chart, encoding="utf-8", newline="\n")
+
+
+def write_rust_speedup_chart(directory: Path, rows: list[tuple[str, float, float, float]]) -> None:
+    """Render median Python vs Rust latency (ms) and speedup multiplier chart."""
+    if not rows:
+        return
+    max_ms = max(max(py_ms, rs_ms) for _, py_ms, rs_ms, _ in rows) or 1.0
+    plot_x, plot_width, top, step = 340, 500, 138, 62
+    bottom = top + step * len(rows)
+    graph = [
+        '    <text x="42" y="60" font-size="32" font-weight="700">Native Rust vs Python latency</text>',
+        '    <text x="42" y="94" fill="#a8c7d6" font-size="18">Median wall-clock time (ms, lower is faster) · same workloads, no old Python added</text>',
+        '    <rect x="742" y="42" width="16" height="12" rx="3" fill="#49788e"/>',
+        '    <text x="765" y="53" fill="#c7e1ea" font-size="16">Python</text>',
+        '    <rect x="842" y="42" width="16" height="12" rx="3" fill="url(#teal)"/>',
+        '    <text x="865" y="53" fill="#99ffeb" font-size="16">Rust</text>',
+    ]
+    summary = []
+    for i, (label, py_ms, rs_ms, speedup) in enumerate(rows):
+        summary.append(f"{label}: {py_ms:.1f}ms Python vs {rs_ms:.1f}ms Rust ({speedup:.1f}x)")
+        y = top + step * i
+        py_w = max(4.0, plot_width * py_ms / max_ms)
+        rs_w = max(4.0, plot_width * rs_ms / max_ms)
+        graph.extend((
+            f'    <text x="42" y="{y + 18}" font-size="19">{escape(label)}</text>',
+            f'    <rect x="{plot_x}" y="{y}" width="{py_w:.2f}" height="14" rx="4" fill="#49788e"/>',
+            f'    <text x="{plot_x + py_w + 8:.2f}" y="{y + 12}" fill="#c7e1ea" font-size="15">{py_ms:.1f} ms</text>',
+            f'    <rect x="{plot_x}" y="{y + 20}" width="{rs_w:.2f}" height="14" rx="4" fill="url(#teal)"/>',
+            f'    <text x="{plot_x + rs_w + 8:.2f}" y="{y + 32}" fill="#99ffeb" font-size="15" font-weight="700">{rs_ms:.1f} ms</text>',
+            f'    <text x="958" y="{y + 24}" text-anchor="end" fill="#a5ffec" font-size="21" font-weight="700">{speedup:.1f}x</text>',
+        ))
+    chart = _frame(bottom + 26, "Native Rust vs Python latency", "; ".join(summary), "\n".join(graph))
+    (directory / "rust-speedup.svg").write_text(chart, encoding="utf-8", newline="\n")

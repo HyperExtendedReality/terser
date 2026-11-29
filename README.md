@@ -66,7 +66,22 @@ The **94.5%** figure is the pooled reduction across 11 benchmark workloads. The 
 ```bash
 python scripts/benchmark.py --check
 python scripts/benchmark.py --check --write-charts
+python scripts/benchmark.py --native --write-charts
 ```
+
+### Native Rust vs Python latency
+
+![Native Rust vs Python median latency comparison across 5 hot-path workloads.](assets/rust-speedup.svg)
+
+Measured locally on Windows comparing `bin/terser-fast.exe` and `bin/terser-exec.exe` against the built-in Python fallbacks (`runtime/unified_hook.py`, `runtime/output_compressor.py`, `runtime/index_mcp.py`):
+
+| Workload | Python | Rust | Speedup |
+| --- | ---: | ---: | ---: |
+| `PreInvocation` (per-turn hook) | 582.5 ms | 6.9 ms | **84.6x** |
+| Repo scan & symbols (40 files) | 180.3 ms | 11.4 ms | **15.8x** |
+| `PreToolUse` (subagent route) | 128.5 ms | 9.0 ms | **14.3x** |
+| `PreToolUse` (`run_command` wrap) | 126.3 ms | 40.2 ms | **3.1x** |
+| Exec & compress (`git status`) | 164.9 ms | 72.8 ms | **2.3x** |
 
 <details>
 <summary><strong>Exact workload totals and Codex measurements</strong></summary>
@@ -148,7 +163,8 @@ Use `terse benchmark-workflow --help` to compare two Antigravity runs with verif
 
 ### Native hooks and faster local I/O
 
-- **Rust dispatch.** `terser-fast` handles eligible read-funnel, output-compression, loop-guard, and lifecycle events. Native JSON and NDJSON folding covers supported payloads up to 64 KB, including nested envelopes. Fast no-op gates skip Python where possible, and a warm Python worker handles delegated cases. Codex’s fast paths preserve the original tool result and return hook metadata.
+- **Rust dispatch & dual binaries.** `terser-fast` (GUI-subsystem on Windows for zero console flashes) handles eligible read-funnel, output-compression, loop-guard, Antigravity `PreInvocation`, `PreToolUse` (`run_command` wrapping and subagent/swarm complexity routing), `PostToolUse` (`exit_plan_mode`), and lifecycle events. `terser-exec` (console-subsystem on Windows) runs wrapped shell commands synchronously with full stdout, stderr, and exit-code fidelity, and accelerates multi-language repo scanning (`scan-index`) inside `index_mcp.py`. Native JSON and NDJSON folding covers supported payloads up to 64 KB, including nested envelopes. Fast no-op gates skip Python where possible, and a warm Python worker handles delegated cases. Codex’s fast paths preserve the original tool result and return hook metadata.
+- **Zero-command Antigravity 2.0 automation.** Plain-language Terser and archived-output requests (`intent_hint`) trigger automatically on any turn, `task_index_hint` resolves backticked, `snake_case`, and `CamelCase` identifiers to exact `file:line` index anchors before grep, and generated rules (`AGENTS.md`/`GEMINI.md`) route archive queries directly to MCP `order(action="search_sandbox", ...)`.
 - **Lower index overhead.** Windows batches file metadata checks and prefetches cold-index reads. Incremental refreshes preserve concurrent edit updates and reuse unchanged rows.
 - **Bounded Codex runner.** `terse exec --sid <id> -- <cmd...>` preserves stderr and exit status. Native capture pairs with Python verification for archive-backed deltas. Recover the underlying stdout with `terse expand <id> --raw`.
 - **Local failure diagnostics.** `terse failures [N]` shows the host, session, tool, failure category, and exit code when available. Diagnostic records exclude command text and output.

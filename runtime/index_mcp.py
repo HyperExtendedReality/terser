@@ -1369,6 +1369,39 @@ def _load_existing_rows(slug: str, env: dict[str, str] | None) -> dict[str, tupl
         return {}
 
 
+def _native_scan_repo(root: Path, max_files: int = 5000) -> dict[str, dict[str, Any]] | None:
+    """Use native Rust `terser-exec scan-index` for fast multi-language symbol & import extraction."""
+    exec_bin = _PLUGIN_ROOT / "bin" / ("terser-exec.exe" if os.name == "nt" else "terser-exec")
+    if not exec_bin.is_file():
+        exec_bin = _PLUGIN_ROOT / "bin" / ("terser-fast.exe" if os.name == "nt" else "terser-fast")
+    if not exec_bin.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [str(exec_bin), "scan-index", str(root), "--max-files", str(max(1, max_files))],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        out: dict[str, dict[str, Any]] = {}
+        for line in proc.stdout.splitlines():
+            if not line.startswith("{"):
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and isinstance(rec.get("file"), str):
+                out[rec["file"]] = rec
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def index_folder(path: str, *, env: dict[str, str] | None = None, max_files: int | None = None) -> dict[str, Any]:
     root = Path(os.path.expanduser(path)).resolve()
     if not root.is_dir():
@@ -1396,7 +1429,34 @@ def index_folder(path: str, *, env: dict[str, str] | None = None, max_files: int
                 continue
         to_parse.append(rel)
 
-    parsed = {res[0]: res for res in _run_parse_jobs(root, to_parse, env)}
+    parsed: dict[str, Any] = {}
+    remaining_to_parse = list(to_parse)
+    if len(to_parse) >= 20 and _get_treesitter_parser(".rs") is None:
+        native_map = _native_scan_repo(root, max_files=max_files or 5000)
+        if native_map:
+            still_needed: list[str] = []
+            for rel in to_parse:
+                rec = native_map.get(rel)
+                if rec and not rec.get("py") and isinstance(rec.get("symbols"), list):
+                    try:
+                        body = (root / rel).read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        still_needed.append(rel)
+                        continue
+                    parsed[rel] = (
+                        rel,
+                        rec["symbols"],
+                        list(rec.get("imports") or ()),
+                        str(rec.get("sha256") or ""),
+                        (int(rec.get("mtime_ns") or 0), int(rec.get("size") or 0)),
+                        body,
+                    )
+                else:
+                    still_needed.append(rel)
+            remaining_to_parse = still_needed
+    if remaining_to_parse:
+        for res in _run_parse_jobs(root, remaining_to_parse, env):
+            parsed[res[0]] = res
 
     files: list[str] = []
     symbols: list[dict[str, Any]] = []

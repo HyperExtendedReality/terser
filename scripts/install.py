@@ -99,6 +99,14 @@ def _native_bin_path(plugin_dir: Path) -> Path:
     return plugin_dir / "bin" / _native_bin_name()
 
 
+def _exec_bin_name() -> str:
+    return "terser-exec.exe" if os.name == "nt" else "terser-exec"
+
+
+def _exec_bin_path(plugin_dir: Path) -> Path:
+    return plugin_dir / "bin" / _exec_bin_name()
+
+
 def _mark_native_exec(binary: Path) -> None:
     marker = binary.with_name(binary.name + ".codex-exec-v1")
     try:
@@ -221,6 +229,11 @@ def build_native() -> Path | None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(built, dest)
     print(f"  Installed native binary at {dest} ({dest.stat().st_size:,} B)")
+    built_exec = PLUGIN_ROOT / "native" / "terser-fast" / "target" / "release" / _exec_bin_name()
+    if built_exec.is_file():
+        exec_dest = _exec_bin_path(PLUGIN_ROOT)
+        shutil.copy2(built_exec, exec_dest)
+        print(f"  Installed native exec binary at {exec_dest} ({exec_dest.stat().st_size:,} B)")
     return dest
 
 
@@ -261,7 +274,7 @@ def _build_antigravity_hooks(plugin_dir: Path, python_exe: str, *, use_native: b
                 "hooks": [{"type": "command", "command": cmd("PreToolUse"), "timeout": 10}],
             }],
             "PostToolUse": [{
-                "matcher": "run_command|read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|grep_search|find_by_name|call_mcp_tool|mcp_.*|invoke_subagent|swarm",
+                "matcher": "run_command|read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|grep_search|find_by_name|call_mcp_tool|mcp_.*|invoke_subagent|swarm|exit_plan_mode",
                 "hooks": [{"type": "command", "command": cmd("PostToolUse"), "timeout": 10}],
             }],
             "Stop": [{"type": "command", "command": cmd("Stop"), "timeout": 15}],
@@ -385,25 +398,33 @@ def install_antigravity(*, dest_root: Path | None = None, dry_run: bool = False,
         print(f"  Staged smoke test passed ({tools} MCP tools, SessionStart {elapsed:.0f} ms)")
         write_config(candidate, target)
         had_previous = target.exists()
-        if had_previous:
-            os.rename(target, previous)
-        try:
-            os.rename(candidate, target)
-        except OSError:
-            if had_previous:
-                try:
-                    os.rename(previous, target)
-                except OSError as restore_error:
-                    raise ValueError(f"Could not restore the previous install at {previous}: {restore_error}") from restore_error
-            raise
+        synced_in_place = False
         if had_previous:
             try:
-                if previous.resolve().parent == target.parent.resolve() and not previous.is_symlink():
-                    shutil.rmtree(previous)
-                else:
-                    print(f"  Previous install retained at {previous}")
+                os.rename(target, previous)
+            except PermissionError:
+                # Windows holds an open directory handle when Antigravity's MCP server is running;
+                # fall back to updating files in place (candidate already passed smoke test).
+                _sync_tree(candidate, target, ignore=None)
+                synced_in_place = True
+        if not synced_in_place:
+            try:
+                os.rename(candidate, target)
             except OSError:
-                print(f"  Previous install retained at {previous}")
+                if had_previous:
+                    try:
+                        os.rename(previous, target)
+                    except OSError as restore_error:
+                        raise ValueError(f"Could not restore the previous install at {previous}: {restore_error}") from restore_error
+                raise
+            if had_previous:
+                try:
+                    if previous.resolve().parent == target.parent.resolve() and not previous.is_symlink():
+                        shutil.rmtree(previous)
+                    else:
+                        print(f"  Previous install retained at {previous}")
+                except OSError:
+                    print(f"  Previous install retained at {previous}")
     print(f"  Installed Antigravity 2.0 plugin at {target}")
     return target
 

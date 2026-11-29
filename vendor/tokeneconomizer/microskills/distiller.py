@@ -84,30 +84,30 @@ def load_calls(fp):
                 continue
             m = d.get("message")
             if not isinstance(m, dict) or d.get("type", "assistant") not in CONVERSATION:
-            continue
-        c = m.get("content")
-        if not isinstance(c, list):
-            continue
-        for b in c:
-            if not isinstance(b, dict):
                 continue
-            tid = b.get("id") if b.get("type") == "tool_use" else b.get("tool_use_id")
-            if not isinstance(tid, str):
+            c = m.get("content")
+            if not isinstance(c, list):
                 continue
-            if b.get("type") == "tool_use" and tid not in uses:
-                name = b.get("name")
-                inp = b.get("input")
-                uses[tid] = (name if isinstance(name, str) else "",
-                             inp if isinstance(inp, dict) else {})
-                order.append(tid)
-            elif b.get("type") == "tool_result":
-                cont = b.get("content")
-                if isinstance(cont, list):
-                    txt = "\n".join(x.get("text") for x in cont
-                                    if isinstance(x, dict) and isinstance(x.get("text"), str))
-                else:
-                    txt = cont if isinstance(cont, str) else json.dumps(cont)
-                res[tid] = txt
+            for b in c:
+                if not isinstance(b, dict):
+                    continue
+                tid = b.get("id") if b.get("type") == "tool_use" else b.get("tool_use_id")
+                if not isinstance(tid, str):
+                    continue
+                if b.get("type") == "tool_use" and tid not in uses:
+                    name = b.get("name")
+                    inp = b.get("input")
+                    uses[tid] = (name if isinstance(name, str) else "",
+                                 inp if isinstance(inp, dict) else {})
+                    order.append(tid)
+                elif b.get("type") == "tool_result":
+                    cont = b.get("content")
+                    if isinstance(cont, list):
+                        txt = "\n".join(x.get("text") for x in cont
+                                        if isinstance(x, dict) and isinstance(x.get("text"), str))
+                    else:
+                        txt = cont if isinstance(cont, str) else json.dumps(cont)
+                    res[tid] = txt
     return [(tool_kind(uses[t][0]), uses[t][1], res.get(t, "")) for t in order]
 
 

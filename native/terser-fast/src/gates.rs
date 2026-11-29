@@ -91,30 +91,9 @@ fn env_str(key: &str) -> String {
     env::var(key).unwrap_or_default()
 }
 
-/// Claude Bash PreToolUse: true when `loop_guard.apply_form_repair` provably repairs nothing.
-pub fn bash_pre_is_noop(
-    host: &str,
-    payload: &Map<String, Value>,
-    tool_input: &Map<String, Value>,
-    cfg: &Config,
-) -> bool {
-    if host != "claude" {
-        return false;
-    }
-    let key = if tool_input.contains_key("command") {
-        "command"
-    } else {
-        "cmd"
-    };
-    let cmd = match tool_input.get(key) {
-        Some(Value::String(s)) => s,
-        _ => return true, // Python only acts on a non-empty string command
-    };
-    if cmd.trim().is_empty() || !cfg.form_repair || cfg.shadow {
-        return true;
-    }
-    let ws = workspace(payload);
-    if ws.is_empty() {
+/// True when `loop_guard.apply_form_repair` provably repairs nothing for `(host, ws)`.
+pub fn form_repair_is_noop(host: &str, ws: &str, cfg: &Config) -> bool {
+    if !cfg.form_repair || cfg.shadow || ws.is_empty() {
         return true;
     }
     let Ok(text) = fs::read_to_string(state_home().join(FORM_REPAIR_GATE_FILE)) else {
@@ -141,6 +120,32 @@ pub fn bash_pre_is_noop(
         && !s("git_config").is_empty()
         && sig_matches(entry.get("facts_sig"), s("facts"))
         && sig_matches(entry.get("git_sig"), s("git_config"))
+}
+
+/// Claude Bash PreToolUse: true when `loop_guard.apply_form_repair` provably repairs nothing.
+pub fn bash_pre_is_noop(
+    host: &str,
+    payload: &Map<String, Value>,
+    tool_input: &Map<String, Value>,
+    cfg: &Config,
+) -> bool {
+    if host != "claude" {
+        return false;
+    }
+    let key = if tool_input.contains_key("command") {
+        "command"
+    } else {
+        "cmd"
+    };
+    let cmd = match tool_input.get(key) {
+        Some(Value::String(s)) => s,
+        _ => return true, // Python only acts on a non-empty string command
+    };
+    if cmd.trim().is_empty() {
+        return true;
+    }
+    let ws = workspace(payload);
+    form_repair_is_noop(host, &ws, cfg)
 }
 
 fn code_index_dir() -> PathBuf {
@@ -186,7 +191,7 @@ pub fn grep_pre_is_noop(host: &str, tool_input: &Map<String, Value>, cfg: &Confi
 }
 
 /// Mirrors `unified_hook._session_flag_path`.
-fn session_flags(sid: &str) -> Map<String, Value> {
+pub fn session_flag_path(sid: &str) -> PathBuf {
     let safe: String = sid
         .chars()
         .map(|c| {
@@ -198,13 +203,95 @@ fn session_flags(sid: &str) -> Map<String, Value> {
         })
         .take(80)
         .collect();
-    let path = state_home()
+    state_home()
         .join("session-flags")
-        .join(format!("{safe}.json"));
-    match fs::read_to_string(path).map(|t| serde_json::from_str::<Value>(&t)) {
+        .join(format!("{safe}.json"))
+}
+
+pub fn read_session_flags(sid: &str) -> Map<String, Value> {
+    if sid.is_empty() {
+        return Map::new();
+    }
+    match fs::read_to_string(session_flag_path(sid)).map(|t| serde_json::from_str::<Value>(&t)) {
         Ok(Ok(Value::Object(m))) => m,
         _ => Map::new(),
     }
+}
+
+pub fn write_session_flags(sid: &str, flags: &Map<String, Value>) {
+    if sid.is_empty() {
+        return;
+    }
+    crate::config::atomic_write_json(&session_flag_path(sid), &Value::Object(flags.clone()));
+}
+
+fn session_flags(sid: &str) -> Map<String, Value> {
+    read_session_flags(sid)
+}
+
+fn normalize_ws(ws: &str) -> String {
+    let trimmed = ws.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let resolved = fs::canonicalize(trimmed)
+        .map(|p| {
+            let s = p.to_string_lossy().into_owned();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        })
+        .unwrap_or_else(|_| trimmed.to_string());
+    let norm = resolved.replace('\\', "/").trim_end_matches('/').to_string();
+    if cfg!(windows) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+/// Fast `<1ms` lookup of `~/.terser/code-index/*.meta.json` matching `index_bridge.workspace_index_summary`.
+pub fn workspace_index_summary(ws: &str) -> Option<(String, String)> {
+    let target = normalize_ws(ws);
+    if target.is_empty() {
+        return None;
+    }
+    let dir = code_index_dir();
+    let rd = fs::read_dir(&dir).ok()?;
+    let mut best: Option<(String, String)> = None;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".meta.json") {
+            continue;
+        }
+        let slug = &name[..name.len() - 10];
+        if !dir.join(format!("{slug}.db")).is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let sr = normalize_ws(map.get("source_root").and_then(Value::as_str).unwrap_or(""));
+        if sr.is_empty() {
+            continue;
+        }
+        if target == sr || target.starts_with(&format!("{sr}/")) {
+            let repo = map
+                .get("repo")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slug)
+                .to_string();
+            if target == sr {
+                return Some((repo, sr));
+            }
+            if best.as_ref().is_none_or(|(_, bsr)| sr.len() > bsr.len()) {
+                best = Some((repo, sr));
+            }
+        }
+    }
+    best
 }
 
 fn flag_set(flags: &Map<String, Value>, key: &str) -> bool {

@@ -5,6 +5,18 @@ edition = "2021"
 description = "Optional native Rust hot-path hook accelerator for Terser"
 license = "GPL-3.0-only"
 
+[lib]
+name = "terser_fast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "terser-fast"
+path = "src/main.rs"
+
+[[bin]]
+name = "terser-exec"
+path = "src/bin/terser_exec.rs"
+
 [dependencies]
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
