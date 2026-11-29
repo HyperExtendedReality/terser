@@ -374,6 +374,27 @@ class DetectorV3Scope(Detector):
 
 
 # ---- authored extractor: raw-event predicate -> named feature --------------
+def verify_skill_draft(draft_text, draft_tools=(), evidence_tools=(), evidence_texts=()):
+    """Zero-LLM skill verifier: tool coverage (`draft_tools <= evidence_tools`) + >=50% evidence resonance."""
+    dt = {str(t).strip().lower() for t in (draft_tools or ()) if str(t).strip()}
+    et = {str(t).strip().lower() for t in (evidence_tools or ()) if str(t).strip()}
+    if dt and et and not dt.issubset(et):
+        return False, f"ungrounded-tools:{','.join(sorted(dt - et))}"
+    texts = [str(x or "").lower() for x in (evidence_texts or ()) if str(x or "").strip()]
+    if not texts:
+        return True, "ok"
+    draft_tokens = {w for w in re.findall(r"[a-z0-9_./-]{3,}", str(draft_text or "").lower())}
+    if not draft_tokens:
+        return False, "empty-draft-tokens"
+    matched = sum(
+        1 for ev in texts
+        if len(draft_tokens & set(re.findall(r"[a-z0-9_./-]{3,}", ev))) >= 2
+    )
+    if matched * 2 < len(texts):
+        return False, f"low-resonance({matched}/{len(texts)})"
+    return True, "ok"
+
+
 class Extractor:
     """A proposer-authored feature over raw calls.
     kinds: cmd_regex (bool), out_regex (bool), cmd_count (int)."""
@@ -802,6 +823,17 @@ class Distiller(Forgetting):
             hits = self._ground(spec)
             if hits < MIN_CITE:
                 return False, f"grounding-fail({hits}/{MIN_CITE})"
+            if spec.get("tools"):
+                ev_tools = {t for dg in self.window for t in (dg.get("tools") or ())}
+                ev_texts = [f"{dg.get('_cmd_blob', '')} {dg.get('_out_blob', '')}" for dg in self.window]
+                ok_skill, why_skill = verify_skill_draft(
+                    spec.get("injection") or spec.get("claim") or "",
+                    spec.get("tools"),
+                    ev_tools,
+                    ev_texts,
+                )
+                if not ok_skill:
+                    return False, why_skill
             if self.forgotten and self._restates_forgotten(spec):
                 return False, "restates-forgotten"
             spec.setdefault("rev", 1)

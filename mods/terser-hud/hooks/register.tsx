@@ -254,7 +254,8 @@ export const register: Register = on => {
             <Text color={ctxColor(s.ctx_fill)} tabular>{wide ? `${meter(s.ctx_fill, 5)} ${pct(s.ctx_fill)}` : pct(s.ctx_fill)}</Text>
           </Text>
         )}
-        {wide && s?.cache_hit != null && <Text color="subtle">Cache {pct(s.cache_hit)}</Text>}
+        {wide && s?.cache_hit != null && <Text color="subtle">Cache {pct(s.cache_hit)}{s?.cache_warmth_remaining_s ? ` (${s.cache_warmth_remaining_s}s)` : ''}</Text>}
+        {wide && s?.urgent_action ? <Text color="warning">{s.urgent_action}</Text> : null}
         {wide && s?.cost_usd != null && <Text tabular>{usd(s.cost_usd)} <Text color="subtle">est.</Text></Text>}
         {width >= 66 && s?.grade && <Text color={gradeColor(s.grade.letter)} bold>Grade {s.grade.letter}</Text>}
         <Box flexGrow={1} />

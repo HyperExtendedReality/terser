@@ -22,17 +22,17 @@ _LOW_SIGNALS = (
 
 _TIERS: dict[str, dict[str, str]] = {
     "low": {
-        "antigravity": "Flash Lite / Flash (subagent: flash_lite or flash, effort: low)",
+        "antigravity": "Gemini 4 Hydrogen (High) / Flash (subagent: gemini-4-hydrogen, effort: high)",
         "claude": "Claude Haiku (fast/cheap, ~80% cheaper than Opus)",
         "codex": "GPT-5.4-Mini / Codex Mini (Low reasoning effort)",
     },
     "medium": {
-        "antigravity": "Gemini Flash / Gemini 4 Neon (subagent: flash, effort: medium)",
+        "antigravity": "Gemini 4 Hydrogen (High) / Gemini 4 Neon (subagent: gemini-4-hydrogen or gemini-4-neon)",
         "claude": "Claude Sonnet (balanced, ~60% cheaper than Opus)",
         "codex": "GPT-5.4 / Codex (Medium reasoning effort)",
     },
     "high": {
-        "antigravity": "Gemini Pro / Gemini 4 Neon (subagent: pro, effort: high)",
+        "antigravity": "Gemini 4 Neon / Gemini 4 Carbon / Orchestrator (subagent: pro / gemini-4-neon, effort: high)",
         "claude": "Claude Opus (frontier reasoning)",
         "codex": "GPT-5.4 Pro / Codex High (High reasoning effort)",
     },
@@ -69,6 +69,41 @@ def classify_task(prompt: str) -> dict[str, Any]:
         "score": score,
         "reasons": reasons or ["standard coding task"],
         "recommendations": _TIERS[tier],
+    }
+
+
+def classify_offloadable(evidence: dict[str, Any] | None) -> dict[str, Any]:
+    """Fail-closed tri-state offload classifier over assembled index evidence.
+
+    Returns `offloadable | not_offloadable | not_evaluated` with explicit gating reasons.
+    """
+    if not isinstance(evidence, dict) or not evidence:
+        return {"status": "not_evaluated", "reason": "no_evidence"}
+    if evidence.get("truncated") or evidence.get("size_withheld") or evidence.get("stale"):
+        return {"status": "not_offloadable", "reason": "incomplete_or_stale_evidence"}
+    verdict = str(evidence.get("verdict") or "")
+    if verdict in ("absent", "degraded"):
+        return {"status": "not_offloadable", "reason": f"verdict_{verdict}"}
+
+    symbols = evidence.get("symbols") or evidence.get("matches") or []
+    if not isinstance(symbols, list) or not symbols:
+        return {"status": "not_evaluated", "reason": "no_symbol_units"}
+
+    containers = {str(s.get("file") or "") for s in symbols if isinstance(s, dict) and s.get("file")}
+    if len(containers) > 2:
+        return {"status": "not_offloadable", "reason": f"too_many_containers:{len(containers)}"}
+
+    margin = evidence.get("rank_margin")
+    if margin is None and isinstance(evidence.get("_meta"), dict):
+        margin = evidence["_meta"].get("rank_margin")
+    if margin is not None and float(margin) < 0.25:
+        return {"status": "not_offloadable", "reason": f"low_rank_margin:{float(margin):.2f}"}
+
+    return {
+        "status": "offloadable",
+        "containers": sorted(containers),
+        "units": len(symbols),
+        "reason": "localized_fresh_evidence",
     }
 
 

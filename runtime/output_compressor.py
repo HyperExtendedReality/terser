@@ -32,6 +32,8 @@ if str(_THIS_DIR.parent) not in sys.path:
 
 from runtime.config import ensure_vendor_paths, record_savings, state_home
 
+# Line-erase CSI (`\x1b[2K`, `\x1b[0K`) precedes spinner/progress rewrites on the same line
+_LINE_ERASE_CSI_RE = re.compile(r"\x1b\[[02]K")
 # OSC 8 terminal hyperlinks: preserve visible label text (\1) while stripping escape wrapper
 _ANSI_OSC8_RE = re.compile(r"\x1b\]8;[^\x07]*\x07([^\x1b]*)\x1b\]8;;\x07")
 # ANSI escape sequences (CSI, OSC, single-char escapes)
@@ -43,23 +45,137 @@ _TS_NORM_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b"
     r"|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b"
 )
-# High-signal lines that must NEVER be collapsed or dropped
+_BENIGN_ZERO_COUNT_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9_-]\s)\b0\s+(?:errors?|failures?|warnings?|failed)\b|\b(?:errors?|failed|warnings?):\s*0\b|\bno\s+(?:errors?|warnings?)\b)"
+)
+# High-signal lines that must NEVER be collapsed or dropped (includes 8-language error markers)
 _SIGNAL_LINE_RE = re.compile(
     r"(?i)(?:\berror\b|\bfailed\b|\bfail\b|\bexception\b|\btraceback\b|\bpanic\b|"
     r"\bassertion|\bfatal\b|\bwarning\b|\bwarn\b|^FAILED\s|^ERROR\s|^E\s+|"
     r"^\s*File \"|:\d+:\d*:?\s*(?:error|warning)|^@@\s|^[+-]{3}\s|"
+    r"\b(?:erreur|fehler|errore|erro|ошибка)\b|エラー|错误|錯誤|오류|"
     r"\d+\s+(?:passed|failed|errors?|warnings?))"
 )
 
 _ARCHIVE_TTL_SECONDS = 7 * 86400
 _DEFAULT_MAX_CHARS = 12000
+HOST_INLINE_MAX_BYTES: dict[str, int] = {
+    "antigravity": 8800,
+    "claude": 40000,
+}
+
+
+def host_inline_max_bytes(host: str, *, max_bytes: int | None = None, max_tokens: int | None = None) -> int | None:
+    """Resolve effective UTF-8 byte cap for inline host delivery."""
+    caps: list[int] = []
+    if (host or "").lower() in HOST_INLINE_MAX_BYTES:
+        caps.append(HOST_INLINE_MAX_BYTES[host.lower()])
+    if max_bytes is not None and max_bytes > 0:
+        caps.append(int(max_bytes))
+    if max_tokens is not None and max_tokens > 0:
+        caps.append(int(max_tokens * 3.5))
+    return min(caps) if caps else None
+
+
+def compute_water_fill_budgets(section_sizes: list[int], total_budget: int) -> list[int]:
+    """Allocate `total_budget` via water-filling: short sections keep 100%, surplus goes to long ones."""
+    n = len(section_sizes)
+    if n == 0 or total_budget <= 0:
+        return [0] * n
+    budgets = [0] * n
+    remaining = int(total_budget)
+    active = sorted(range(n), key=lambda i: max(0, int(section_sizes[i])))
+    for pos, idx in enumerate(active):
+        left = n - pos
+        share = remaining // left
+        need = max(0, int(section_sizes[idx]))
+        alloc = min(need, share)
+        budgets[idx] = alloc
+        remaining -= alloc
+    return budgets
+
+
+def truncate_head_tail_utf8(
+    text: str,
+    max_bytes: int,
+    *,
+    head_ratio: float = 0.38,
+    notice: str = "\n... [truncated] ...\n",
+) -> str:
+    """Truncate `text` to `max_bytes` UTF-8 bytes using a newline-aligned head/tail split (default 38/62)."""
+    if not text or max_bytes <= 0:
+        return ""
+    raw_b = text.encode("utf-8", errors="replace")
+    if len(raw_b) <= max_bytes:
+        return text
+    notice_b = notice.encode("utf-8", errors="replace")
+    avail = max(32, max_bytes - len(notice_b))
+    head_b_budget = int(avail * head_ratio)
+    tail_b_budget = max(0, avail - head_b_budget)
+
+    head_slice = raw_b[:head_b_budget].decode("utf-8", errors="ignore")
+    nl_h = head_slice.rfind("\n")
+    if nl_h > len(head_slice) // 2:
+        head_slice = head_slice[:nl_h]
+
+    tail_slice = raw_b[len(raw_b) - tail_b_budget:].decode("utf-8", errors="ignore") if tail_b_budget else ""
+    nl_t = tail_slice.find("\n")
+    if 0 <= nl_t < len(tail_slice) // 2:
+        tail_slice = tail_slice[nl_t + 1:]
+
+    out = f"{head_slice.rstrip()}{notice}{tail_slice.lstrip()}"
+    out_b = out.encode("utf-8", errors="replace")
+    if len(out_b) > max_bytes:
+        return out_b[:max_bytes].decode("utf-8", errors="ignore")
+    return out
+
+
+def strip_benign_zero_counts(line: str) -> str:
+    """Strip benign '0 errors'/'failed: 0' while preserving zero-indexed entity failures."""
+    return _BENIGN_ZERO_COUNT_RE.sub("", line or "")
+
+
+def filter_structured_log_noise(text: str) -> str:
+    """Drop Pino/Bunyan info JSON log lines and Maven/Node ExperimentalWarning chatter."""
+    if not text or ("\n" not in text and "ExperimentalWarning" not in text):
+        return text
+    out: list[str] = []
+    dropped_info = 0
+    for ln in text.splitlines():
+        s = ln.strip()
+        if "ExperimentalWarning:" in s and "node:" in s.lower() or "ExperimentalWarning:" in s and "--experimental" in s:
+            dropped_info += 1
+            continue
+        if s.startswith("[INFO] Downloading from ") or s.startswith("[INFO] Downloaded from "):
+            dropped_info += 1
+            continue
+        if s.startswith("{") and s.endswith("}") and ('"level":' in s or '"level" :' in s):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    lvl = obj.get("level")
+                    status = int(obj.get("statusCode") or 0) if str(obj.get("statusCode") or "").isdigit() else 0
+                    is_info = lvl in (10, 20, 30) or str(lvl or "").lower() in ("trace", "debug", "info")
+                    has_err = status >= 500 or "err" in obj or "error" in obj or "stack" in obj
+                    if is_info and not has_err:
+                        dropped_info += 1
+                        continue
+            except ValueError:
+                pass
+        out.append(ln)
+    if dropped_info >= 3:
+        out.insert(0, f"[{dropped_info} structured info/warning noise lines stripped]")
+    elif dropped_info > 0:
+        return text
+    return "\n".join(out)
 
 
 def strip_ansi_and_progress(text: str) -> str:
-    """Strip ANSI escape codes (preserving OSC 8 link labels) and collapse \\r spinner overwrites."""
+    """Strip ANSI escape codes (preserving OSC 8 link labels) and collapse \\r / erase-line overwrites."""
     if not text:
         return ""
     cleaned = _ANSI_OSC8_RE.sub(r"\1", text)
+    cleaned = _LINE_ERASE_CSI_RE.sub("\r", cleaned)
     cleaned = _ANSI_RE.sub("", cleaned)
     if "\r" not in cleaned:
         return cleaned
@@ -87,7 +203,7 @@ def collapse_duplicate_lines(text: str, min_run: int = 3) -> str:
     while i < n:
         line = lines[i]
         # Never collapse high-signal error/diff/traceback lines
-        if _SIGNAL_LINE_RE.search(line):
+        if _is_signal_for_collapse(line):
             out.append(line)
             i += 1
             continue
@@ -102,7 +218,7 @@ def collapse_duplicate_lines(text: str, min_run: int = 3) -> str:
             continue
         j = i + 1
         while j < n:
-            if _SIGNAL_LINE_RE.search(lines[j]):
+            if _is_signal_for_collapse(lines[j]):
                 break
             if _TS_NORM_RE.sub("<TS>", lines[j].strip()) == norm:
                 j += 1
@@ -822,9 +938,17 @@ def _error_pinned_window(text: str, max_chars: int, archive_id: str | None) -> s
             tail = tail[min(5, len(tail) - 15):]
         result = _assemble(head, pinned_mid, tail)
     if len(result) > max_chars:
-        half = max(500, (max_chars - 120) // 2)
-        result = result[:half] + f"\n... [truncated{pointer}] ...\n" + result[-half:]
+        result = truncate_head_tail_utf8(
+            result,
+            max_bytes=max_chars,
+            head_ratio=0.38,
+            notice=f"\n... [truncated{pointer}] ...\n",
+        )
     return result
+
+
+def _is_signal_for_collapse(line: str) -> bool:
+    return bool(_SIGNAL_LINE_RE.search(strip_benign_zero_counts(line)))
 
 
 _CRITICAL_VERIFY_RE = re.compile(
@@ -1049,6 +1173,8 @@ def compress_output(
         if crushed is not None:
             cur = crushed
         else:
+            if not lossless_only:
+                cur = filter_structured_log_noise(cur)
             cur = elide_workspace_paths(cur, workspace=workspace)
             cur = _maybe_compact_file_listing(cur, command)
             cur = group_grep_output(cur)
@@ -1056,17 +1182,43 @@ def compress_output(
                 cur = collapse_duplicate_lines(cur)
 
     window = max(max_chars, _SCOPED_READ_MAX) if is_scoped_read(command) else max_chars
-    if not lossless_only and len(cur) > window:
+    host_cap = host_inline_max_bytes(host)
+    if host_cap is not None and not is_scoped_read(command):
+        window = min(window, host_cap)
+    if not lossless_only and len(cur.encode("utf-8", errors="replace")) > window:
         if archive_id is None:
             archive_id = _archive_full_output(text, command=command, env=env)
-        cur = _error_pinned_window(cur, max_chars=window, archive_id=archive_id) if archive_id else text
+        drain_hint = ""
+        if archive_id:
+            try:
+                from runtime import factsheet, smart_crusher
 
-    # Post-compression invariant check: if critical error/diff-hunk lines were lost, fall back safely.
-    if not lossless_only and not _verify_signal_preserved(text, cur, returncode=returncode):
-        if archive_id is None and len(text) > window:
-            archive_id = _archive_full_output(text, command=command, env=env)
-        safe_base = strip_ansi_and_progress(text) if enhanced else text
-        cur = _error_pinned_window(safe_base, max_chars=window, archive_id=archive_id) if archive_id and len(safe_base) > window else safe_base
+                drain_hint = smart_crusher.drain_log_digest(cur.splitlines()) or ""
+                fs = factsheet.format_factsheet(factsheet.extract_factsheet(cur, max_tokens=64))
+                if fs:
+                    drain_hint = (drain_hint + "\n" + fs).strip() if drain_hint else fs
+            except Exception:
+                drain_hint = ""
+            cur = _error_pinned_window(cur, max_chars=window, archive_id=archive_id)
+            if drain_hint and len(cur.encode("utf-8", errors="replace")) + len(drain_hint) + 1 <= window:
+                cur = cur + "\n" + drain_hint
+        else:
+            cur = text
+
+    # Two-pass post-compression invariant check: if critical signal/protected lines were lost, fall back safely.
+    if not lossless_only:
+        try:
+            from runtime import compression_verifier
+
+            verdict = compression_verifier.verify_compression(text, cur, returncode=returncode)
+            verifier_ok = bool(verdict.get("ok", True))
+        except Exception:
+            verifier_ok = _verify_signal_preserved(text, cur, returncode=returncode)
+        if not verifier_ok or not _verify_signal_preserved(text, cur, returncode=returncode):
+            if archive_id is None and len(text) > window:
+                archive_id = _archive_full_output(text, command=command, env=env)
+            safe_base = strip_ansi_and_progress(text) if enhanced else text
+            cur = _error_pinned_window(safe_base, max_chars=window, archive_id=archive_id) if archive_id and len(safe_base) > window else safe_base
 
     if len(cur) < raw_len:
         record_savings(

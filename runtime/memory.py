@@ -116,9 +116,34 @@ class SQLiteMemoryBackend:
         return connection
 
 
+_THINKING_RE = re.compile(r"<thinking>.*?</thinking>", re.IGNORECASE | re.DOTALL)
+_UNSAFE_HTML_RE = re.compile(r"<(?:script|iframe|object|embed|style)\b[^>]*>.*?</(?:script|iframe|object|embed|style)>", re.IGNORECASE | re.DOTALL)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def sanitize_memory_text(text: str) -> str:
+    """Strip <thinking> blocks, unsafe HTML, control chars, and non-http(s)/mailto links."""
+    if not text:
+        return ""
+    s = _THINKING_RE.sub(" ", text)
+    s = _UNSAFE_HTML_RE.sub(" ", s)
+    s = _CTRL_CHARS_RE.sub("", s)
+
+    def _safe_link(m: re.Match[str]) -> str:
+        label, url = m.group(1), m.group(2)
+        low = url.strip().lower()
+        if low.startswith(("http://", "https://", "mailto:")):
+            return m.group(0)
+        return label
+
+    return _MD_LINK_RE.sub(_safe_link, s)
+
+
 def _clean(value: str, limit: int) -> str:
     if not isinstance(value, str):
         raise ValueError("Memory text and metadata must be strings")
+    value = sanitize_memory_text(value)
     value = redact(value, command=True)
     value = "".join(ch for ch in value if ch.isprintable() or ch in "\n\t").strip()
     return value[:limit]

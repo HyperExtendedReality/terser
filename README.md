@@ -94,22 +94,22 @@ Run `terse --host codex benchmark` to check model-visible parity and p50/p95 hoo
 
 | Layer | What Terser does |
 | --- | --- |
-| **Persistent code index** | A six-tool Counter MCP surface routes to AST lookup, source ranges, references, lexical search, and task-scoped context. Git checkouts get a background index and incremental refresh. Edit hooks batch dirty paths per checkout into a single SQLite transaction. Backticked identifiers can trigger a prompt-time symbol hint. |
-| **Read Funnel** | Hash dedup for unchanged files, exact unified or symbol deltas after edits, outline-first reads for large files, and overlap trimming for ranged reads. Verified edit seeding advances the cache only after the on-disk result matches. Retrying a shortened read can recover the full file. |
-| **Output compression** | Tool-aware filters handle build and test noise, diffs, tables, and repeated commands. SmartCrusher folds repeated JSON and NDJSON structure. Error and exit-status handling follows the host’s tool contract. Large outputs retain a searchable, redacted copy. |
-| **Searchable archive** | SQLite FTS5 stores oversized shell, MCP, search, and web output in `~/.terser/sandbox.db`. Retrieve an exact range or search the archive by terms. The index and archive use WAL on SQLite versions with the WAL-reset fix and rollback journaling on older builds. |
-| **Session continuity** | A static-first brief and deterministic PageRank repo map keep the prompt prefix stable. Compaction keeps recent decisions, and `terse resume-lean` builds a restart brief from checkpoints and Git status. |
-| **Subagents and loop guard** | Compact subagent briefs, opt-in model routing with local citation checks, and per-session guards for repeated work and retry loops. Agents receive index-first instructions on supported hosts. The host controls tool permissions and invocation. |
+| **Persistent code index** | A six-tool Counter MCP surface routes to AST lookup, source ranges, references, lexical search, `winnow_symbols`, and task-scoped context. Weighted channel fusion (WWR) with calibrated verdicts, refresh-on-read staleness checks, and optional `#MUNCH/1` or `GCX1` compact wire formats keep payloads minimal. Edit hooks batch dirty paths per checkout into a single SQLite transaction. |
+| **Read Funnel** | Hash dedup for unchanged files, exact unified or symbol deltas after edits, SimHash near-duplicate diffs, outline-first reads for large files, overlap trimming, and `§ref:<sha12>:L<s-e>§` range references. Verified edit seeding advances the cache only after the on-disk result matches. Retrying a shortened read recovers the full file. |
+| **Output compression** | Host-aware inline byte budgets (`8.8 KB` Antigravity, `40 KB` Claude), water-fill section budgeting, and 38/62 UTF-8 head/tail truncation. Tool-aware filters handle build/test noise, diffs, benign zero-counts, structured log noise, and repeated commands. SmartCrusher folds JSON/NDJSON losslessly, while a deterministic post-compression verifier and structured factsheets guard critical signals. |
+| **Searchable archive** | SQLite FTS5 stores oversized shell, MCP, search, and web output in `~/.terser/sandbox.db`, with non-blocking hook spooling (`pending/sandbox/`) and 2-char/CJK fallback search. Retrieve an exact range or search the archive by terms. |
+| **Session continuity** | A static-first brief and deterministic PageRank repo map keep the prompt prefix stable. Compaction preserves recent decisions, `@terser pin`/`unpin` markers, and re-injection advisories, while `terse resume-lean` builds a restart brief from checkpoints and Git status. |
+| **Subagents and loop guard** | Compact subagent briefs, opt-in model routing with local citation checks, fail-closed offloadable-file classification, and a hybrid loop/thrash/heredoc guard (`loop_guard_mode`). Agents receive index-first instructions on supported hosts while the host retains tool permissions. |
 
 ### Code Mode and repository search
 
-Use `order` from `terser-index` for operations that should return a small result to the model.
+Use `order` from `terser-index` (or `terse index <action>` from shell/subagents) for operations that should return a small result to the model.
 
 | Action | Use it for |
 | --- | --- |
 | `run_script` | Run Python, Node, Bash, or PowerShell. Bash heredocs are passed as LF script files. Python includes local search, structured reads, and staged edits through `t`. |
 | `search_text` | Indexed literal search. Use `regex`, `glob`, or `live` for a live ripgrep search with bounded, line-numbered results when ripgrep is available. Recent or unverifiable files are read directly. |
-| `search_symbols`, `get_symbol_source`, `assemble_task_context` | Navigate a persistent repo index and return source ranges or a token-budgeted selection. Codex batches overlapping requests for the same file revision to avoid repeating the same lines. |
+| `search_symbols`, `get_symbol_source`, `winnow_symbols`, `assemble_task_context` | Navigate a persistent repo index, prune low-signal symbols, and return source ranges or a token-budgeted selection. Supports optional `#MUNCH/1` and `GCX1` wire formats. |
 | `code_search`, `code_query`, `code_edit` | Combine patterns, extract values from structured files, or stage an all-or-nothing batch edit. |
 | `search_sandbox`, `expand_sandbox` | Search archived output or fetch a specific line range. Accepts `archive_id: "--last"` for the most recent archive. |
 | `execute_batch`, `fetch_and_index` | Run bounded local commands or fetch and index a URL. Batch failures preserve results from successful commands. |
@@ -156,7 +156,8 @@ Use `terse benchmark-workflow --help` to compare two Antigravity runs with verif
 <details>
 <summary><strong>Other integrations and workflow controls</strong></summary>
 
-- **Any stdio MCP server.** Wrap it with `terse mcp-proxy -- <cmd...>`. `--lazy-tools` shortens descriptions and exposes on-demand help. `--no-desc` keeps tool descriptions intact.
+- **Any stdio MCP server.** Wrap it with `terse mcp-proxy -- <cmd...>`. Structure-aware schema stripping preserves user property names, `--lazy-tools` shortens descriptions with on-demand help, and `--no-desc` keeps descriptions intact.
+- **Multi-host rules & profiles.** Generate synchronized rules (`AGENTS.md`, `GEMINI.md`, Cursor, Windsurf, Cline, Copilot, Kiro) from unified `standard`/`lean` profiles with `python scripts/build_rules.py`.
 - **Custom output filters.** Define `[[filter]]` rules and command exclusions in `command-filters.toml`. Test the rules with `terse filters test "<cmd>"`.
 - **Context exclusions.** Use gitignore-style `.contextignore` rules for context reads and indexing.
 - **YouTube transcripts.** `terse youtube` uses local `yt-dlp` to extract captions, then compacts and indexes them for retrieval.
@@ -174,7 +175,7 @@ Use `terse benchmark-workflow --help` to compare two Antigravity runs with verif
 | **Codex terminal HUD** | `terse --host codex hud --watch` | Session savings, model, context fill, and estimated cost. Add `--session <id>` to select a session, or use `hud --json` for a snapshot. |
 | **Local dashboard** | `terse dashboard` | HTML analytics for savings, tool usage, and session quality |
 
-HUD updates reuse verified transcript and savings checkpoints and rebuild when a log changes or rotates. Session savings come from attributed events, and retained totals include unattributed historical events. Dollar figures use a dated catalog of published standard API rates. Your subscription and billing depend on the host and plan. [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing) · [Google API pricing](https://aistudio.google.com/docs/pricing) · [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+HUD updates reuse verified transcript and savings checkpoints and rebuild when a log changes or rotates. Live views surface cache-warmth countdowns, urgent-action alerts, cache-miss attribution, 1h cache-write pricing, and multi-host vendor traces. Session savings come from attributed events, and retained totals include unattributed historical events. Dollar figures use a dated catalog of published standard API rates. Your subscription and billing depend on the host and plan. [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing) · [Google API pricing](https://aistudio.google.com/docs/pricing) · [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
 
 ## CLI reference
 
@@ -184,16 +185,18 @@ Use `scripts/terse` on macOS or Linux, `scripts\terse.cmd` on Windows, or `pytho
 | --- | --- |
 | `terse status` · `terse savings` · `terse grade` | Health, per-layer savings, and session quality |
 | `terse hud --json` · `terse dashboard` | HUD snapshot or local HTML dashboard |
-| `terse audit [--days N]` · `terse discover --replay` | Token-waste audit and transcript replay |
-| `terse audit-config` · `terse security-report` | Workspace configuration and secret-exposure audit |
-| `terse doctor` · `terse failures [N]` | Install health and recently recorded tool failures |
+| `terse audit [--days N]` · `terse audit --deterministic-candidates` | Token-waste audit and recurring commands to offload to scripts |
+| `terse discover --replay` · `terse holdout` | Transcript replay and deterministic 10% holdout A/B report |
+| `terse audit-config` · `terse security-report` | Workspace configuration, cache-prefix, and secret-exposure audit |
+| `terse doctor` · `terse failures [N]` · `terse probe` | Install health, recorded tool failures, and environment probe |
+| `terse index <action> [args]` | Invoke Counter MCP index actions from shell or subagents |
 | `terse query --last "<terms>"` · `terse expand --last` | Search or retrieve archived output |
 | `terse repomap --budget 400` | Build a compact structural map of the checkout |
 | `terse route "<task>"` · `terse routing status` | Inspect task complexity and routing |
 | `terse exec --sid <id> -- <cmd...>` | Run a bounded command with archive-backed deltas |
 | `terse benchmark` · `terse --host codex benchmark` | Reproduce savings or measure Codex hooks |
 | `terse benchmark-workflow --help` | Compare Antigravity workflow runs with verified outcomes |
-| `terse memory add/search/edit/delete/export/repair` | Manage memory for the current workspace. Pass a single subcommand at a time. |
+| `terse memory add/search/edit/delete/export/repair` | Manage sanitized memory for the current workspace. Pass a single subcommand at a time. |
 | `terse dashboard --memory` | Generate the local workspace memory viewer |
 | `terse config show` · `terse microskills` · `terse toolprune` | Inspect settings, learned environment facts, and tool pruning |
 
@@ -213,6 +216,7 @@ Use `terse config show` to see effective settings, `terse config set <key>=<valu
 | `TERSER_AUTO_INDEX=0` · `TERSER_AUTO_REINDEX=0` | Disable automatic repo indexing or edit-triggered refresh |
 | `TERSER_OUTLINE_FIRST=0` · `TERSER_BASH_COMPRESS=0` | Disable outline-first reads or shell-output compression |
 | `TERSER_INTENT_HINTS=0` · `TERSER_LOOP_GUARD=0` | Disable prompt-time hints or loop intervention |
+| `TERSER_LOOP_GUARD_MODE` | Select loop guard mode: `hybrid` (default), `native`, or `economizer` |
 | `TERSER_CODE_MODE=0` | Disable local Code Mode script and batch actions |
 | `TERSER_WORKSPACE_SNAPSHOT=0` | Omit the changed-file and project-script snapshot from session briefs |
 | `TERSER_MEMORY=1` | Enable automatic workspace memory capture and recall |
@@ -231,7 +235,7 @@ Use `terse config show` to see effective settings, `terse config set <key>=<valu
 
 </details>
 
-Terser stores indexes, archives, and metrics locally. Explicit URL and transcript actions can access the network. Installer downloads run during setup. Hooks fail open if an optimization encounters an error. Archived output is redacted before indexing. Local scripts run with the permissions of the MCP process.
+Terser stores indexes, archives, and metrics locally. Explicit URL and transcript actions can access the network. Installer downloads run during setup. Hooks fail open if an optimization encounters an error. Archived output is redacted before indexing. Local scripts run with the permissions of the MCP process. See [failure modes and safety invariants](FAILURE_MODES.md).
 
 <details>
 <summary><strong>Development, testing, and release bundles</strong></summary>

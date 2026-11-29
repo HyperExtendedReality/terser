@@ -241,16 +241,17 @@ def _ensure_fts_table(conn: sqlite3.Connection) -> bool:
 
 
 def _connect(env: dict[str, str] | None = None) -> sqlite3.Connection:
-    from runtime.sqlite_store import configure_writer
+    from runtime.sqlite_store import configure_hook_writer
 
     p = _db_path(env)
     key = str(p)
     cached_ver = _INITIALIZED_DBS.get(key)
     if cached_ver is not None and p.is_file():
         try:
-            c = sqlite3.connect(key, timeout=3.0)
+            c = sqlite3.connect(key, timeout=0.25)
             row = c.execute("PRAGMA schema_version").fetchone()
             if row is not None and int(row[0]) == cached_ver:
+                c.execute("PRAGMA busy_timeout=250")
                 c.execute("PRAGMA synchronous=NORMAL")
                 c.execute("PRAGMA temp_store=MEMORY")
                 return c
@@ -264,9 +265,9 @@ def _connect(env: dict[str, str] | None = None) -> sqlite3.Connection:
     p.parent.mkdir(parents=True, exist_ok=True)
 
     def _open_and_init() -> sqlite3.Connection:
-        c = sqlite3.connect(key, timeout=3.0)
+        c = sqlite3.connect(key, timeout=0.25)
         try:
-            configure_writer(c)
+            configure_hook_writer(c, busy_ms=250)
         except sqlite3.Error:
             c.close()
             raise
@@ -515,6 +516,93 @@ def _read_disk_archive(archive_id: str, env: dict[str, str] | None) -> str | Non
     return None
 
 
+def _sandbox_spool_dir(env: dict[str, str] | None = None) -> Path:
+    return state_home(env) / "pending" / "sandbox"
+
+
+def _write_blob_conn(
+    conn: sqlite3.Connection,
+    aid: str,
+    safe_cmd: str,
+    now: float,
+    safe_text: str,
+    sess: str,
+) -> None:
+    encoded = safe_text.encode("utf-8", errors="replace")
+    with conn:
+        _prune_old(conn, now)
+        existing = conn.execute("SELECT 1 FROM blobs WHERE id = ?", (aid,)).fetchone()
+        if existing is not None:
+            conn.execute(
+                "UPDATE blobs SET created_at = ?, command = ?, session_id = ? WHERE id = ?",
+                (now, safe_cmd, sess, aid),
+            )
+            return
+        lines = safe_text.splitlines()
+        chunks = _chunk_lines(lines)
+        conn.execute(
+            "INSERT OR REPLACE INTO blobs (id, command, created_at, total_lines, total_bytes, content, session_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (aid, safe_cmd, now, len(lines), len(encoded), safe_text, sess),
+        )
+        _insert_chunks(conn, aid, chunks)
+
+
+def _write_event_conn(
+    conn: sqlite3.Connection,
+    session_id: str,
+    norm_ws: str,
+    kind: str,
+    clean_sum: str,
+    now: float,
+) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO session_events (session_id, workspace, kind, summary, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (str(session_id or "")[:80], norm_ws, str(kind or "event")[:16], clean_sum, now),
+        )
+        conn.execute(
+            "DELETE FROM session_events WHERE workspace = ? AND id NOT IN "
+            "(SELECT id FROM session_events WHERE workspace = ? ORDER BY created_at DESC LIMIT ?)",
+            (norm_ws, norm_ws, _MAX_SESSION_EVENTS),
+        )
+
+
+def _drain_sandbox_spool(conn: sqlite3.Connection, env: dict[str, str] | None = None) -> int:
+    from runtime.sqlite_store import drain_spool
+
+    sdir = _sandbox_spool_dir(env)
+    if not sdir.is_dir():
+        return 0
+
+    def _apply(item: dict[str, Any]) -> bool:
+        op = item.get("op")
+        if op == "blob":
+            _write_blob_conn(
+                conn,
+                str(item["aid"]),
+                str(item.get("cmd") or ""),
+                float(item.get("ts") or time.time()),
+                str(item.get("text") or ""),
+                str(item.get("sess") or ""),
+            )
+            return True
+        if op == "event":
+            _write_event_conn(
+                conn,
+                str(item.get("sid") or ""),
+                str(item.get("ws") or ""),
+                str(item.get("kind") or "event"),
+                str(item.get("sum") or ""),
+                float(item.get("ts") or time.time()),
+            )
+            return True
+        return True
+
+    return drain_spool(sdir, _apply, limit=16)
+
+
 def store_output(
     raw_text: str,
     *,
@@ -537,23 +625,16 @@ def store_output(
     aid = hashlib.sha256(encoded).hexdigest()[:12]
     try:
         with closing(_connect(env)) as conn:
-            with conn:
-                _prune_old(conn, now)
-                existing = conn.execute("SELECT 1 FROM blobs WHERE id = ?", (aid,)).fetchone()
-                if existing is not None:
-                    conn.execute(
-                        "UPDATE blobs SET created_at = ?, command = ?, session_id = ? WHERE id = ?",
-                        (now, safe_cmd, sess, aid),
-                    )
-                    return aid
-                lines = safe_text.splitlines()
-                chunks = _chunk_lines(lines)
-                conn.execute(
-                    "INSERT OR REPLACE INTO blobs (id, command, created_at, total_lines, total_bytes, content, session_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (aid, safe_cmd, now, len(lines), len(encoded), safe_text, sess),
-                )
-                _insert_chunks(conn, aid, chunks)
+            _drain_sandbox_spool(conn, env)
+            _write_blob_conn(conn, aid, safe_cmd, now, safe_text, sess)
+        return aid
+    except sqlite3.OperationalError:
+        from runtime.sqlite_store import spool_write
+
+        spool_write(
+            _sandbox_spool_dir(env),
+            {"op": "blob", "aid": aid, "cmd": safe_cmd, "ts": now, "text": safe_text, "sess": sess},
+        )
         return aid
     except Exception:
         return None
@@ -639,23 +720,64 @@ def rrf_merge(
     return [(key[0], key[1], bodies[key]) for key in keys[:limit]]
 
 
+def _ensure_vocab_table(conn: sqlite3.Connection) -> bool:
+    """Ensure `chunks_vocab` (`fts5vocab` virtual table) exists when SQLite supports it."""
+    if not _has_fts5(conn):
+        return False
+    try:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vocab USING fts5vocab(chunks_fts, row)")
+        return True
+    except sqlite3.Error:
+        return False
+
+
 def _search_chunks(conn: sqlite3.Connection, archive_id: str, query: str, limit: int) -> list[tuple[int, int, str]]:
-    terms = [t for t in re.findall(r"[A-Za-z0-9_./:-]+", query) if len(t) >= 2]
+    terms = [t for t in re.findall(r"[A-Za-z0-9_./:-]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", query) if len(t) >= 2]
     rankings: list[list[tuple[int, int, str]]] = []
     depth = max(limit * 4, 20)
     if _has_fts5(conn):
         rankings.append(_ranked(conn, "chunks_fts", archive_id, terms, depth))
     if _has_trigram(conn):
-        # Trigram needs >= 3 characters per token to match anything.
-        rankings.append(_ranked(conn, "chunks_tri", archive_id, [t for t in terms if len(t) >= 3], depth))
+        # Trigram needs >= 3 characters per ASCII token to match anything.
+        tri_terms = [t for t in terms if len(t) >= 3]
+        if tri_terms:
+            rankings.append(_ranked(conn, "chunks_tri", archive_id, tri_terms, depth))
     hits = rrf_merge([r for r in rankings if r], limit)
     if hits:
         return hits
+    # 2-char / CJK bigram / short-term LIKE fallback when trigram cannot match
     table = "chunks_fts" if _has_fts5(conn) else "chunks_plain"
+    short_terms = [t for t in terms if len(t) == 2 or any(ord(c) > 0x2E80 for c in t)]
+    for sterm in short_terms[:3]:
+        like_hits = conn.execute(
+            f"SELECT start_line, end_line, body FROM {table} WHERE blob_id = ? AND body LIKE ? LIMIT ?",
+            (archive_id, f"%{sterm}%", limit),
+        ).fetchall()
+        if like_hits:
+            return like_hits
     return conn.execute(
         f"SELECT start_line, end_line, body FROM {table} WHERE blob_id = ? AND body LIKE ? LIMIT ?",
         (archive_id, f"%{query.strip()}%", limit),
     ).fetchall()
+
+
+def build_line_units_with_ancestors(lines: list[str], *, max_units: int = 400) -> list[tuple[int, str]]:
+    """Single-pass indent-stack builder preserving parent JSON/YAML/TAP context per line."""
+    stack: list[tuple[int, str]] = []
+    units: list[tuple[int, str]] = []
+    for idx, raw in enumerate(lines[:max_units], 1):
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" \t"))
+        stripped = raw.strip()
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        anc = " > ".join(label for _, label in stack[-2:])
+        text = f"[{anc}] {stripped}" if anc else stripped
+        units.append((idx, text))
+        if stripped.endswith((":", "{", "[")) or stripped.startswith("# "):
+            stack.append((indent, stripped[:40]))
+    return units
 
 
 def suggest_correction(query: str, vocabulary: set[str]) -> str | None:
@@ -684,9 +806,18 @@ def suggest_correction(query: str, vocabulary: set[str]) -> str | None:
 
 def _archive_vocabulary(conn: sqlite3.Connection, archive_id: str) -> set[str]:
     row = conn.execute("SELECT content FROM blobs WHERE id = ?", (archive_id,)).fetchone()
-    if row is None:
-        return set()
-    return set(_WORD_RE.findall(str(row[0] or "")[:_VOCAB_MAX_CHARS]))
+    if row is not None and row[0]:
+        return set(_WORD_RE.findall(str(row[0])[:_VOCAB_MAX_CHARS]))
+    if _ensure_vocab_table(conn):
+        try:
+            vocab_rows = conn.execute(
+                "SELECT term FROM chunks_vocab ORDER BY cnt DESC LIMIT 4000"
+            ).fetchall()
+            if vocab_rows:
+                return {str(r[0]) for r in vocab_rows if r and r[0]}
+        except sqlite3.Error:
+            pass
+    return set()
 
 
 def query_output(
@@ -867,18 +998,15 @@ def record_session_event(
     now = time.time()
     try:
         with closing(_connect(env)) as conn:
-            with conn:
-                conn.execute(
-                    "INSERT INTO session_events (session_id, workspace, kind, summary, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (str(session_id or "")[:80], norm_ws, str(kind or "event")[:16], clean_sum, now),
-                )
-                # Keep only the most recent _MAX_SESSION_EVENTS per workspace
-                conn.execute(
-                    "DELETE FROM session_events WHERE workspace = ? AND id NOT IN "
-                    "(SELECT id FROM session_events WHERE workspace = ? ORDER BY created_at DESC LIMIT ?)",
-                    (norm_ws, norm_ws, _MAX_SESSION_EVENTS),
-                )
+            _drain_sandbox_spool(conn, env)
+            _write_event_conn(conn, session_id, norm_ws, kind, clean_sum, now)
+    except sqlite3.OperationalError:
+        from runtime.sqlite_store import spool_write
+
+        spool_write(
+            _sandbox_spool_dir(env),
+            {"op": "event", "sid": str(session_id or "")[:80], "ws": norm_ws, "kind": str(kind or "event")[:16], "sum": clean_sum, "ts": now},
+        )
     except Exception:
         pass
 

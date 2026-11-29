@@ -356,5 +356,82 @@ class ArchiveSearchTests(unittest.TestCase):
         self.assertEqual(res["ids"], [aid])
 
 
+class Phase5RetrievalPruneReachTests(_RepoBase):
+    def test_entropy_prune_keeps_keystones_and_collapses_noise(self) -> None:
+        from runtime import entropy_prune
+
+        lines = ["def handle_request(req):"]
+        for i in range(40):
+            lines.append(f"    tmp_{i} = req.get('k_{i}')")
+        lines.append("    if not req.valid:")
+        lines.append("        raise ValueError('bad')")
+        lines.append("    return tmp_0")
+        src = "\n".join(lines)
+        pruned = entropy_prune.entropy_prune(src, max_lines=10)
+        self.assertIn("def handle_request(req):", pruned)
+        self.assertIn("if not req.valid:", pruned)
+        self.assertIn("raise ValueError('bad')", pruned)
+        self.assertIn("low-signal line(s) elided", pruned)
+
+    def test_session_symbol_dedup_wrr_confidence_verdict_and_winnow(self) -> None:
+        sid_sym = self.act("search_symbols", query="helper")
+        self.assertIn("_meta", sid_sym)
+        self.assertEqual(sid_sym["_meta"]["verdict"], "ok")
+        self.assertGreater(sid_sym["_meta"]["confidence"], 0.0)
+
+        # Honesty verdict: truncated/size_withheld cannot return `absent`
+        v = index_mcp.compute_verdict([], confidence=0.0, truncated=True)
+        self.assertEqual(v["verdict"], "degraded")
+
+        # Query shape detection
+        shape = index_mcp.detect_query_shape("Store::get camelCase helper.py")
+        self.assertIn("Store::get", shape["tokens"])
+        self.assertIn("camelCase", shape["tokens"])
+        self.assertNotIn("helper.py", shape["tokens"])
+
+        # Session symbol dedup returns 1-line stub on unchanged repeat
+        first = index_mcp.dispatch_action(
+            "get_symbol_source", {"repo": self.repo, "symbol_id": "pkg/alpha.py::helper", "session_id": "s-dedup"}, env=self.env,
+        )
+        second = index_mcp.dispatch_action(
+            "get_symbol_source", {"repo": self.repo, "symbol_id": "pkg/alpha.py::helper", "session_id": "s-dedup"}, env=self.env,
+        )
+        self.assertFalse(first.get("deduped", False))
+        self.assertTrue(second.get("deduped"))
+        self.assertIn("already in context", second["source"])
+
+        # Winnow symbols
+        win = self.act("winnow_symbols", query="helper", is_test=False)
+        self.assertTrue(any(r["name"] == "helper" for r in win["symbols"]))
+
+    def test_precomputed_reachability_simhash_slice_ref_and_cjk_sandbox(self) -> None:
+        from runtime import index_graph, read_funnel
+
+        edges = {
+            index_graph.Edge("a.py::caller1", "pkg/alpha.py::helper", "calls", "a.py", 1, "ast"),
+            index_graph.Edge("b.py::caller2", "a.py::caller1", "calls", "b.py", 2, "ast"),
+        }
+        ri = index_graph.precompute_reachability(edges)
+        self.assertTrue(ri["reach_complete"])
+        blast = index_graph.fast_blast_radius(ri, ["pkg/alpha.py::helper"])
+        self.assertEqual([(x["node"], x["depth"]) for x in blast["impacted"]], [("a.py::caller1", 1), ("b.py::caller2", 2)])
+
+        # SliceHit tag + SimHash similarity
+        self.assertEqual(read_funnel.slice_ref_tag("abcdef1234567890", 10, 20), "§ref:abcdef123456:L10-20§")
+        base_txt = "\n".join(f"line_{i} = compute({i})" for i in range(60))
+        mod_txt = base_txt.replace("line_10 = compute(10)", "line_10 = compute(999)")
+        self.assertGreater(read_funnel.simhash_similarity(read_funnel.simhash64(base_txt), read_funnel.simhash64(mod_txt)), 0.7)
+
+        # 2-char / CJK LIKE fallback + line_units in context_sandbox
+        aid = context_sandbox.store_output("config:\n  ok: true\n  日本語テスト: 42\n", command="test", env=self.env)
+        assert aid is not None
+        res_2 = context_sandbox.query_output(aid, "ok", env=self.env)
+        self.assertIn("ok: true", res_2 or "")
+        res_cjk = context_sandbox.query_output(aid, "日本", env=self.env)
+        self.assertIn("42", res_cjk or "")
+        units = context_sandbox.build_line_units_with_ancestors(["config:", "  ok: true"])
+        self.assertIn("[config:] ok: true", units[1][1])
+
+
 if __name__ == "__main__":
     unittest.main()

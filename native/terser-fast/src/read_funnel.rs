@@ -593,13 +593,15 @@ pub fn check_read(
                 prev.insert("ts".into(), json!(now));
                 prev.insert("last_tier".into(), Value::String("t0".into()));
                 record_funnel_event("t0", "served", host);
+                let rng = format_range(start_line, end_line);
+                let sha_str = prev.get("sha").and_then(Value::as_str).unwrap_or("").to_string();
+                let ref_tag = slice_ref_tag_suffix(&sha_str, start_line, end_line);
                 if let Some(Value::Object(reads)) = store.get_mut("reads") {
                     reads.insert(key, Value::Object(prev));
                 }
                 save_store(sid, &mut store);
-                let rng = format_range(start_line, end_line);
                 let reason = format!(
-                    "[Terser] `{basename}` ({rng}) is unchanged since your earlier read. \
+                    "[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} \
                      Reuse the content already in context, or retry to refresh (e.g. after /compact)."
                 );
                 record_savings(
@@ -693,13 +695,15 @@ pub fn check_read(
                 prev.insert("ts".into(), json!(now));
                 prev.insert("last_tier".into(), Value::String("t0".into()));
                 record_funnel_event("t0", "served", host);
+                let rng = format_range(start_line, end_line);
+                let sha_str = prev.get("sha").and_then(Value::as_str).unwrap_or("").to_string();
+                let ref_tag = slice_ref_tag_suffix(&sha_str, start_line, end_line);
                 if let Some(Value::Object(reads)) = store.get_mut("reads") {
                     reads.insert(key, Value::Object(prev));
                 }
                 save_store(sid, &mut store);
-                let rng = format_range(start_line, end_line);
                 let reason = format!(
-                    "[Terser] `{basename}` ({rng}) is unchanged since your earlier read. \
+                    "[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} \
                      Reuse the content already in context, or retry to refresh (e.g. after /compact)."
                 );
                 record_savings("read_dedup", raw_bytes.len(), reason.len(), host, &basename);
@@ -1062,6 +1066,31 @@ pub fn check_mcp_refetch(
     }
     save_store(sid, &mut store);
     FunnelOutcome::Allow
+}
+
+pub fn slice_ref_tag(sha: &str, start_line: Option<i64>, end_line: Option<i64>) -> String {
+    let short: String = sha.chars().take(12).collect();
+    if short.is_empty() {
+        return String::new();
+    }
+    if start_line.is_none() && end_line.is_none() {
+        return format!("§ref:{short}§");
+    }
+    let s = start_line.unwrap_or(1);
+    let e = end_line.map_or_else(|| "EOF".to_string(), |v| v.to_string());
+    format!("§ref:{short}:L{s}-{e}§")
+}
+
+fn slice_ref_tag_suffix(sha: &str, start_line: Option<i64>, end_line: Option<i64>) -> String {
+    if start_line.is_none() && end_line.is_none() {
+        return String::new();
+    }
+    let tag = slice_ref_tag(sha, start_line, end_line);
+    if tag.is_empty() {
+        String::new()
+    } else {
+        format!(" [{tag}]")
+    }
 }
 
 pub fn record_mcp_response_size(

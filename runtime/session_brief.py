@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,90 @@ from runtime.index_bridge import workspace_index_summary
 from runtime.config import ensure_vendor_paths, load_config, microskills_env
 
 _LINE_MAX_CHARS = 180
+_COMPACT_WEIGHTS = {"toolerr": 900, "error": 900, "decision": 700, "prompt": 500, "edit": 400, "index": 200, "cmd": 150}
+_CHITCHAT_RE = re.compile(
+    r"^\s*(?:thanks?(?:\s+you)?|thx|ty|ok(?:ay)?|k|cool|nice|great|awesome|got\s+it|sounds\s+good|"
+    r"hi|hello|hey|bye|goodbye|yes|no|yep|nope|sure|lgtm)\W*\s*$",
+    re.IGNORECASE,
+)
+_PIN_CMD_RE = re.compile(r"(?im)^[ \t]*@terser\s+(pin|unpin)\s+(.+?)\s*$")
+
+
+def should_skip_injection(prompt: str) -> bool:
+    """Skip memory/hint injection on trivial CHITCHAT or short META acknowledgements."""
+    s = (prompt or "").strip()
+    if not s:
+        return True
+    if len(s) <= 48 and _CHITCHAT_RE.match(s):
+        return True
+    return False
+
+
+def select_compaction_state(events: list[dict[str, Any]], *, budget_bytes: int = 2048) -> list[dict[str, Any]]:
+    """Integer-scored compaction state selector (`toolerr:900 > decision:700 > prompt:500 > edit:400`)."""
+    import math
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    n = len(events)
+    for idx, ev in enumerate(events):
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "").lower()
+        base = _COMPACT_WEIGHTS.get(kind, 150)
+        repeat = max(1, int(ev.get("repeat") or 1))
+        repeat_bonus = 1 + int(math.floor(math.log2(repeat)))
+        age = max(0, (n - 1) - idx)
+        decay_x1000 = max(250, 1000 >> min(4, age // 4))
+        score = (base * repeat_bonus * decay_x1000) // 1000
+        scored.append((score, idx, ev))
+    scored.sort(key=lambda item: (-item[0], -item[1]))
+    kept: list[dict[str, Any]] = []
+    used = 0
+    for _, _, ev in scored:
+        text = str(ev.get("summary") or ev.get("text") or "")
+        cost = len(text.encode("utf-8", errors="replace")) + 16
+        if used + cost > budget_bytes:
+            continue
+        kept.append(ev)
+        used += cost
+    return kept
+
+
+def extract_user_pins(text: str) -> list[str]:
+    """Parse active `@terser pin <rule>` / `@terser unpin <rule>` directives."""
+    active: list[str] = []
+    for m in _PIN_CMD_RE.finditer(text or ""):
+        verb = m.group(1).lower()
+        rule = _clean_line(m.group(2))
+        if not rule:
+            continue
+        if verb == "pin" and rule not in active:
+            active.append(rule)
+        elif verb == "unpin":
+            active = [r for r in active if r.lower() != rule.lower()]
+    return active
+
+
+def strip_user_pins(text: str) -> str:
+    """Strip `@terser pin/unpin` lines so static prefixes stay cache-stable."""
+    return "\n".join(ln for ln in (text or "").splitlines() if not _PIN_CMD_RE.match(ln))
+
+
+def _load_workspace_pins(workspace: str) -> list[str]:
+    if not workspace:
+        return []
+    root = Path(workspace)
+    pins: list[str] = []
+    for rel in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".terser/pins.md"):
+        p = root / rel
+        try:
+            if p.is_file() and p.stat().st_size <= 64 * 1024:
+                for r in extract_user_pins(p.read_text(encoding="utf-8", errors="replace")):
+                    if r not in pins:
+                        pins.append(r)
+        except OSError:
+            continue
+    return pins[:4]
 
 
 def _clean_line(text: str) -> str:
@@ -51,6 +136,38 @@ def _load_microskills(cwd: str, host: str, env: dict[str, str] | None = None) ->
             if ln.startswith("- ") or ln.startswith("* "):
                 lines.append("- " + ln[2:].strip())
         return lines[:6]
+    except Exception:
+        return []
+
+
+def _load_te_notices(workspace: str, host: str, cfg: dict[str, Any], env: dict[str, str] | None = None) -> list[str]:
+    """Read pending toolprune/microskill notices from TokenEconomizer state (read-only, max 2)."""
+    if not workspace or cfg.get("toolprune", "propose") == "off":
+        return []
+    try:
+        ensure_vendor_paths()
+        from tokeneconomizer.plugin import paths as te_paths  # type: ignore
+
+        e = microskills_env(cfg, dict(os.environ if env is None else env))
+        repo = te_paths.repo_identity(workspace, e)
+        state = Path(te_paths.repo_state_dir(repo, host, e))
+        notices: list[str] = []
+        unt_path = state / "untool.json"
+        if unt_path.is_file():
+            unt = json.loads(unt_path.read_text(encoding="utf-8"))
+            if isinstance(unt, dict):
+                prop = unt.get("proposal") or []
+                applied = unt.get("applied") or []
+                if isinstance(applied, list) and applied:
+                    notices.append(f"{len(applied)} unused tool(s) pruned (`terse toolprune`)")
+                elif isinstance(prop, list) and prop:
+                    notices.append(f"{len(prop)} unused tool(s) proposed for pruning (`terse toolprune`)")
+        inj_path = state / "injection.json"
+        if inj_path.is_file() and len(notices) < 2:
+            inj = json.loads(inj_path.read_text(encoding="utf-8"))
+            if isinstance(inj, dict) and inj.get("rendered_ids"):
+                notices.append(f"{len(inj['rendered_ids'])} active microskill(s) (`terse microskills`)")
+        return notices[:2]
     except Exception:
         return []
 
@@ -248,6 +365,9 @@ def build_session_brief(
             budget -= len(index_section) + 1
         budget = append_context(snapshot, "Workspace snapshot:\n", budget, "workspace snapshot")
         append_context(remembered, "Workspace memory (historical data):\n", budget, "workspace memory")
+        pins = _load_workspace_pins(workspace)
+        if pins:
+            append_context([f"- {p}" for p in pins], "Pinned rules:\n", budget, "pinned rules")
         if resume:
             sections.append(continuity)
             notice_parts.append("continuity restored")
@@ -258,7 +378,10 @@ def build_session_brief(
         continuity = "Prior session:\n" + "\n".join(cont) if cont else ""
         available = budget - len(continuity) - bool(continuity)
         available = append_context(snapshot, "Workspace snapshot:\n", available, "workspace snapshot")
-        append_context(remembered, "Workspace memory (historical data):\n", available, "workspace memory")
+        available = append_context(remembered, "Workspace memory (historical data):\n", available, "workspace memory")
+        pins = _load_workspace_pins(workspace)
+        if pins:
+            append_context([f"- {p}" for p in pins], "Pinned rules:\n", available, "pinned rules")
         if continuity:
             sections.append(continuity)
             notice_parts.append("continuity restored")
@@ -272,6 +395,11 @@ def build_session_brief(
     body = brief_header + "\n".join(sections)
     if len(body) > max_chars:
         body = body[: max_chars - 16].rstrip() + "\n... (capped)"
+
+    te_notices = _load_te_notices(workspace, host, cfg, env)
+    for item in te_notices:
+        if item not in notice_parts:
+            notice_parts.append(item)
 
     user_notice = (
         f"Terser active: {', '.join(notice_parts)} (~{len(body) // 4} tok)."

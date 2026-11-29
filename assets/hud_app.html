@@ -46,6 +46,19 @@
     min-width: 0; min-height: 34px; color: var(--text); background: var(--raised);
     border: 1px solid var(--line); border-radius: 8px; padding: 5px 9px;
   }
+  select {
+    color-scheme: dark;
+    background-color: #222735;
+    color: #ffffff;
+  }
+  select option, select optgroup {
+    background-color: #181b24;
+    color: #ffffff;
+  }
+  select option:checked {
+    background-color: #2c3347;
+    color: #ffffff;
+  }
   button, select, summary { cursor: pointer; }
   button { font-weight: 600; }
   :is(button, select, input, summary):focus-visible { outline: 2px solid var(--violet); outline-offset: 2px; }
@@ -205,12 +218,12 @@
     <div class="cards" id="page-routing" hidden>
       <section class="card">
         <h2>Subagent router</h2>
-        <p class="meta">Routes eligible read-only lookups to a lower-cost model.</p>
+        <p class="meta">Routes eligible read-only lookups to a lower-cost model using built-in subagents (standard quota, Orchestrator-ready).</p>
         <div class="fields">
           <label class="field" for="card-router-model">Target model<select id="card-router-model"></select></label>
           <label class="field" for="card-router-effort">Reasoning effort<select id="card-router-effort"></select></label>
         </div>
-        <div id="verify-control"></div>
+        <div class="chip-list" id="verify-control"></div>
         <dl id="routing-stats"></dl>
       </section>
       <details class="card" id="model-catalog" hidden>
@@ -267,7 +280,17 @@
     repo_map: 'Repo map', index_auto_reindex: 'Auto reindex', toolprune: 'Tool prune',
     code_discipline: 'Code discipline',
   };
-  const MODEL_LABEL = { flash_lite: 'Flash Lite', flash: 'Flash', pro: 'Pro', haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' };
+  const MODEL_LABEL = {
+    'gemini-4-hydrogen': 'Gemini 4 Hydrogen', 'gemini-4-neon': 'Gemini 4 Neon',
+    'gemini-4-carbon': 'Gemini 4 Carbon', 'gemini-4-argon': 'Gemini 4 Argon',
+    'gemini-3-8-flash': 'Gemini 3.8 Flash', 'gemini-3-7-flash': 'Gemini 3.7 Flash',
+    'gemini-3-6-flash': 'Gemini 3.6 Flash', 'gemini-3-1-pro': 'Gemini 3.1 Pro',
+    'claude-sonnet-5-5': 'Claude Sonnet 5.5', 'claude-opus-5-5': 'Claude Opus 5.5',
+    'claude-sonnet-4-6': 'Claude Sonnet 4.6', 'claude-opus-4-6': 'Claude Opus 4.6',
+    'gpt-oss-120b': 'GPT-OSS-120B',
+    flash_lite: 'Flash Lite (tier)', flash: 'Flash (tier)', pro: 'Pro (tier)',
+    haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable',
+  };
   const titleCase = (value) => value.replace(/(^|_)([a-z])/g, (_, prefix, c) => (prefix ? ' ' : '') + c.toUpperCase());
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const compact = (value, digits, unit) => Number(value.toFixed(digits)) + unit;
@@ -453,14 +476,18 @@
     byId('bar-ctx-fill').className = ctxTone(fill);
     byId('bar-ctx-fill').style.width = barWidth(fill ?? 0) + '%';
     show('context-track', fill != null);
-    const ctx = [s.ctx_window ? tok(s.ctx_window) + ' window' : '', s.cache_hit == null ? '' : pct(s.cache_hit) + ' cache hit'].filter(Boolean);
+    const ctx = [
+      s.ctx_window ? tok(s.ctx_window) + ' window' : '',
+      s.cache_hit == null ? '' : pct(s.cache_hit) + ' cache hit',
+      s.cache_warmth_remaining_s > 0 ? 'warm ' + s.cache_warmth_remaining_s + 's' : (s.cache_warm === false ? 'cache cold' : ''),
+    ].filter(Boolean);
     setText('context-meta', ctx.join(' · ') || (fill == null ? 'Awaiting context data' : ''));
     setText('bar-cost', usd(s.cost_usd));
     const hasUsage = s.turns != null || s.input_tok != null || s.output_tok != null;
     setText('bar-tokens', hasUsage ? tok(promptTokens(s)) + ' in · ' + tok(s.output_tok) + ' out' : 'Awaiting usage');
     setText('bar-grade', grade?.letter || '—');
     byId('bar-grade').className = 'metric-number ' + gradeTone(grade?.letter);
-    setText('quality-meta', grade ? grade.score + ' / 100' : 'Awaiting turns');
+    setText('quality-meta', s.urgent_action ? s.urgent_action : (grade ? grade.score + ' / 100' : 'Awaiting turns'));
   }
 
   function renderActivity(data, s) {
@@ -536,18 +563,28 @@
   function renderControls(data) {
     const r = data.routing || {};
     const ag = (data.host || 'antigravity') === 'antigravity';
-    const models = r.available_models ?? (ag ? ['flash_lite', 'flash', 'pro'] : ['haiku', 'sonnet', 'opus', 'fable']);
-    const efforts = r.available_efforts ?? (ag ? ['low', 'medium', 'high', 'max'] : ['low', 'medium', 'high', 'xhigh', 'max']);
-    const activeModel = r.enabled ? r.model || (ag ? 'flash' : 'haiku') : 'off';
-    const modelOptions = [['off', 'Off'], ...models.map((key) => [key, MODEL_LABEL[key] || key])];
+    const models = r.available_models ?? (ag ? ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'flash_lite', 'flash', 'pro'] : ['haiku', 'sonnet', 'opus', 'fable']);
+    const efforts = r.available_efforts ?? ['low', 'medium', 'high', 'xhigh', 'max'];
+    const defaultModel = r.default_model || (ag ? 'gemini-4-hydrogen' : 'haiku');
+    const activeModel = r.enabled ? (r.model || defaultModel) : 'off';
+    const formatModelLabel = (key) => {
+      const base = r.model_labels?.[key] || MODEL_LABEL[key] || key;
+      const ret = r.model_retirements?.[key];
+      return ret ? `${base} (retires ${ret})` : base;
+    };
+    const modelOptions = [['off', 'Off'], ...models.map((key) => [key, formatModelLabel(key)])];
     selectOptions('bar-router', modelOptions, activeModel);
     selectOptions('card-router-model', modelOptions, activeModel);
-    selectOptions('card-router-effort', [['', 'Inherit'], ...efforts.filter(Boolean).map((key) => [key, key === 'xhigh' ? 'X-High' : titleCase(key)])], r.effort || '');
+    const activeEffort = r.effort !== undefined ? r.effort : (r.default_effort || (ag ? 'high' : ''));
+    selectOptions('card-router-effort', [['', 'Inherit'], ...efforts.filter(Boolean).map((key) => [key, key === 'xhigh' ? 'X-High' : titleCase(key)])], activeEffort);
     setText('router-status', r.supported === false ? 'Routing unavailable' : r.backed_off ? 'Router paused after failed checks' : '');
     show('quick-router', r.supported !== false);
     replaceMarkup(byId('routing-stats'), row('Routed · last 7 days', r.routed ?? 0) +
       row('Verified', r.checked ?? 0) + row('Failed checks', r.failed ?? 0));
-    syncToggles(byId('verify-control'), [{ key: 'subagent_verify', label: 'Verify routed results', active: r.verify !== false, unavailable: r.supported === false }]);
+    syncToggles(byId('verify-control'), [
+      { key: 'subagent_auto_spawn', label: 'Auto-spawn built-in subagents', active: r.auto_spawn !== false, unavailable: r.supported === false },
+      { key: 'subagent_verify', label: 'Verify routed results', active: r.verify !== false, unavailable: r.supported === false },
+    ]);
     show('model-catalog', Boolean(r.conversation_models?.length));
     replaceMarkup(byId('conversation-models'), (r.conversation_models || []).map((model) => {
       const retirement = r.conversation_model_retirements?.[model];

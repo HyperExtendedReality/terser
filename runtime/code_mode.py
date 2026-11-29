@@ -150,6 +150,80 @@ t._finish()
 """
 
 
+_PWSH_UNWRAP_RE = re.compile(
+    r"^\s*(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*-(?:Command|c)\s+(.+)$",
+    re.IGNORECASE,
+)
+_PWSH_ALLOWLIST = frozenset({
+    "git", "rg", "pytest", "cargo", "node", "python", "python3", "py",
+    "npm", "pnpm", "yarn", "bun", "go", "ruff", "eslint", "tsc", "uv",
+})
+_SHELL_META_RE = re.compile(r"[|&;<>`$\n\r]|\\n")
+_WIN_CP_CACHE: str | None = None
+
+
+def _windows_fallback_encoding() -> str:
+    global _WIN_CP_CACHE
+    if _WIN_CP_CACHE is not None:
+        return _WIN_CP_CACHE
+    enc = "cp1252"
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                ["chcp.com"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=0.5, check=False,
+            )
+            m = re.search(r"(\d{3,5})", res.stdout or "")
+            if m:
+                cp = int(m.group(1))
+                enc = "gb18030" if cp == 936 else f"cp{cp}"
+        except Exception:
+            pass
+    _WIN_CP_CACHE = enc
+    return enc
+
+
+def decode_windows_output(raw_bytes: bytes) -> str:
+    """Decode bytes line-by-line: strict UTF-8 first, then Windows active codepage fallback."""
+    if not raw_bytes:
+        return ""
+    try:
+        return raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        pass
+    fallback = _windows_fallback_encoding()
+    out: list[str] = []
+    for chunk in raw_bytes.splitlines(keepends=True):
+        try:
+            out.append(chunk.decode("utf-8", errors="strict"))
+        except UnicodeDecodeError:
+            out.append(chunk.decode(fallback, errors="replace"))
+    return "".join(out)
+
+
+def unwrap_trivial_powershell(command: str) -> list[str] | None:
+    """Unwrap `powershell -Command "..."` around allowlisted binaries with no shell meta chars."""
+    m = _PWSH_UNWRAP_RE.match(command or "")
+    if not m:
+        return None
+    inner = m.group(1).strip()
+    if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ('"', "'"):
+        inner = inner[1:-1].strip()
+    if not inner or _SHELL_META_RE.search(inner):
+        return None
+    import shlex
+
+    try:
+        toks = shlex.split(inner, posix=(os.name != "nt"))
+    except ValueError:
+        return None
+    if not toks:
+        return None
+    head = Path(toks[0]).stem.lower()
+    if head not in _PWSH_ALLOWLIST:
+        return None
+    return toks
+
+
 def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
     from runtime.config import no_window_kwargs, record_savings, state_home, telemetry_session_id
     from runtime.tool_diagnostics import failure_kind, record_failure
@@ -193,13 +267,13 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
         child_env.update({"PYTHONIOENCODING": "utf-8", "TERSER_CODE_MODE_ROOT": str(root)})
         try:
             proc = subprocess.run(
-                argv, cwd=str(root), stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=timeout, env=child_env, **no_window_kwargs(),
+                argv, cwd=str(root), stdin=subprocess.DEVNULL, capture_output=True, text=False,
+                timeout=timeout, env=child_env, **no_window_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
             record_failure(host, sid, "run_script", "timeout", env=env)
-            out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            out = decode_windows_output(exc.stdout) if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err = decode_windows_output(exc.stderr) if isinstance(exc.stderr, bytes) else (exc.stderr or "")
             return {"error": f"Script timed out after {timeout}s.", "stdout": out[-4000:], "stderr": err[-4000:]}
         except OSError as exc:
             record_failure(host, sid, "run_script", "spawn_error", env=env)
@@ -207,7 +281,8 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    stdout, stderr = proc.stdout or "", proc.stderr or ""
+    stdout = decode_windows_output(proc.stdout) if isinstance(proc.stdout, bytes) else (proc.stdout or "")
+    stderr = decode_windows_output(proc.stderr) if isinstance(proc.stderr, bytes) else (proc.stderr or "")
     edited = [m.strip() for m in _EDITED_RE.findall(stdout)]
     m_read = _READ_RE.search(stdout)
     read_bytes = int(m_read.group(1)) if m_read else 0

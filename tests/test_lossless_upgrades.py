@@ -465,5 +465,63 @@ class SmartCrusherAndLinterLosslessTests(unittest.TestCase):
         self.assertIn("repeated linter note/help", out)
 
 
+class Phase3BudgetVerifierFactsheetTests(_Base):
+    def test_water_fill_head_tail_and_host_caps(self) -> None:
+        from runtime import output_compressor
+
+        self.assertEqual(output_compressor.host_inline_max_bytes("antigravity"), 8800)
+        self.assertEqual(output_compressor.host_inline_max_bytes("claude"), 40000)
+        budgets = output_compressor.compute_water_fill_budgets([20, 500, 1000], 620)
+        self.assertEqual(budgets[0], 20)
+        self.assertEqual(sum(budgets), 620)
+
+        text = "\n".join(f"line-{i:03d} content" for i in range(200))
+        cut = output_compressor.truncate_head_tail_utf8(text, 500, head_ratio=0.38)
+        self.assertLessEqual(len(cut.encode("utf-8")), 500)
+        self.assertIn("line-000", cut)
+        self.assertIn("line-199", cut)
+
+    def test_ansi_line_erase_benign_zero_and_log_noise(self) -> None:
+        from runtime import output_compressor
+
+        cleaned = output_compressor.strip_ansi_and_progress("old\x1b[2Knew")
+        self.assertEqual(cleaned, "new")
+        self.assertNotIn("0 errors", output_compressor.strip_benign_zero_counts("Build: 0 errors, 0 warnings"))
+        self.assertIn("Worker 0 failed", output_compressor.strip_benign_zero_counts("Worker 0 failed"))
+
+        logs = "\n".join([
+            '{"level":30,"msg":"tick 1"}',
+            '{"level":30,"msg":"tick 2"}',
+            '{"level":30,"msg":"tick 3"}',
+            '{"level":50,"statusCode":500,"msg":"boom"}',
+        ])
+        filtered = output_compressor.filter_structured_log_noise(logs)
+        self.assertIn('"statusCode":500', filtered)
+        self.assertNotIn('"tick 1"', filtered)
+
+    def test_shape_digest_drain_verifier_and_factsheet(self) -> None:
+        from runtime import compression_verifier, factsheet, smart_crusher
+
+        rows = [{"status": "ok" if i != 17 else "timeout", "latency": i * 2} for i in range(25)]
+        sd = smart_crusher.shape_digest_json(rows)
+        self.assertIn("timeout(1)", sd or "")
+        self.assertIn("latency=[0..48]", sd or "")
+
+        lines = [f"2026-11-29 INFO Worker {i} heartbeat ok" for i in range(40)] + ["ERROR DB_CONN_REFUSED on port 5432"]
+        dd = smart_crusher.drain_log_digest(lines)
+        self.assertIn("DB_CONN_REFUSED", dd or "")
+
+        v_bad = compression_verifier.verify_compression("ERROR: database crashed\n@@ -1,2 +1,2 @@", "all good", returncode=1)
+        self.assertFalse(v_bad["ok"])
+        v_good = compression_verifier.verify_compression("line 1\nline 2\nERROR: failed here\n" + "ok\n" * 40, "ERROR: failed here\n", returncode=1)
+        self.assertTrue(v_good["ok"])
+
+        fs = factsheet.extract_factsheet("Commit deadbeef12 in src/app.py --strict URL https://example.com https://example.com")
+        rendered = factsheet.format_factsheet(fs)
+        self.assertIn("deadbeef12", rendered)
+        self.assertIn("src/app.py", rendered)
+        self.assertIn("--strict", rendered)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "session_summary": True,       # Stop: one user-only savings line per session
     # Unified Loop & Thrash Guard (deduped single-nudge cooldown)
     "loop_guard": True,
+    "loop_guard_mode": "hybrid",    # "terser" | "economizer" | "hybrid"
     "thrash_streak": 3,
     "fail_streak": 3,
     "nudge_cooldown_s": 45,
@@ -73,11 +74,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "fanout_checkpoint": True,
     "python_worker": True,             # Warm hook worker for delegated events (same dispatch, no per-call interpreter start)
     "subagent_model_routing": False,  # Opt-in: auto-route low-complexity research subagents to a lighter (lower-quality) model tier
+    "subagent_auto_spawn": True,  # Auto-suggest parallel built-in `research` subagents for broad read-only lookups (standard quota)
     "subagent_verify": True,  # Zero-token double check of low-cost routed subagents (+ verify contract in their prompt)
     "subagent_cheap_model": "haiku",  # Claude Code low-cost tier for routed lookup subagents
     "subagent_cheap_effort": "low",  # Reasoning effort for routed subagents: low|medium|high|xhigh|max, "" = inherit
-    "subagent_cheap_model_antigravity": "flash",  # Antigravity 2.0 subagent tier: flash_lite|flash|pro
-    "subagent_cheap_effort_antigravity": "low",  # Antigravity 2.0 routing effort guidance / swarm effort: low|medium|high|max, "" = inherit
+    "subagent_cheap_model_antigravity": "gemini-4-hydrogen",  # Antigravity 2.0 subagent default: Gemini 4 Hydrogen
+    "subagent_cheap_effort_antigravity": "high",  # Antigravity 2.0 routing effort guidance / swarm effort: low|medium|high|xhigh|max, "" = inherit
     # Tool pruning (Claude Code & Codex)
     "toolprune": "propose",           # "propose" | "auto" | "off"
     # PostToolUse oversized output archival (Claude Code & Codex)
@@ -133,6 +135,9 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
     profile = env.get("TERSER_MICROSKILLS", "").strip().lower()
     if profile in ("off", "envfacts", "on", "envfacts+distiller"):
         cfg["microskills"] = profile
+    lg_mode = env.get("TERSER_LOOP_GUARD_MODE", "").strip().lower()
+    if lg_mode in ("terser", "economizer", "hybrid"):
+        cfg["loop_guard_mode"] = lg_mode
     for env_key, cfg_key in (
         ("TERSER_BASH_COMPRESS", "bash_compress"),
         ("TERSER_FORM_REPAIR", "form_repair"),
@@ -147,6 +152,7 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
         ("TERSER_MEMORY", "memory"),
         ("TERSER_WORKSPACE_SNAPSHOT", "workspace_snapshot"),
         ("TERSER_SUBAGENT_ROUTING", "subagent_model_routing"),
+        ("TERSER_SUBAGENT_AUTO_SPAWN", "subagent_auto_spawn"),
         ("TERSER_SUBAGENT_VERIFY", "subagent_verify"),
         ("TERSER_PYTHON_WORKER", "python_worker"),
         ("TERSER_AUTO_INDEX", "index_auto_init"),

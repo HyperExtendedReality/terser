@@ -46,7 +46,8 @@ _DESC_MAX = 300
 _PARAM_DESC_MAX = 160
 _COMPRESS_MIN = 600
 _LOSSLESS_MAX = 8000
-_DROP_SCHEMA_KEYS = ("examples", "$schema", "title", "$comment")
+_DROP_SCHEMA_KEYS = ("examples", "$schema", "title", "$comment", "$id", "default")
+_USER_KEY_CONTAINERS = frozenset({"properties", "$defs", "definitions", "dependentSchemas", "dependencies"})
 
 
 def _cut(text: str, limit: int) -> str:
@@ -59,19 +60,28 @@ def _cut(text: str, limit: int) -> str:
     return (cut[: dot + 1] if dot > limit // 2 else cut.rstrip() + "...")
 
 
-def _slim_schema(node: Any) -> Any:
+def _slim_schema(node: Any, *, in_user_keys: bool = False, in_prefix_items: bool = False) -> Any:
     if isinstance(node, dict):
+        if in_user_keys:
+            # Keys inside `properties`/`$defs` are user property names (e.g. a parameter literally named `description`)
+            return {k: _slim_schema(v, in_user_keys=False) for k, v in node.items()}
         out = {}
         for k, v in node.items():
             if k in _DROP_SCHEMA_KEYS:
                 continue
+            if k == "format" and isinstance(v, str) and len(v) > 32:
+                continue
             if k == "description" and isinstance(v, str):
-                out[k] = _cut(v, _PARAM_DESC_MAX)
+                out[k] = v if in_prefix_items else _cut(v, _PARAM_DESC_MAX)
+            elif k in _USER_KEY_CONTAINERS and isinstance(v, dict):
+                out[k] = _slim_schema(v, in_user_keys=True)
+            elif k == "prefixItems" and isinstance(v, list):
+                out[k] = [_slim_schema(x, in_prefix_items=True) for x in v]
             else:
-                out[k] = _slim_schema(v)
+                out[k] = _slim_schema(v, in_prefix_items=in_prefix_items)
         return out
     if isinstance(node, list):
-        return [_slim_schema(x) for x in node]
+        return [_slim_schema(x, in_prefix_items=in_prefix_items) for x in node]
     return node
 
 
@@ -106,15 +116,27 @@ def _first_sentence(text: str, limit: int = _LAZY_DESC_MAX) -> str:
     return sentence[:limit].rstrip() + "..."
 
 
-def _strip_param_descriptions(node: Any) -> Any:
+def _strip_param_descriptions(node: Any, *, in_user_keys: bool = False, in_prefix_items: bool = False) -> Any:
     if isinstance(node, dict):
-        return {
-            k: _strip_param_descriptions(v)
-            for k, v in node.items()
-            if k not in _DROP_SCHEMA_KEYS and not (k == "description" and isinstance(v, str))
-        }
+        if in_user_keys:
+            return {k: _strip_param_descriptions(v, in_user_keys=False) for k, v in node.items()}
+        out = {}
+        for k, v in node.items():
+            if k in _DROP_SCHEMA_KEYS:
+                continue
+            if k == "format" and isinstance(v, str) and len(v) > 32:
+                continue
+            if k == "description" and isinstance(v, str) and not in_prefix_items:
+                continue
+            if k in _USER_KEY_CONTAINERS and isinstance(v, dict):
+                out[k] = _strip_param_descriptions(v, in_user_keys=True)
+            elif k == "prefixItems" and isinstance(v, list):
+                out[k] = [_strip_param_descriptions(x, in_prefix_items=True) for x in v]
+            else:
+                out[k] = _strip_param_descriptions(v, in_prefix_items=in_prefix_items)
+        return out
     if isinstance(node, list):
-        return [_strip_param_descriptions(x) for x in node]
+        return [_strip_param_descriptions(x, in_prefix_items=in_prefix_items) for x in node]
     return node
 
 

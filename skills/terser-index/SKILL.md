@@ -45,7 +45,7 @@ description: Symbol-first AST navigation, source retrieval, blast radius, and sa
     - `get_layer_violations` (`layers` or `[[layers]]` in `.terser/config.toml`), `list_workspaces`, `import_scip` (`path`: a `.scip` file, after which `find_references` is compiler-precise).
     - `get_code_graph` traverses typed dependency edges with source locations and provenance. `get_test_impact` traces indexed tests to a symbol, file, or Git changes.
     - `get_symbol_coverage` maps LCOV or Cobertura line results to a symbol. `find_structural_matches` finds AST nodes by kind and name across Python and available tree-sitter grammars. Pass `language` to restrict the parser. `find_cross_repo_references` matches global SCIP identities across indexed repositories.
-    - `get_framework_routes` lists declared FastAPI/Flask paths and conventional Next.js/SvelteKit route patterns with source evidence. Route prefixes supplied by mounts or router configuration can affect the runtime URL.
+    - `get_framework_routes` lists declared FastAPI/Flask paths and conventional Next.js/SvelteKit route patterns with source evidence. Route prefixes supplied by mounts or router configuration can affect the runtime URL. `winnow_symbols` (`query`, `is_test`, `limit`) ranks symbols across text match, fan-in, churn, and fan-out.
 13. **Session usage**: `hud` (`session_id`, `cwd`) shows attributed savings and current context usage when available.
 
 Rules:

@@ -205,6 +205,21 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             # Cache hit ratio: share of prompt tokens served from cache.
             prompt = st.input_tokens + st.cache_read + st.cache_write
             sess["cache_hit"] = round(st.cache_read / prompt, 4) if prompt else None
+            liveness = analytics.provider_cache_liveness(st)
+            sess["cache_warm"] = bool(liveness["warm"])
+            sess["cache_warmth_remaining_s"] = int(liveness["remaining_s"])
+            sess["cache_ttl_s"] = int(liveness["ttl_s"])
+            sess["cache_misses"] = analytics.attribute_cache_misses(st)
+            if fill is not None and fill >= 0.85:
+                sess["urgent_action"] = "Context >=85% full: run /compact or start a fresh thread soon."
+            elif liveness["warm"] and 0 < liveness["remaining_s"] <= 25 and (sess.get("cache_hit") or 0) >= 0.30:
+                sess["urgent_action"] = f"Prompt cache expires in {liveness['remaining_s']}s: keep active or avoid long idle gaps."
+            elif st.tool_errors >= 3:
+                sess["urgent_action"] = f"{st.tool_errors} tool errors recorded: inspect the root failure before retrying."
+            elif st.quick_reruns >= 2:
+                sess["urgent_action"] = "Repeated identical commands detected: reuse cached/archived output."
+            else:
+                sess["urgent_action"] = ""
         except Exception as exc:  # a broken transcript must not break the band
             sess["error"] = f"transcript: {exc.__class__.__name__}"
     if session_id:
@@ -230,19 +245,22 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
         except Exception:
             pass
     is_ag_host = (effective_host or "claude") == "antigravity"
+    ag_raw_model = str(cfg.get("subagent_cheap_model_antigravity") or model_catalog.AG_DEFAULT_SUBAGENT_MODEL)
+    ag_norm_id, ag_parsed_eff = model_catalog.normalize_ag_model(ag_raw_model)
+    ag_model = ag_norm_id or ag_raw_model
+    ag_effort = str(
+        cfg["subagent_cheap_effort_antigravity"]
+        if "subagent_cheap_effort_antigravity" in cfg
+        else (ag_parsed_eff or model_catalog.AG_DEFAULT_SUBAGENT_EFFORT)
+    )
     routing: dict[str, Any] = {
         "enabled": effective_host != "codex" and bool(cfg.get("subagent_model_routing", False)),
+        "auto_spawn": effective_host != "codex" and bool(cfg.get("subagent_auto_spawn", True)),
         "supported": effective_host in ("antigravity", "claude"),
-        "model": str(
-            cfg.get("subagent_cheap_model_antigravity") or "flash"
-            if is_ag_host
-            else cfg.get("subagent_cheap_model") or "haiku"
-        ),
-        "effort": str(
-            cfg.get("subagent_cheap_effort_antigravity") or ""
-            if is_ag_host
-            else cfg.get("subagent_cheap_effort") or ""
-        ),
+        "model": ag_model if is_ag_host else str(cfg.get("subagent_cheap_model") or "haiku"),
+        "effort": ag_effort if is_ag_host else str(cfg.get("subagent_cheap_effort") or ""),
+        "default_model": model_catalog.AG_DEFAULT_SUBAGENT_MODEL if is_ag_host else "haiku",
+        "default_effort": model_catalog.AG_DEFAULT_SUBAGENT_EFFORT if is_ag_host else "low",
         "verify": bool(cfg.get("subagent_verify", True)),
         "model_key": "subagent_cheap_model_antigravity" if is_ag_host else "subagent_cheap_model",
         "effort_key": "subagent_cheap_effort_antigravity" if is_ag_host else "subagent_cheap_effort",
@@ -252,11 +270,17 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
 
         st = sv.stats()
         routing.update({k: st.get(k) for k in ("routed", "checked", "failed", "backed_off") if k in st})
-        routing["available_models"] = list(sv.AGY_SUBAGENT_MODELS if is_ag_host else sv.CLAUDE_SUBAGENT_MODELS) if routing["supported"] else []
         routing["catalog_source"] = model_catalog.ROUTING_SOURCES.get(effective_host)
-        if is_ag_host:
+        if is_ag_host and routing["supported"]:
+            observed = [str(sess["model"])] if isinstance(sess.get("model"), str) and sess.get("model") else []
+            ag_models = model_catalog.ag_subagent_models(observed=observed)
+            routing["available_models"] = [m["id"] for m in ag_models]
+            routing["model_labels"] = {m["id"]: m["label"] for m in ag_models}
+            routing["model_retirements"] = {m["id"]: m["retiring_on"] for m in ag_models if m.get("retiring_on")}
             routing["conversation_models"] = list(model_catalog.AG_PICKER)
             routing["conversation_model_retirements"] = {m: "2026-11-30" for m in sorted(model_catalog.AG_RETIRING)}
+        else:
+            routing["available_models"] = list(sv.CLAUDE_SUBAGENT_MODELS) if routing["supported"] else []
         routing["available_efforts"] = list(sv.AGY_EFFORT_LEVELS if is_ag_host else sv.EFFORT_LEVELS)
     except Exception:
         pass

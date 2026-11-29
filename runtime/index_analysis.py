@@ -1002,6 +1002,68 @@ def scip_references(ctx: Any, name: str) -> list[dict[str, Any]] | None:
 # Dispatch + formatting
 # ---------------------------------------------------------------------------
 
+def winnow_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    """Multi-axis constrained symbol winnowing (text_match, fan_in, churn, fan_out, is_test)."""
+    query = str(args.get("query") or "").strip().lower()
+    terms = [t for t in re.split(r"\s+", query) if t]
+    is_test_filter = args.get("is_test")  # True | False | None
+    limit = max(1, min(100, int(args.get("limit") or 20)))
+    prefix = str(args.get("path_prefix") or "").replace("\\", "/").lstrip("./")
+
+    churn_map = _churn(ctx, int(args.get("days") or 90))
+    max_churn = max(churn_map.values(), default=1) or 1
+    extra_globs = _test_globs(ctx)
+    edges, _ = index_graph._evidence(ctx)
+    fan_in: dict[str, int] = {}
+    fan_out: dict[str, int] = {}
+    for e in edges:
+        fan_out[e.source] = fan_out.get(e.source, 0) + 1
+        fan_in[e.target] = fan_in.get(e.target, 0) + 1
+    max_fi = max(fan_in.values(), default=1) or 1
+    max_fo = max(fan_out.values(), default=1) or 1
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for sym in ctx.symbols:
+        rel = str(sym.get("file") or "")
+        if prefix and not rel.startswith(prefix):
+            continue
+        is_t = _is_test(rel, extra_globs)
+        if is_test_filter is True and not is_t:
+            continue
+        if is_test_filter is False and is_t:
+            continue
+        hay = f"{sym.get('name', '')} {sym.get('qualified_name', '')} {sym.get('signature', '')} {rel}".lower()
+        if terms:
+            hits = sum(2 if t in str(sym.get("name") or "").lower() else (1 if t in hay else 0) for t in terms)
+            if hits == 0:
+                continue
+            text_score = min(1.0, hits / max(1, len(terms) * 2))
+        else:
+            text_score = 0.0
+        sid = str(sym.get("id") or "")
+        fi_score = fan_in.get(sid, 0) / max_fi
+        fo_score = fan_out.get(sid, 0) / max_fo
+        ch_score = churn_map.get(rel, 0) / max_churn
+        total = 1.0 * text_score + 0.7 * fi_score + 0.5 * ch_score + 0.3 * fo_score
+        scored.append((
+            round(total, 4),
+            {
+                "id": sid,
+                "name": sym.get("name"),
+                "file": rel,
+                "start_line": sym.get("start_line"),
+                "end_line": sym.get("end_line"),
+                "is_test": is_t,
+                "score": round(total, 4),
+                "fan_in": fan_in.get(sid, 0),
+                "fan_out": fan_out.get(sid, 0),
+                "churn": churn_map.get(rel, 0),
+            },
+        ))
+    scored.sort(key=lambda x: (-x[0], str(x[1].get("file") or ""), int(x[1].get("start_line") or 0)))
+    return {"repo": ctx.slug, "symbols": [r for _, r in scored[:limit]]}
+
+
 _HANDLERS = {
     "get_hotspots": get_hotspots, "get_symbol_history": get_symbol_history,
     "get_untested_symbols": get_untested_symbols, "get_class_hierarchy": get_class_hierarchy,
@@ -1009,7 +1071,7 @@ _HANDLERS = {
     "get_symbol_diff": get_symbol_diff, "get_pr_risk_profile": get_pr_risk_profile,
     "get_layer_violations": get_layer_violations, "list_workspaces": list_workspaces,
     "import_scip": import_scip, "preview_rename": preview_rename,
-    "get_framework_routes": get_framework_routes,
+    "get_framework_routes": get_framework_routes, "winnow_symbols": winnow_symbols,
     **index_graph.ACTIONS,
 }
 
@@ -1072,4 +1134,10 @@ def format_response(action: str, p: dict[str, Any]) -> str | None:
         return f"Workspace members ({len(rows)}):\n" + "\n".join(rows or ["  (none detected)"]) + f"\n{p['hint']}"
     if action == "import_scip":
         return f"Imported {p['imported']} SCIP occurrences ({p['symbols']} symbols, {p['files']} files) from {p['source']}; find_references now uses them."
+    if action == "winnow_symbols":
+        rows = [
+            f"  {r['score']:>5.2f}  {r['id']} ({r['file']} L{r['start_line']}-{r['end_line']}) fi={r['fan_in']} churn={r['churn']}"
+            for r in p.get("symbols", [])
+        ]
+        return f"Winnowed symbols ({len(rows)}):\n" + "\n".join(rows or ["  (none)"])
     return None

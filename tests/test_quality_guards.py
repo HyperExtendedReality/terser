@@ -143,5 +143,66 @@ class McpArgCoercionTests(unittest.TestCase):
         self.assertIn("search_symbols", payload["error"])
 
 
+class Phase1LoopAndPricingTests(_Base):
+    def test_burn_nudge_and_heredoc_repeat_nudge(self) -> None:
+        from runtime import loop_guard
+
+        cfg = {"loop_guard": True, "fail_streak": 3, "thrash_streak": 99, "nudge_cooldown_s": 0}
+        for i in range(3):
+            res = loop_guard.record_tool_event(
+                "burn-s", "Bash", {"command": "pytest tests/a.py"},
+                is_error=True, output_text=f"AssertionError {i}", cfg=cfg, now=100.0 + i, env=self.env,
+            )
+        self.assertIn("changing errors", res or "")
+
+        body = "x = 1\n" * 60  # >= 300 chars
+        cmd = f"python - <<'EOF'\n{body}\nEOF"
+        h_nudge = None
+        for i in range(8):
+            h_nudge = loop_guard.record_tool_event(
+                "hd-s", "Bash", {"command": cmd},
+                is_error=False, cfg=cfg, now=200.0 + i, env=self.env,
+            )
+        self.assertIn("Inline heredoc script", h_nudge or "")
+
+    def test_economizer_turn_event_fails_open_and_tracks_turns(self) -> None:
+        from runtime import loop_guard
+
+        cfg = {"loop_guard": True, "loop_guard_mode": "hybrid", "microskills": "off"}
+        out = loop_guard.record_economizer_turn_event(
+            "UserPromptSubmit", {"prompt": "fix bug"}, str(self.tmp), "eco-s1", "claude", cfg=cfg, env=self.env,
+        )
+        self.assertIsNone(out)
+        # Disabling via terse mode short-circuits cleanly
+        cfg_off = dict(cfg, loop_guard_mode="terser")
+        self.assertIsNone(loop_guard.record_economizer_turn_event(
+            "Stop", {}, str(self.tmp), "eco-s1", "claude", cfg=cfg_off, env=self.env,
+        ))
+
+    def test_model_catalog_cache_1h_and_session_brief_te_notices(self) -> None:
+        from runtime import model_catalog, session_brief
+
+        rates = model_catalog.api_rates("claude-opus-5-5")
+        self.assertIsNotNone(rates)
+        self.assertEqual(rates["cache_write_1h_mult"], 2.0)
+        self.assertEqual(rates["cache_read_mult"], 0.05)
+        self.assertTrue(model_catalog.is_model_priced("claude-opus-5-5"))
+        self.assertFalse(model_catalog.is_model_priced("nonexistent-model-xyz"))
+
+        # Check session_brief._load_te_notices cleanly reads untool.json when present
+        from runtime.config import ensure_vendor_paths, microskills_env
+        ensure_vendor_paths()
+        from tokeneconomizer.plugin import paths as te_paths  # type: ignore
+
+        te_env = dict(self.env, TOKENECONOMIZER_HOME=str(self.tmp / "te_home"))
+        e = microskills_env({"microskills": "on"}, te_env)
+        repo = te_paths.repo_identity(str(self.tmp), e)
+        state = Path(te_paths.repo_state_dir(repo, "claude", e))
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "untool.json").write_text(json.dumps({"proposal": ["WebSearch", "NotebookEdit"]}), encoding="utf-8")
+        notices = session_brief._load_te_notices(str(self.tmp), "claude", {"toolprune": "propose"}, te_env)
+        self.assertTrue(any("proposed for pruning" in n for n in notices))
+
+
 if __name__ == "__main__":
     unittest.main()

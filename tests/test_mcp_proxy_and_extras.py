@@ -61,6 +61,26 @@ class McpProxyTests(unittest.TestCase):
         res = {"isError": True, "content": [{"type": "text", "text": "boom " * 1000}]}
         self.assertIs(mcp_proxy.compress_call_result(res, "x"), res)
 
+    def test_structure_aware_schema_strip_keeps_user_description_property(self) -> None:
+        schema = {
+            "type": "object",
+            "title": "CreateItem",
+            "properties": {
+                "description": {"type": "string", "description": "User text. Extra details."},
+                "title": {"type": "string", "description": "Title field."},
+                "tuple": {"type": "array", "prefixItems": [{"type": "string", "description": "keep tuple doc"}]},
+            },
+            "required": ["description", "title"],
+        }
+        slim = mcp_proxy._slim_schema(schema)
+        self.assertNotIn("title", slim)
+        self.assertIn("description", slim["properties"])
+        self.assertIn("title", slim["properties"])
+        stripped = mcp_proxy._strip_param_descriptions(schema)
+        self.assertIn("description", stripped["properties"])
+        self.assertNotIn("description", stripped["properties"]["description"])
+        self.assertEqual(stripped["properties"]["tuple"]["prefixItems"][0]["description"], "keep tuple doc")
+
 
 class BatchTests(unittest.TestCase):
     def test_batch_runs_each_command(self) -> None:

@@ -36,6 +36,50 @@ _SECRET_RE = re.compile(
 )
 
 
+_CACHE_BREAKER_RE = re.compile(
+    r"(?:\$\(\s*date\b|\{\{\s*(?:date|timestamp|now)\s*\}\}|datetime\.now\(|new\s+Date\(|time\.time\(|uuid4?\()",
+    re.IGNORECASE,
+)
+_BACKTICK_SYM_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]{2,60})`")
+
+
+def _stale_symbol_warnings(root: Path, rel: str, text: str) -> list[str]:
+    """Cross-reference backticked symbols in static rules against the repo's symbol index."""
+    if not rel.endswith(".md"):
+        return []
+    try:
+        from runtime import index_bridge, index_mcp
+
+        summary = index_bridge.workspace_index_summary(str(root))
+        if not summary or not summary.get("repo"):
+            return []
+        slug = str(summary["repo"])
+        dbp = index_mcp._db_path(slug)
+        if not dbp.is_file():
+            return []
+        import sqlite3
+        from contextlib import closing
+
+        candidates = list(dict.fromkeys(_BACKTICK_SYM_RE.findall(text)))[:40]
+        # Only verify code-like snake/camel/Pascal symbols that look like identifiers
+        code_syms = [c for c in candidates if ("_" in c or any(ch.isupper() for ch in c[1:]))]
+        if not code_syms:
+            return []
+        stale: list[str] = []
+        with closing(sqlite3.connect(str(dbp), timeout=1.0)) as conn:
+            for sym in code_syms:
+                row = conn.execute("SELECT 1 FROM symbols WHERE name = ? LIMIT 1", (sym,)).fetchone()
+                if row is None and not (root / sym).exists():
+                    stale.append(sym)
+        if stale:
+            return [
+                f"STALE SYMBOLS in `{rel}`: {', '.join(stale[:5])} not found in index `{slug}`."
+            ]
+    except Exception:
+        pass
+    return []
+
+
 def audit_workspace(cwd: str, *, home: Path | None = None) -> dict[str, Any]:
     """Return structured static-context token audit & hygiene findings."""
     root = Path(cwd).resolve()
@@ -60,6 +104,11 @@ def audit_workspace(cwd: str, *, home: Path | None = None) -> dict[str, Any]:
                 f"`{rel}` is {tok:,} tokens (~{tok * 30:,} tokens over 30 turns). "
                 "Trim verbose examples or move reference detail into on-demand skills."
             )
+        if _CACHE_BREAKER_RE.search(text):
+            warnings.append(
+                f"CACHE INSTABILITY: `{rel}` contains a dynamic timestamp/UUID expression that can bust prompt caches."
+            )
+        warnings.extend(_stale_symbol_warnings(root, rel, text))
 
     # Check .claude/settings.local.json hygiene (secret-leak check)
     local_settings = root / ".claude" / "settings.local.json"

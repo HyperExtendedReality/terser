@@ -179,7 +179,8 @@ def _cmd_status(host: str, cwd: str, sub: list[str] | None = None) -> int:
 
 
 def _cmd_routing(args: list[str]) -> int:
-    """`terse routing [status | on | off | verify on|off | model <name> | effort <level> | check "<prompt>" [type]]`."""
+    """`terse routing [status | on | off | auto-spawn on|off | verify on|off | model <name> | effort <level> | check "<prompt>" [type]]`."""
+    from runtime import model_catalog
     from runtime import subagent_verify as sv
 
     cfg = load_config()
@@ -199,24 +200,37 @@ def _cmd_routing(args: list[str]) -> int:
         cfg["subagent_model_routing"] = op == "on"
         print(f"Low-cost subagent routing {'enabled' if op == 'on' else 'disabled'} ({save_config(cfg)}).")
         return 0
+    if op in ("auto-spawn", "autospawn") and len(args) >= 2 and args[1].lower() in ("on", "off"):
+        cfg["subagent_auto_spawn"] = args[1].lower() == "on"
+        print(f"Auto-subagent spawning {'enabled' if cfg['subagent_auto_spawn'] else 'disabled'} ({save_config(cfg)}).")
+        return 0
     if op == "verify" and len(args) >= 2 and args[1].lower() in ("on", "off"):
         cfg["subagent_verify"] = args[1].lower() == "on"
         print(f"Double check {'enabled' if cfg['subagent_verify'] else 'disabled'} ({save_config(cfg)}).")
         return 0
     if op == "model" and len(args) >= 2:
-        val = args[1].strip()
+        val = " ".join(args[1:]).strip()
         low = val.lower()
-        is_ag = host_override == "antigravity" or (not host_override and low in sv.AGY_SUBAGENT_MODELS)
-        allowed = sv.AGY_SUBAGENT_MODELS if is_ag else sv.CLAUDE_SUBAGENT_MODELS
+        ag_norm, ag_eff = model_catalog.normalize_ag_model(val)
+        ag_valid = {m["id"] for m in model_catalog.ag_subagent_models()}
+        is_ag = host_override == "antigravity" or (not host_override and (ag_norm in ag_valid or low in ag_valid))
+        if is_ag:
+            target = ag_norm if ag_norm in ag_valid else low
+            if host_override == "codex" or target not in ag_valid:
+                print(f"Choose a supported Antigravity routing model ({', '.join(sorted(ag_valid))}).", file=sys.stderr)
+                return 2
+            cfg["subagent_cheap_model_antigravity"] = target
+            if ag_eff:
+                cfg["subagent_cheap_effort_antigravity"] = ag_eff
+            eff_msg = f" (effort={ag_eff})" if ag_eff else ""
+            print(f"Antigravity 2.0 subagent model set to `{target}`{eff_msg} ({save_config(cfg)}).")
+            return 0
+        allowed = sv.CLAUDE_SUBAGENT_MODELS
         if host_override == "codex" or low not in allowed:
             print(f"Choose a supported Claude Code or Antigravity routing model ({', '.join(allowed)}).", file=sys.stderr)
             return 2
-        if is_ag:
-            cfg["subagent_cheap_model_antigravity"] = low
-            print(f"Antigravity 2.0 low-cost subagent model set to `{cfg['subagent_cheap_model_antigravity']}` ({save_config(cfg)}).")
-        else:
-            cfg["subagent_cheap_model"] = low
-            print(f"Claude Code low-cost tier set to `{val}` ({save_config(cfg)}).")
+        cfg["subagent_cheap_model"] = low
+        print(f"Claude Code low-cost tier set to `{val}` ({save_config(cfg)}).")
         return 0
     if op == "effort" and len(args) >= 2:
         level = args[1].strip().lower()
@@ -241,15 +255,19 @@ def _cmd_routing(args: list[str]) -> int:
         return 0
     if op != "status":
         print(
-            'Usage: terse routing [status | on | off | verify on|off | model <name> | effort <level> | check "<prompt>" [type]] [--host antigravity|claude]',
+            'Usage: terse routing [status | on | off | auto-spawn on|off | verify on|off | model <name> | effort <level> | check "<prompt>" [type]] [--host antigravity|claude]',
             file=sys.stderr,
         )
         return 2
     st = sv.stats()
+    ag_models = [m["id"] for m in model_catalog.ag_subagent_models()]
+    ag_model = cfg.get("subagent_cheap_model_antigravity", model_catalog.AG_DEFAULT_SUBAGENT_MODEL)
+    ag_eff = cfg["subagent_cheap_effort_antigravity"] if "subagent_cheap_effort_antigravity" in cfg else model_catalog.AG_DEFAULT_SUBAGENT_EFFORT
     print(f"Low-cost subagent routing: {'ON' if cfg.get('subagent_model_routing') else 'OFF'}"
-          f"  (double check={'ON' if cfg.get('subagent_verify', True) else 'OFF'})")
-    print(f"  Antigravity 2.0: model={cfg.get('subagent_cheap_model_antigravity', 'flash')} (available: {', '.join(sv.AGY_SUBAGENT_MODELS)}),"
-          f" effort={cfg.get('subagent_cheap_effort_antigravity') or 'inherit'} (available: {', '.join(sv.AGY_EFFORT_LEVELS)}, inherit)")
+          f"  (auto-spawn={'ON' if cfg.get('subagent_auto_spawn', True) else 'OFF'},"
+          f" double check={'ON' if cfg.get('subagent_verify', True) else 'OFF'})")
+    print(f"  Antigravity 2.0: model={ag_model} (available: {', '.join(ag_models)}),"
+          f" effort={ag_eff or 'inherit'} (available: {', '.join(sv.AGY_EFFORT_LEVELS)}, inherit)")
     print(f"  Claude Code    : model={cfg.get('subagent_cheap_model', 'haiku')} (available: {', '.join(sv.CLAUDE_SUBAGENT_MODELS)}),"
           f" effort={cfg.get('subagent_cheap_effort') or 'inherit'}")
     print(f"  Last 7 days: {st['routed']} routed, {st['checked']} checked, {st['failed']} failed the double check"
@@ -572,13 +590,43 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(analytics.format_replay(res, price_in=price_in, reread_turns=reread))
         return 0
+    if cmd == "holdout":
+        from runtime import analytics
+
+        days = _days_arg(sub, 14.0)
+        rate = _float_arg(sub, ("--rate",), 0.10) or 0.10
+        if "--session" in sub:
+            idx = sub.index("--session")
+            if idx + 1 < len(sub):
+                print(analytics.holdout_assign(sub[idx + 1], rate=rate))
+                return 0
+        sessions = analytics.recent_sessions(eff_host, days)
+        rep = analytics.holdout_report(sessions, rate=rate)
+        if "--json" in sub:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(
+                f"Holdout A/B ({days:g}d): treatment={rep['treatment']['sessions']} "
+                f"(turns={rep['treatment']['avg_turns']}, cache_hit={rep['treatment']['avg_cache_hit']:.1%}) | "
+                f"control={rep['control']['sessions']} "
+                f"(turns={rep['control']['avg_turns']}, cache_hit={rep['control']['avg_cache_hit']:.1%})"
+            )
+        return 0
     if cmd in ("audit", "coach", "dashboard", "grade"):
         from runtime import analytics
 
         days = _days_arg(sub, 30.0 if cmd == "dashboard" else 7.0)
         price_in, reread = _price_args(sub)
         if cmd == "audit":
-            print(analytics.report(eff_host, days, price_in=price_in, reread_turns=reread))
+            if "--deterministic-candidates" in sub:
+                sessions = analytics.recent_sessions(eff_host, days)
+                cands = analytics.find_deterministic_candidates(sessions)
+                print(json.dumps(cands, indent=2) if "--json" in sub else (
+                    "\n".join(f"- {c['count']}x ({c['sessions']} sess): `{c['command']}`" for c in cands)
+                    or "No repeated deterministic workflow candidates found."
+                ))
+            else:
+                print(analytics.report(eff_host, days, price_in=price_in, reread_turns=reread))
         elif cmd == "coach":
             print(analytics.coach(eff_host, days))
         elif cmd == "grade":
@@ -590,7 +638,40 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"Dashboard: {path}")
         return 0
-    if cmd in ("microskills", "toolprune", "repos", "history"):
+    if cmd == "index":
+        from runtime import index_mcp
+
+        if not sub:
+            print('Usage: terse index <action> [--json \'<args>\' | --stdin]', file=sys.stderr)
+            return 2
+        action = sub[0]
+        raw_json = ""
+        if "--stdin" in sub[1:]:
+            raw_json = sys.stdin.read()
+        else:
+            for idx_a, tok in enumerate(sub[1:], 1):
+                if tok == "--json" and idx_a + 1 < len(sub):
+                    raw_json = sub[idx_a + 1]
+                    break
+                if tok.startswith("--json="):
+                    raw_json = tok.split("=", 1)[1]
+                    break
+        try:
+            action_args = json.loads(raw_json) if raw_json.strip() else {}
+        except json.JSONDecodeError as exc:
+            print(f"Invalid --json arguments: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(action_args, dict):
+            print("Index action arguments must be a JSON object.", file=sys.stderr)
+            return 2
+        if action in ("menu", "route"):
+            act_name, payload = index_mcp._handle_tool_call(action, action_args)
+        else:
+            action_args.setdefault("cwd", cwd)
+            act_name, payload = index_mcp._handle_tool_call("order", {"action": action, "args": action_args})
+        print(index_mcp.format_mcp_response(act_name, payload))
+        return 1 if ("error" in payload or payload.get("returncode", 0) != 0) else 0
+    if cmd in ("microskills", "toolprune", "repos", "history", "probe"):
         return _run_te_cli(eff_host, cwd, [cmd, *sub])
 
     print(__doc__)

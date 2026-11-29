@@ -462,5 +462,59 @@ class RepoTests(_Home):
         self.assertIn("Code Mode is off", res["error"])
 
 
+class Phase7ProfilesRoutingAuditTests(_Home):
+    def test_profiles_and_multi_host_rule_builder(self) -> None:
+        from runtime import profiles
+        from scripts import build_rules
+
+        std = profiles.get_profile("standard")
+        lean = profiles.get_profile("lean")
+        self.assertIn("order", std["eager_tools"])
+        self.assertEqual(lean["hook_verbosity"], "lean")
+
+        out_dir = self.ws / "gen_rules"
+        written = build_rules.write_rules(out_dir, profile="standard", hosts=["agents", "gemini", "cursor"])
+        self.assertEqual(len(written), 3)
+        agents_txt = (out_dir / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("To keep standard quota usage without --agent", agents_txt.replace("`", ""))
+        self.assertTrue((out_dir / ".cursor" / "rules" / "terser.mdc").is_file())
+
+    def test_offloadable_config_auditor_and_deterministic_candidates(self) -> None:
+        from runtime import analytics, config_auditor, task_router
+
+        self.assertEqual(task_router.classify_offloadable(None)["status"], "not_evaluated")
+        self.assertEqual(
+            task_router.classify_offloadable({"symbols": [{"file": "a.py"}], "rank_margin": 0.4})["status"],
+            "offloadable",
+        )
+        self.assertEqual(
+            task_router.classify_offloadable({"symbols": [{"file": "a.py"}], "truncated": True})["status"],
+            "not_offloadable",
+        )
+        self.assertEqual(
+            task_router.classify_offloadable({"symbols": [{"file": "a.py"}, {"file": "b.py"}, {"file": "c.py"}]})["status"],
+            "not_offloadable",
+        )
+
+        # Config auditor catches cache-prefix breakers & stale backticked symbols when indexed
+        (self.ws / "mod.py").write_text("def real_fn():\n    return 1\n", encoding="utf-8")
+        index_mcp.index_folder(str(self.ws), env=self.env)
+        (self.ws / "CLAUDE.md").write_text(
+            "Updated at $(date)\nUse `ghost_symbol_xyz` for auth.\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, self.env):
+            rep = config_auditor.audit_workspace(str(self.ws), home=self.home)
+        joined = "\n".join(rep["warnings"])
+        self.assertIn("CACHE INSTABILITY", joined)
+        self.assertIn("ghost_symbol_xyz", joined)
+
+        # Deterministic workflow candidate detection
+        s1 = analytics.SessionStats(path="a.jsonl", host="claude", session_id="s1", shell_cmds=["git status --short", "pytest tests/unit"])
+        s2 = analytics.SessionStats(path="b.jsonl", host="claude", session_id="s2", shell_cmds=["git status --short", "git status --short"])
+        cands = analytics.find_deterministic_candidates([s1, s2], min_count=3)
+        self.assertTrue(any(c["command"] == "git status --short" and c["count"] == 3 for c in cands))
+
+
 if __name__ == "__main__":
     unittest.main()

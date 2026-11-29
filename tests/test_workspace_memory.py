@@ -168,3 +168,82 @@ class WorkspaceMemoryTests(unittest.TestCase):
         off = dict(cfg, memory=False)
         brief, _ = session_brief.build_session_brief(str(self.workspace), host="codex", cfg=off, env=self.env)
         self.assertIsNone(brief)
+
+    def test_phase6_cache_liveness_compaction_pins_and_skill_verifier(self):
+        from runtime import analytics, config, hud
+
+        st = analytics.SessionStats(
+            path="s.jsonl", host="claude", session_id="s-p6", model="gemini-4-neon",
+            started=100.0, ended=100.0, input_tokens=500, cache_read=10000, cache_write=200,
+            request_usage=[
+                ("gemini-4-neon", 100.0, 500, 10000, 0, 0, 100),
+                ("gemini-4-hydrogen", 120.0, 400, 9000, 0, 0, 100),
+                ("gemini-4-hydrogen", 350.0, 400, 200, 5000, 0, 100),
+            ],
+        )
+        misses = analytics.attribute_cache_misses(st)
+        self.assertEqual(misses["modelSwitch"], 1)
+        self.assertEqual(misses["compactionResets"], 1)
+        live = analytics.provider_cache_liveness(st, now=150.0)
+        self.assertEqual(live["ttl_s"], 120)
+
+        grp = analytics.holdout_assign("sess-holdout-1", rate=0.5, env=self.env)
+        self.assertIn(grp, ("control", "treatment"))
+        rep = analytics.holdout_report([st], env=self.env)
+        self.assertEqual(rep["control"]["sessions"] + rep["treatment"]["sessions"], 1)
+
+        # Compaction state selection + @terser pin/unpin + CHITCHAT skip
+        events = [
+            {"kind": "index", "summary": "indexed repo"},
+            {"kind": "toolerr", "summary": "pytest failed in auth.py"},
+            {"kind": "decision", "summary": "use WAL mode"},
+        ]
+        sel = session_brief.select_compaction_state(events, budget_bytes=2048)
+        self.assertEqual(sel[0]["kind"], "toolerr")
+        self.assertTrue(session_brief.should_skip_injection("thanks!"))
+        self.assertFalse(session_brief.should_skip_injection("fix the auth bug"))
+
+        pins_text = "@terser pin Always run pytest -q\n@terser pin Keep WAL\n@terser unpin Keep WAL\nNormal rule"
+        self.assertEqual(session_brief.extract_user_pins(pins_text), ["Always run pytest -q"])
+        self.assertEqual(session_brief.strip_user_pins(pins_text), "Normal rule")
+
+        # Compaction re-injection advisory on SessionStart(source="compact")
+        with patch.object(unified_hook.index_bridge, "spawn_auto_index", return_value=False):
+            comp_out = unified_hook.dispatch(
+                "SessionStart",
+                {"session_id": "s-comp", "cwd": str(self.workspace), "source": "compact"},
+                host_hint="claude",
+                env=self.env,
+            )
+        self.assertIn("system-reminder", json.dumps(comp_out))
+
+        # Memory sanitization strips <thinking> and unsafe javascript links
+        rec = self.memory.capture("<thinking>secret</thinking>Use [docs](javascript:alert(1)) and [site](https://example.com)")
+        self.assertNotIn("<thinking>", rec["text"])
+        self.assertNotIn("javascript:", rec["text"])
+        self.assertIn("https://example.com", rec["text"])
+
+        # Zero-LLM deterministic skill verifier
+        config.ensure_vendor_paths()
+        from tokeneconomizer.microskills import distiller  # type: ignore
+
+        ok_s, _ = distiller.verify_skill_draft(
+            "Run pytest tests/test_auth.py", ["bash"], ["bash", "read"], ["bash: pytest tests/test_auth.py"],
+        )
+        self.assertTrue(ok_s)
+        bad_s, why_s = distiller.verify_skill_draft(
+            "Run magic tool", ["nonexistent_tool"], ["bash"], ["bash: pytest tests/test_auth.py"],
+        )
+        self.assertFalse(bad_s)
+        self.assertIn("ungrounded-tools", why_s)
+
+        # HUD cache warmth + urgent action
+        tr = self.workspace.parent / "hud_p6.jsonl"
+        tr.write_text(json.dumps({
+            "type": "assistant", "timestamp": "2026-11-29T11:50:00Z",
+            "message": {"model": "claude-opus-5-5", "role": "assistant", "content": [],
+                        "usage": {"input_tokens": 900_000, "output_tokens": 50,
+                                  "cache_read_input_tokens": 50_000, "cache_creation_input_tokens": 0}},
+        }) + "\n", encoding="utf-8")
+        snap = hud.snapshot(str(tr), host="claude")
+        self.assertIn("Context >=85%", snap["session"]["urgent_action"])

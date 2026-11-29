@@ -44,36 +44,67 @@ def workspace_snapshot(workspace: str, *, max_chars: int = 420) -> list[str]:
     """Return complete bounded lines, without running any project commands."""
     try:
         root = _repo_root(workspace)
+        ws_real = Path(os.path.realpath(workspace))
     except (OSError, RuntimeError, ValueError):
         return []
     if root is None:
         return []
+    try:
+        root_real = Path(os.path.realpath(str(root)))
+        ws_rel = ws_real.relative_to(root_real)
+        ws_prefix = "" if str(ws_rel) == "." else (ws_rel.as_posix().rstrip("/") + "/")
+    except ValueError:
+        return []
 
+    max_chars = min(max_chars, 1500)
     lines: list[str] = []
     try:
         result = subprocess.run(
-            ["git", "--no-optional-locks", "status", "--porcelain=v1", "-z",
-             "--no-renames", "--untracked-files=normal"],
+            [
+                "git",
+                "--no-optional-locks",
+                "-c", "core.fsmonitor=false",
+                "-c", "gpg.program=false",
+                "-c", "diff.external=",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--untracked-files=normal",
+            ],
             cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=0.20, check=False,
+            stderr=subprocess.DEVNULL, timeout=0.80, check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
     except (OSError, subprocess.TimeoutExpired):
         result = None
     if result is not None and result.returncode == 0:
         records = result.stdout.decode("utf-8", errors="replace").split("\0")
-        paths = ["".join(ch if ch.isprintable() else " " for ch in rec[3:]) for rec in records if len(rec) > 3]
+        paths: list[str] = []
+        for rec in records:
+            if len(rec) <= 3:
+                continue
+            raw_p = "".join(ch if ch.isprintable() else " " for ch in rec[3:]).replace("\\", "/")
+            if ws_prefix:
+                if not raw_p.startswith(ws_prefix):
+                    continue
+                raw_p = raw_p[len(ws_prefix):]
+            if raw_p:
+                paths.append(raw_p)
         visible = ", ".join(path[:64] for path in paths[:4])
         if len(paths) > 4:
             visible += f" (+{len(paths) - 4} more)"
         if visible:
             lines.append("Changed files: " + redact(visible))
-    commands = _commands(root)
+    commands = _commands(ws_real if (ws_real / "package.json").is_file() else root)
     if commands:
         lines.append("Project scripts: " + ", ".join(commands))
     selected: list[str] = []
+    byte_budget = 1500
     for line in lines:
-        if len(line) + 1 <= max_chars:
+        line_bytes = len(line.encode("utf-8", errors="replace"))
+        if len(line) + 1 <= max_chars and line_bytes + 1 <= byte_budget:
             selected.append(line)
             max_chars -= len(line) + 1
+            byte_budget -= line_bytes + 1
     return selected

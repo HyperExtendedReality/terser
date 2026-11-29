@@ -107,6 +107,7 @@ class SessionStats:
     input_tokens: int = 0
     cache_read: int = 0
     cache_write: int = 0
+    cache_write_1h: int = 0
     output_tokens: int = 0
     peak_context: int = 0
     context_limit: int = 0
@@ -302,12 +303,13 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                     tool = tool_names.get(tool_id, "tool")
                     st.errors.append(f"{tool}: {_short(text, 120)}")
     st.request_usage = [*usage_no_id, *usage_by_id.values()]
-    st.turns = st.input_tokens = st.cache_read = st.cache_write = st.output_tokens = st.peak_context = 0
-    for _, _, inp, cr, cw, _, out in st.request_usage:
+    st.turns = st.input_tokens = st.cache_read = st.cache_write = st.cache_write_1h = st.output_tokens = st.peak_context = 0
+    for _, _, inp, cr, cw, cw1h, out in st.request_usage:
         st.turns += 1
         st.input_tokens += inp
         st.cache_read += cr
         st.cache_write += cw
+        st.cache_write_1h += cw1h
         st.output_tokens += out
         st.peak_context = max(st.peak_context, inp + cr + cw)
     return st
@@ -539,7 +541,48 @@ def _transcript_roots(host: str, env: dict[str, str]) -> list[tuple[str, Path, s
     if host in ("codex", "all"):
         base = Path(os.path.expanduser(env.get("CODEX_HOME") or "~/.codex")) / "sessions"
         roots.append(("codex", base, "**/rollout-*.jsonl"))
+    if host in ("copilot", "cursor", "droid", "grok", "hermes", "opencode", "pi"):
+        home = Path(os.path.expanduser("~"))
+        vendor_dirs = {
+            "copilot": (Path(os.path.expanduser(env.get("COPILOT_HOME") or str(home / ".copilot"))) / "session-state", "**/*.jsonl"),
+            "cursor": (home / ".cursor" / "projects", "**/*.jsonl"),
+            "droid": (home / ".factory" / "sessions", "**/*.jsonl"),
+            "grok": (home / ".grok" / "sessions", "**/*.jsonl"),
+            "hermes": (home / ".hermes" / "sessions", "**/*.jsonl"),
+            "opencode": (Path(os.path.expanduser(env.get("OPENCODE_DATA_DIR") or str(home / ".local" / "share" / "opencode"))) / "storage", "**/*.json"),
+            "pi": (home / ".pi" / "agent" / "sessions", "**/*.jsonl"),
+        }
+        base, pat = vendor_dirs[host]
+        roots.append((host, base, pat))
     return roots
+
+
+def _parse_vendor_transcript(path: Path, kind: str) -> SessionStats:
+    """Best-effort adapter using vendored TokenEconomizer trace readers for additional hosts."""
+    st = SessionStats(path=str(path), host=kind, session_id=path.stem)
+    try:
+        from runtime.config import ensure_vendor_paths
+
+        ensure_vendor_paths()
+        import importlib
+
+        mod = importlib.import_module(f"tokeneconomizer.trace.{kind}")
+        for fn_name in ("parse_session", "read_session", f"parse_{kind}_session", "parse_transcript"):
+            fn = getattr(mod, fn_name, None)
+            if callable(fn):
+                rec = fn(str(path))
+                if isinstance(rec, dict):
+                    st.model = str(rec.get("model") or "")
+                    st.cwd = str(rec.get("cwd") or "")
+                    st.input_tokens = int(rec.get("input_tokens") or 0)
+                    st.cache_read = int(rec.get("cache_read_input_tokens") or 0)
+                    st.cache_write = int(rec.get("cache_creation_input_tokens") or 0)
+                    st.output_tokens = int(rec.get("output_tokens") or 0)
+                    st.turns = max(1, int(rec.get("turns") or rec.get("api_calls") or (1 if (st.input_tokens or st.output_tokens) else 0)))
+                    break
+    except Exception:
+        pass
+    return st
 
 
 def _recent_files(host: str, days: float, limit: int, env: dict[str, str] | None) -> list[tuple[float, str, Path]]:
@@ -563,7 +606,12 @@ def _recent_files(host: str, days: float, limit: int, env: dict[str, str] | None
 def recent_sessions(host: str, days: float = 7.0, limit: int = 40, env: dict[str, str] | None = None) -> list[SessionStats]:
     out = []
     for _, kind, p in _recent_files(host, days, limit, env):
-        st = parse_claude_transcript(p) if kind == "claude" else parse_codex_rollout(p)
+        if kind == "claude":
+            st = parse_claude_transcript(p)
+        elif kind == "codex":
+            st = parse_codex_rollout(p)
+        else:
+            st = _parse_vendor_transcript(p, kind)
         if st.turns:
             out.append(st)
     return out
@@ -623,9 +671,13 @@ def pricing(
 
 def session_cost(st: SessionStats, price: dict[str, float]) -> float:
     pin = price["price_input_per_mtok"] / 1e6
+    cw1h = min(st.cache_write, int(getattr(st, "cache_write_1h", 0) or 0))
+    cw5m = max(0, st.cache_write - cw1h)
+    long_mult = float(price.get("cache_write_1h_mult", 2.0 if (st.model or "").lower().startswith("claude-") else price["cache_write_mult"]))
     return (
         st.input_tokens * pin
-        + st.cache_write * pin * price["cache_write_mult"]
+        + cw5m * pin * price["cache_write_mult"]
+        + cw1h * pin * long_mult
         + st.cache_read * pin * price["cache_read_mult"]
         + st.output_tokens * price["price_output_per_mtok"] / 1e6
     )
@@ -647,7 +699,7 @@ def hud_session_cost(st: SessionStats, cfg: dict[str, Any], fallback: dict[str, 
             return None
         rate = pricing(cfg, model=model, base=base)
         pin = rate["price_input_per_mtok"]
-        long_mult = 2.0 if model.lower().startswith("claude-") else rate["cache_write_mult"]
+        long_mult = float(rate.get("cache_write_1h_mult", 2.0 if model.lower().startswith("claude-") else rate["cache_write_mult"]))
         total += pin * (inp + cr * rate["cache_read_mult"] + (cw - cw1h) * rate["cache_write_mult"] + cw1h * long_mult)
         total += out * rate["price_output_per_mtok"]
     return total / 1e6
@@ -1293,6 +1345,129 @@ def compact_instructions(payload: dict[str, Any]) -> str:
     if st.decisions:
         text += "\nCRITICAL DECISIONS (keep each verbatim):\n" + "\n".join(f"- {d}" for d in st.decisions[-_activity.MAX_DECISIONS:])
     return text
+
+
+def attribute_cache_misses(st: SessionStats) -> dict[str, int]:
+    """Classify prompt-cache drops across model switches, timing cliffs, retries, and compactions."""
+    counts = {
+        "modelSwitch": 0,
+        "errorRetry": 0,
+        "activeSlowGap": 0,
+        "idleOrWaitGap": 0,
+        "asyncWakeupFast": 0,
+        "compactionResets": 0,
+    }
+    prev: tuple[str, float, int, int, int, int, int] | None = None
+    for row in st.request_usage:
+        model, ts, inp, cr, cw, _cw1h, _out = row
+        if prev is not None:
+            p_model, p_ts, _p_inp, p_cr, _p_cw, _p_cw1h, _p_out = prev
+            dt = (ts - p_ts) if (ts and p_ts and ts >= p_ts) else 0.0
+            if model and p_model and model != p_model:
+                counts["modelSwitch"] += 1
+            elif p_cr > 0 and cr < int(p_cr * 0.60):
+                counts["compactionResets"] += 1
+            elif cw > cr and cr < int(p_cr * 0.85 if p_cr else 1):
+                if dt > 180.0:
+                    counts["idleOrWaitGap"] += 1
+                elif dt >= 60.0:
+                    counts["activeSlowGap"] += 1
+                elif dt > 0.0:
+                    counts["asyncWakeupFast"] += 1
+        prev = row
+    if st.tool_errors > 0 and sum(counts.values()) == 0 and st.cache_write > st.cache_read:
+        counts["errorRetry"] = min(st.tool_errors, 3)
+    return counts
+
+
+def provider_cache_liveness(st: SessionStats, *, now: float | None = None) -> dict[str, Any]:
+    """Compute live prompt-cache warmth from provider-observed cache_read/write and model cliff."""
+    model = (st.model or "").lower()
+    ttl_s = 120 if "gemini" in model else 300
+    last_ts = float(st.ended or st.started or 0.0)
+    if st.request_usage:
+        last_ts = max(last_ts, float(st.request_usage[-1][1] or 0.0))
+    cur = time.time() if now is None else float(now)
+    if last_ts <= 0.0 or (st.cache_read == 0 and st.cache_write == 0):
+        return {"warm": False, "remaining_s": 0, "ttl_s": ttl_s, "last_activity_ts": last_ts}
+    elapsed = max(0.0, cur - last_ts)
+    rem = max(0, int(ttl_s - elapsed))
+    return {"warm": rem > 0, "remaining_s": rem, "ttl_s": ttl_s, "last_activity_ts": last_ts}
+
+
+def holdout_assign(session_id: str, *, rate: float = 0.10, env: dict[str, str] | None = None) -> str:
+    """Deterministically assign a session to `control` or `treatment` for opt-in holdout A/B."""
+    if not session_id:
+        return "treatment"
+    h = hashlib.sha256(session_id.encode("utf-8", errors="ignore")).digest()
+    bucket = int.from_bytes(h[:4], "big") / float(0xFFFFFFFF)
+    group = "control" if bucket < max(0.0, min(0.5, float(rate))) else "treatment"
+    try:
+        from runtime.config import atomic_write_json
+
+        hp = state_home(env) / "holdout.json"
+        data = json.loads(hp.read_text(encoding="utf-8")) if hp.is_file() else {}
+        if not isinstance(data, dict):
+            data = {}
+        assignments = data.setdefault("sessions", {})
+        if isinstance(assignments, dict) and session_id not in assignments:
+            assignments[session_id] = group
+            if len(assignments) > 500:
+                for k in list(assignments)[: len(assignments) - 500]:
+                    assignments.pop(k, None)
+            atomic_write_json(hp, data)
+    except Exception:
+        pass
+    return group
+
+
+def holdout_report(sessions: list[SessionStats], *, rate: float = 0.10, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Compare treatment vs control sessions across turns, errors, and cache-hit rate."""
+    buckets: dict[str, list[SessionStats]] = {"control": [], "treatment": []}
+    for s in sessions:
+        grp = holdout_assign(s.session_id or s.path, rate=rate, env=env)
+        buckets[grp].append(s)
+
+    def _agg(items: list[SessionStats]) -> dict[str, Any]:
+        if not items:
+            return {"sessions": 0, "avg_turns": 0.0, "avg_errors": 0.0, "avg_cache_hit": 0.0}
+        hits = [
+            s.cache_read / max(1, s.cache_read + s.cache_write + s.input_tokens)
+            for s in items
+        ]
+        return {
+            "sessions": len(items),
+            "avg_turns": round(sum(s.turns for s in items) / len(items), 2),
+            "avg_errors": round(sum(s.tool_errors for s in items) / len(items), 2),
+            "avg_cache_hit": round(sum(hits) / len(hits), 4),
+        }
+
+    return {"control": _agg(buckets["control"]), "treatment": _agg(buckets["treatment"])}
+
+
+def find_deterministic_candidates(sessions: list[SessionStats], *, min_count: int = 3) -> list[dict[str, Any]]:
+    """Identify repeated LLM shell/tool workflows convertible into local scripts."""
+    cmd_counts: Counter = Counter()
+    cmd_sessions: dict[str, set[str]] = {}
+    for s in sessions:
+        sid = s.session_id or s.path
+        for raw_cmd in s.shell_cmds:
+            norm = " ".join(str(raw_cmd or "").split())
+            if len(norm) < 12:
+                continue
+            cmd_counts[norm] += 1
+            cmd_sessions.setdefault(norm, set()).add(sid)
+    out: list[dict[str, Any]] = []
+    for cmd, count in cmd_counts.most_common(15):
+        if count < min_count:
+            continue
+        out.append({
+            "command": cmd[:120],
+            "count": count,
+            "sessions": len(cmd_sessions.get(cmd, ())),
+            "suggestion": "Extract into a reusable script or `.terser` helper / `terser-index` profile.",
+        })
+    return out
 
 
 # ---------------------------------------------------------------------------

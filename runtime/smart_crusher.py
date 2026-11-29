@@ -506,3 +506,129 @@ def crush_mixed_ndjson(
         return None
     rendered = "\n".join(out)
     return rendered if len(rendered) < int(len(text) * 0.85) else None
+
+
+def shape_digest_json(items: list[dict[str, Any]], max_bytes: int = 256) -> str | None:
+    """Zero-LLM statistical digest for >=20 JSON objects: skewed keys + numeric extremes."""
+    if not isinstance(items, list) or len(items) < 20:
+        return None
+    objs = [x for x in items if isinstance(x, dict)]
+    if len(objs) < 20:
+        return None
+    n = len(objs)
+    keys = list(dict.fromkeys(k for o in objs[:50] for k in o.keys()))[:24]
+    notes: list[str] = []
+    for k in keys:
+        vals = [o.get(k) for o in objs]
+        nums = [float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if len(nums) >= max(5, n // 2):
+            lo, hi = min(nums), max(nums)
+            if lo != hi:
+                notes.append(f"{k}=[{lo:g}..{hi:g}]")
+            continue
+        counts: dict[str, int] = {}
+        for v in vals:
+            s = json.dumps(v, sort_keys=True, default=str) if isinstance(v, (dict, list)) else str(v)
+            counts[s] = counts.get(s, 0) + 1
+        if len(counts) >= 2:
+            top_val, top_n = max(counts.items(), key=lambda kv: kv[1])
+            if top_n / n >= 0.90:
+                rare = [f"{rv}({rn})" for rv, rn in sorted(counts.items(), key=lambda kv: kv[1])[:2] if rv != top_val]
+                if rare:
+                    notes.append(f"{k}:{top_val[:20]}({top_n}/{n});rare={','.join(rare)[:40]}")
+    if not notes:
+        return None
+    out = f"[Shape n={n}] " + "; ".join(notes)
+    encoded = out.encode("utf-8", errors="replace")
+    if len(encoded) > max_bytes:
+        out = encoded[: max(32, max_bytes - 3)].decode("utf-8", errors="ignore") + "..."
+    return out
+
+
+_DRAIN_NUM_RE = re.compile(r"(?:\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)*\b)")
+
+
+def drain_log_digest(lines: list[str], *, max_bytes: int = 256, max_clusters: int = 64) -> str | None:
+    """Drain-style log template miner surfacing rare/anomalous templates in <=256 B."""
+    if not lines or len(lines) < 12:
+        return None
+    clusters: list[dict[str, Any]] = []
+    for raw in lines[:4000]:
+        s = raw.strip()
+        if not s:
+            continue
+        toks = [_DRAIN_NUM_RE.sub("<*>", t) for t in s.split()[:16]]
+        if not toks:
+            continue
+        best_idx = -1
+        best_sim = 0.0
+        for idx, cl in enumerate(clusters):
+            tmpl = cl["tokens"]
+            if len(tmpl) != len(toks):
+                continue
+            matches = sum(1 for a, b in zip(tmpl, toks) if a == b)
+            sim = matches / len(tmpl)
+            if sim >= 0.5 and sim > best_sim:
+                best_sim = sim
+                best_idx = idx
+        if best_idx >= 0:
+            cl = clusters[best_idx]
+            cl["count"] += 1
+            cl["tokens"] = [a if a == b else "<*>" for a, b in zip(cl["tokens"], toks)]
+        elif len(clusters) < max_clusters:
+            clusters.append({"tokens": toks, "count": 1, "sample": s[:90]})
+    if len(clusters) < 2:
+        return None
+    clusters.sort(key=lambda c: (c["count"], len(c["sample"])))
+    rare = [f"({c['count']}x) {c['sample']}" for c in clusters[:3] if c["count"] <= max(2, len(lines) // 20)]
+    if not rare:
+        return None
+    encoded = "[Drain rare] " + " | ".join(rare)
+    b = encoded.encode("utf-8", errors="replace")
+    if len(b) > max_bytes:
+        encoded = b[: max(32, max_bytes - 3)].decode("utf-8", errors="ignore") + "..."
+    return encoded
+
+
+_TOON_SIMPLE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _toon_scalar(v: Any) -> str:
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, str):
+        if v and "," not in v and "\n" not in v and not v[0].isspace() and not v[-1].isspace() and v not in ("null", "true", "false"):
+            return v
+        return json.dumps(v, ensure_ascii=False)
+    return json.dumps(v, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def encode_toon(obj: Any) -> str | None:
+    """Lossless TOON: tabular serializer for homogeneous object arrays (>=50% cell fill)."""
+    if isinstance(obj, list):
+        items = [x for x in obj if isinstance(x, dict)]
+        if len(items) < 3 or len(items) != len(obj):
+            return None
+        cols: list[str] = []
+        seen: set[str] = set()
+        for it in items:
+            for k in it.keys():
+                ks = str(k)
+                if ks not in seen:
+                    seen.add(ks)
+                    cols.append(ks)
+        if not cols or len(cols) > 30:
+            return None
+        non_empty = sum(1 for it in items for c in cols if it.get(c) is not None and it.get(c) != "")
+        if non_empty * 2 < len(items) * len(cols):
+            return None
+        hdr = "#" + ",".join(c if _TOON_SIMPLE_KEY_RE.match(c) else json.dumps(c) for c in cols)
+        rows = [",".join(_toon_scalar(it.get(c)) for c in cols) for it in items]
+        toon = "TOON:\n[" + hdr + "\n" + "\n".join(rows) + "]"
+        raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False, default=str)
+        return toon if len(toon) < len(raw) else None
+    return None

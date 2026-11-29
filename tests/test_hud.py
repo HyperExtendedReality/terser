@@ -182,7 +182,7 @@ class HudFeedTest(unittest.TestCase):
         ]
         tr.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
-        with mock.patch.dict(os.environ, {"ANTIGRAVITY_BRAIN_DIR": str(brain)}):
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_BRAIN_DIR": str(brain), "ANTIGRAVITY_CONVERSATION_ID": ""}):
             data = hud.snapshot(host="antigravity")
         self.assertEqual(data["host"], "antigravity")
         sess = data["session"]
@@ -222,15 +222,18 @@ class HudFeedTest(unittest.TestCase):
             call = index_mcp._handle_request({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "terser_hud", "arguments": {}}})
             self.assertIn("structuredContent", call["result"])
             self.assertIn("lifetime", call["result"]["structuredContent"])
+            self.assertEqual(call["result"]["structuredContent"]["routing"]["model"], "gemini-4-hydrogen")
+            self.assertEqual(call["result"]["structuredContent"]["routing"]["effort"], "high")
             self.assertTrue(call["result"]["content"][0]["text"].startswith("Terser HUD"))
 
             upd = index_mcp._handle_request({
                 "jsonrpc": "2.0", "id": 6, "method": "tools/call",
-                "params": {"name": "terser_hud_set_config", "arguments": {"updates": {"shadow": True, "subagent_model_routing": True, "subagent_cheap_model": "flash"}}},
+                "params": {"name": "terser_hud_set_config", "arguments": {"updates": {"shadow": True, "subagent_model_routing": True, "subagent_cheap_model_antigravity": "gemini-4-neon", "subagent_cheap_effort_antigravity": "xhigh"}}},
             })
             self.assertTrue(upd["result"]["structuredContent"]["shadow"])
             self.assertTrue(upd["result"]["structuredContent"]["routing"]["enabled"])
-            self.assertEqual(upd["result"]["structuredContent"]["routing"]["model"], "flash")
+            self.assertEqual(upd["result"]["structuredContent"]["routing"]["model"], "gemini-4-neon")
+            self.assertEqual(upd["result"]["structuredContent"]["routing"]["effort"], "xhigh")
 
             bad = index_mcp._handle_request({
                 "jsonrpc": "2.0", "id": 7, "method": "tools/call",

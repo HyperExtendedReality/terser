@@ -235,6 +235,234 @@ class TestQualityAndAntigravityImprovements(unittest.TestCase):
             self.assertEqual(st["checked"], 1)
             self.assertEqual(st["failed"], 1)
 
+    def test_hydrogen_high_defaults_and_full_hud_catalog(self) -> None:
+        from unittest import mock
+
+        self.assertEqual(config.DEFAULT_CONFIG["subagent_cheap_model_antigravity"], "gemini-4-hydrogen")
+        self.assertEqual(config.DEFAULT_CONFIG["subagent_cheap_effort_antigravity"], "high")
+        self.assertTrue(config.DEFAULT_CONFIG["subagent_auto_spawn"])
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"TERSER_HOME": td, "TERSER_CLIENT_ID": "antigravity"}):
+                snap = hud.snapshot(cwd=td, host="antigravity")
+                rt = snap["routing"]
+                self.assertEqual(rt["model"], "gemini-4-hydrogen")
+                self.assertEqual(rt["effort"], "high")
+                self.assertTrue(rt["auto_spawn"])
+                self.assertIn("gemini-4-hydrogen", rt["available_models"])
+                self.assertIn("gemini-4-neon", rt["available_models"])
+                self.assertIn("gemini-4-carbon", rt["available_models"])
+                self.assertIn("claude-sonnet-5-5", rt["available_models"])
+                self.assertIn("claude-opus-5-5", rt["available_models"])
+                self.assertIn("flash_lite", rt["available_models"])
+                self.assertIn("flash", rt["available_models"])
+                self.assertIn("pro", rt["available_models"])
+                self.assertNotIn("Orchestrator", rt["available_models"])
+                self.assertNotIn("orchestrator", rt["available_models"])
+                self.assertEqual(rt["model_labels"]["gemini-4-hydrogen"], "Gemini 4 Hydrogen")
+                self.assertIn("xhigh", rt["available_efforts"])
+
+                res = index_mcp._handle_hud_tool(
+                    "terser_hud_set_config",
+                    {
+                        "updates": {
+                            "subagent_model_routing": True,
+                            "subagent_auto_spawn": False,
+                            "subagent_cheap_model_antigravity": "Hydrogen High",
+                        }
+                    },
+                )
+                updated = res["structuredContent"]["routing"]
+                self.assertEqual(updated["model"], "gemini-4-hydrogen")
+                self.assertEqual(updated["effort"], "high")
+                self.assertFalse(updated["auto_spawn"])
+
+    def test_orchestrator_phase_auto_spawn_and_routing(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            env = {"TERSER_HOME": td}
+            cfg = dict(config.DEFAULT_CONFIG)
+            cfg["subagent_model_routing"] = True
+
+            # Broad multi-area prompt in planning/default phase triggers auto-spawn hint once
+            broad_prompt = "Audit all modules across the codebase and compare how config loading works."
+            inv1 = unified_hook.handle_pre_invocation(
+                "antigravity",
+                {"conversationId": "orch-1", "cwd": td, "invocationNum": 1, "lastUserInput": broad_prompt},
+                cfg,
+                env,
+            )
+            joined1 = "\n".join(str(s) for s in (inv1.get("injectSteps") or []))
+            self.assertIn("[Terser Auto-Subagent]", joined1)
+            self.assertIn('TypeName="research"', joined1)
+
+            # Repeated same prompt should not re-inject
+            inv_repeat = unified_hook.handle_pre_invocation(
+                "antigravity",
+                {"conversationId": "orch-1", "cwd": td, "invocationNum": 2, "lastUserInput": broad_prompt},
+                cfg,
+                env,
+            )
+            self.assertNotIn("[Terser Auto-Subagent]", "\n".join(str(s) for s in (inv_repeat.get("injectSteps") or [])))
+
+            # Transition to Orchestrator execution phase via exit_plan_mode PostToolUse on orch-2
+            cfg_disabled = dict(cfg, subagent_auto_spawn=False)
+            unified_hook.handle_pre_invocation(
+                "antigravity",
+                {"conversationId": "orch-2", "cwd": td, "invocationNum": 1, "lastUserInput": broad_prompt},
+                cfg_disabled,
+                env,
+            )
+            unified_hook.handle_post_tool_use(
+                "antigravity",
+                {"conversationId": "orch-2", "cwd": td, "toolCall": {"name": "exit_plan_mode", "args": {}}},
+                cfg,
+                env,
+            )
+            inv_exec = unified_hook.handle_pre_invocation(
+                "antigravity",
+                {"conversationId": "orch-2", "cwd": td, "invocationNum": 2, "lastUserInput": broad_prompt},
+                cfg,
+                env,
+            )
+            self.assertNotIn("[Terser Auto-Subagent]", "\n".join(str(s) for s in (inv_exec.get("injectSteps") or [])))
+
+            # [plan review] resets phase to plan (and does not trigger auto-spawn on itself)
+            inv_review = unified_hook.handle_pre_invocation(
+                "antigravity",
+                {"conversationId": "orch-2", "cwd": td, "invocationNum": 3, "lastUserInput": "[plan review] please check"},
+                cfg,
+                env,
+            )
+            self.assertNotIn("[Terser Auto-Subagent]", "\n".join(str(s) for s in (inv_review.get("injectSteps") or [])))
+
+            # New broad user prompt after plan review starts a new planning turn and triggers auto-spawn
+            inv_new_plan = unified_hook.handle_pre_invocation(
+                "antigravity",
+                {
+                    "conversationId": "orch-2",
+                    "cwd": td,
+                    "invocationNum": 4,
+                    "lastUserInput": "Audit all modules across the codebase for stale flags in parallel.",
+                },
+                cfg,
+                env,
+            )
+            self.assertIn("[Terser Auto-Subagent]", "\n".join(str(s) for s in (inv_new_plan.get("injectSteps") or [])))
+
+            # invoke_subagent routes Hydrogen High -> valid enum "flash" when parent != hydrogen,
+            # and "inherit" when parent is already Gemini 4 Hydrogen
+            sub_payload = {
+                "conversationId": "orch-1",
+                "cwd": td,
+                "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "research", "Prompt": "Find where foo is defined"}},
+            }
+            with mock.patch.object(antigravity_proto, "live_context", return_value={"model": "gemini-4-neon"}):
+                pre_neon = unified_hook.handle_pre_tool_use("antigravity", sub_payload, cfg, env)
+            self.assertEqual(pre_neon["overwrite"]["Model"], "flash")
+            self.assertIn("Effort=high", pre_neon["overwrite"]["Prompt"])
+
+            with mock.patch.object(antigravity_proto, "live_context", return_value={"model": "gemini-4-hydrogen"}):
+                pre_h2 = unified_hook.handle_pre_tool_use("antigravity", sub_payload, cfg, env)
+            self.assertEqual(pre_h2["overwrite"]["Model"], "inherit")
+
+            # swarm add uses full model+effort display label
+            sw_pre = unified_hook.handle_pre_tool_use(
+                "antigravity",
+                {
+                    "conversationId": "orch-1",
+                    "cwd": td,
+                    "toolCall": {"name": "swarm", "args": {"action": "add", "name": "s1", "brief": "Find where foo is"}},
+                },
+                cfg,
+                env,
+            )
+            self.assertEqual(sw_pre["overwrite"]["model"], "Gemini 4 Hydrogen (High)")
+
+    def test_standard_quota_no_custom_plugin_agents(self) -> None:
+        root = Path(_ROOT)
+        self.assertFalse((root / "agents").exists())
+        manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
+        self.assertNotIn("agents", manifest)
+        agents_md = (root / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        routing_skill = (root / "skills" / "terser-routing" / "SKILL.md").read_text(encoding="utf-8")
+        for doc in (agents_md, routing_skill):
+            self.assertIn("To keep standard quota usage without --agent", doc.replace("`", ""))
+            self.assertNotIn("roughly 4x", doc)
+
+
+class Phase2HardeningTests(unittest.TestCase):
+    def test_spool_write_and_drain_with_stale_claim(self) -> None:
+        import time
+        from runtime import sqlite_store
+
+        with tempfile.TemporaryDirectory() as td:
+            spool_dir = Path(td) / "pending"
+            p1 = sqlite_store.spool_write(spool_dir, {"op": "event", "n": 1})
+            self.assertIsNotNone(p1)
+            stale_claim = spool_dir / "0001_old.claim"
+            stale_claim.write_text(json.dumps({"op": "event", "n": 0}), encoding="utf-8")
+            old_ts = time.time() - 120.0
+            os.utime(stale_claim, (old_ts, old_ts))
+
+            seen: list[int] = []
+            drained = sqlite_store.drain_spool(spool_dir, lambda d: seen.append(d["n"]) or True, stale_claim_s=30.0)
+            self.assertEqual(drained, 2)
+            self.assertEqual(seen, [0, 1])
+
+    def test_host_compat_corrupt_args_minimal_schema_and_modelhint(self) -> None:
+        from unittest import mock
+        from runtime import host_compat
+
+        with tempfile.TemporaryDirectory() as td:
+            env = {"TERSER_HOME": td, "TERSER_SCHEMA_COMPAT": "minimal"}
+            hint_path = host_compat.write_model_hint(td, "gemini-4-neon-medium", host="antigravity", session_id="s1", env=env)
+            self.assertIsNotNone(hint_path)
+            loaded = host_compat.read_model_hint(td, env=env)
+            self.assertEqual((loaded or {}).get("model"), "gemini-4-neon-medium")
+
+            req = {"jsonrpc": "2.0", "id": 10, "method": "tools/list"}
+            # Minimal compat strips numeric minimum constraints when TERSER_SCHEMA_COMPAT=minimal
+            with mock.patch.dict(os.environ, env):
+                tlist_min = index_mcp._handle_request(req)
+            order_tool = next(t for t in tlist_min["result"]["tools"] if t["name"] == "order")
+            self.assertNotIn("additionalProperties", order_tool["inputSchema"])
+
+            corrupt = index_mcp._handle_request({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {"name": "order", "arguments": {"action": "code_edit", "args": {"edits": False}}},
+            })
+            self.assertTrue(corrupt["result"]["isError"])
+            self.assertIn("Do NOT retry", corrupt["result"]["content"][0]["text"])
+
+    def test_powershell_unwrap_pipeline_readonly_cd_hoist_and_cli_index(self) -> None:
+        import io
+        from unittest import mock
+        from runtime import cli, code_mode, shell_safety
+
+        self.assertEqual(code_mode.unwrap_trivial_powershell('powershell -NoProfile -Command "git status -s"'), ["git", "status", "-s"])
+        self.assertIsNone(code_mode.unwrap_trivial_powershell('powershell -Command "git status | rm -rf /"'))
+        self.assertEqual(code_mode.decode_windows_output(b"hello\nworld\n"), "hello\nworld\n")
+
+        self.assertTrue(shell_safety.is_pipeline_readonly("git log -n 5 | head -n 5"))
+        self.assertFalse(shell_safety.is_pipeline_readonly("git log | sh"))
+        self.assertFalse(shell_safety.is_pipeline_readonly("git log $(id)"))
+
+        cfg = {"bash_compress": True, "shadow": False}
+        wrapped, _ro = unified_hook._wrap_command_for_compression("cd sub && git status", cfg, session_id="s1")
+        self.assertIsNotNone(wrapped)
+        self.assertTrue((wrapped or "").startswith("cd sub && "))
+        self.assertIsNone(unified_hook._wrap_command_for_compression("export FOO=bar", cfg, session_id="s1")[0])
+        self.assertIn("__TERSER_EXIT_", unified_hook.wrap_posix_exit_marker("pytest", "cat"))
+
+        with tempfile.TemporaryDirectory() as td:
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                rc = cli.main(["--cwd", td, "index", "menu"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Terser index actions", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

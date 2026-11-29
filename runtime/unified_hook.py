@@ -110,14 +110,50 @@ def _parse_payload_bytes(raw: bytes) -> dict[str, Any]:
 
 
 def _read_stdin_json() -> dict[str, Any]:
+    """Read a JSON object from stdin, returning immediately once complete without hanging on EOF."""
     try:
         buf = getattr(sys.stdin, "buffer", None)
         if buf is not None:
-            return _parse_payload_bytes(buf.read(_STDIN_MAX_BYTES + 1))
-        text = sys.stdin.read(_STDIN_MAX_BYTES + 1)
-        if not text or len(text) > _STDIN_MAX_BYTES:
+            chunks: list[bytes] = []
+            total = 0
+            reader = getattr(buf, "read1", None)
+            while total <= _STDIN_MAX_BYTES:
+                part = reader(65536) if callable(reader) else buf.read(_STDIN_MAX_BYTES + 1)
+                if not part:
+                    break
+                chunks.append(part)
+                total += len(part)
+                if total > _STDIN_MAX_BYTES:
+                    return {}
+                raw = b"".join(chunks)
+                if b"}" in raw:
+                    parsed = _parse_payload_bytes(raw)
+                    if parsed or raw.strip() == b"{}":
+                        return parsed
+            return _parse_payload_bytes(b"".join(chunks)) if chunks else {}
+
+        text_chunks: list[str] = []
+        total_chars = 0
+        while total_chars <= _STDIN_MAX_BYTES:
+            line = sys.stdin.readline(_STDIN_MAX_BYTES + 1)
+            if not line:
+                break
+            text_chunks.append(line)
+            total_chars += len(line)
+            if total_chars > _STDIN_MAX_BYTES:
+                return {}
+            joined = "".join(text_chunks)
+            if "}" in joined:
+                try:
+                    data = json.loads(joined)
+                    if isinstance(data, dict):
+                        return data
+                except ValueError:
+                    pass
+        joined = "".join(text_chunks)
+        if not joined or len(joined) > _STDIN_MAX_BYTES:
             return {}
-        data = json.loads(text)
+        data = json.loads(joined)
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -271,6 +307,21 @@ def _split_safe_and_chain(command: str) -> list[str] | None:
     return parts if 2 <= len(parts) <= 4 else None
 
 
+_STATEFUL_OR_INTERACTIVE_CMDS = (
+    "export", "unset", "source", ".", "alias", "set", "shopt", "ulimit",
+    "eval", "exec", "history", "vim", "vi", "nano", "less", "more",
+    "top", "htop", "ssh",
+)
+_CD_HOIST_RE = re.compile(r"^\s*(cd\s+(?:\"[^\"]+\"|'[^']+'|\S+))\s*&&\s*(.+)$")
+
+
+def wrap_posix_exit_marker(inner_cmd: str, pipe_cmd: str) -> str:
+    """Wrap a POSIX command preserving its exit code across a compressor pipe."""
+    return (
+        f"{{ ( {inner_cmd}\n); printf '\\n__TERSER_EXIT_%d__\\n' \"$?\"; }} 2>&1 | {pipe_cmd}"
+    )
+
+
 def _wrap_command_for_compression(
     command: str,
     cfg: dict[str, Any],
@@ -283,6 +334,22 @@ def _wrap_command_for_compression(
     """
     if not cfg.get("bash_compress", True) or cfg.get("shadow") or "\n" in command or "\r" in command:
         return None, False
+
+    stripped_cmd = command.lstrip()
+    if any(
+        stripped_cmd == cmd or stripped_cmd.startswith(cmd + " ") or stripped_cmd.startswith(cmd + "\t")
+        for cmd in _STATEFUL_OR_INTERACTIVE_CMDS
+    ):
+        return None, False
+
+    # Hoist leading `cd DIR && <rest>` outside compressed group so directory change stays in parent shell
+    cd_m = _CD_HOIST_RE.match(command)
+    if cd_m:
+        cd_part, rest_part = cd_m.group(1).strip(), cd_m.group(2).strip()
+        w_rest, ro_rest = _wrap_command_for_compression(rest_part, cfg, session_id=session_id)
+        if not w_rest:
+            return None, False
+        return f"{cd_part} && {w_rest}", ro_rest
 
     # Support safe `&&`-chained commands when every segment independently passes validation
     chain = _split_safe_and_chain(command)
@@ -345,7 +412,9 @@ def _wrap_command_for_compression(
         return False
 
     if os.name == "nt":
-        tokens = _split_powershell_command(command)
+        from runtime import code_mode as _cm
+
+        tokens = _cm.unwrap_trivial_powershell(command) or _split_powershell_command(command)
         if not tokens or "=" in tokens[0]:
             return None, False
         if shutil.which(tokens[0]) is None:
@@ -408,7 +477,10 @@ def _wrap_command_for_compression(
         try:
             from runtime import shell_safety
 
-            readonly_ok = bool(shell_safety.is_auto_approvable(check_str))
+            readonly_ok = bool(
+                shell_safety.is_auto_approvable(check_str)
+                or shell_safety.is_pipeline_readonly(check_str)
+            )
         except Exception:
             readonly_ok = False
 
@@ -477,6 +549,21 @@ def _antigravity_live_fill(payload: dict[str, Any], env: dict[str, str]) -> floa
         except Exception:
             pass
     return None
+
+
+def _resolve_ag_routing_target(cfg: dict[str, Any]) -> tuple[str, str]:
+    """Return `(configured_model_id, effort)` for Antigravity subagent/swarm routing."""
+    from runtime import model_catalog
+    from runtime import subagent_verify as sv
+
+    raw_model = str(cfg.get("subagent_cheap_model_antigravity") or sv.CHEAP_MODELS["antigravity"]).strip()
+    norm_id, parsed_eff = model_catalog.normalize_ag_model(raw_model)
+    configured_id = norm_id or sv.CHEAP_MODELS["antigravity"]
+    if "subagent_cheap_effort_antigravity" in cfg:
+        effort = str(cfg.get("subagent_cheap_effort_antigravity") or "").strip().lower()
+    else:
+        effort = parsed_eff or sv.DEFAULT_EFFORTS["antigravity"]
+    return configured_id, effort
 
 
 def _queue_ag_subagent_check(sid: str, model: str, ws: str, env: dict[str, str]) -> None:
@@ -738,6 +825,14 @@ def handle_session_start(host: str, payload: dict[str, Any], cfg: dict[str, Any]
     extra_notices: list[str] = []
     if sid and not _get_flag(sid, "started_at", env):
         _set_flag(sid, "started_at", env, round(time.time(), 1))
+    model_name = str(payload.get("model") or "").strip()
+    if model_name:
+        try:
+            from runtime import host_compat
+
+            host_compat.write_model_hint(ws, model_name, host=host, session_id=sid, env=env)
+        except Exception:
+            pass
     if cfg.get("health_check", True) and not cfg.get("shadow"):
         try:
             from runtime import autopilot
@@ -780,6 +875,12 @@ def handle_session_start(host: str, payload: dict[str, Any], cfg: dict[str, Any]
 
     # Claude Code & Codex contract (ONE JSON object)
     out: dict[str, Any] = {}
+    if source == "compact" or payload.get("is_compact"):
+        advisory = (
+            "[Terser] Post-compaction advisory: do NOT re-read files already re-injected "
+            "as <system-reminder> blocks unless they changed on disk."
+        )
+        brief = f"{brief}\n\n{advisory}" if brief else advisory
     if brief:
         out["hookSpecificOutput"] = {
             "hookEventName": "SessionStart",
@@ -796,6 +897,9 @@ _RECALL_PROMPTS = 3
 def _post_compact_recall(sid: str, payload: dict[str, Any], cfg: dict[str, Any], env: dict[str, str]) -> str:
     """For the first prompts after a compaction, restore logged facts the prompt refers to."""
     if not sid or cfg.get("shadow") or not cfg.get("compact_recall", True):
+        return ""
+    prompt_txt = str(payload.get("prompt") or payload.get("lastUserInput") or "")
+    if session_brief.should_skip_injection(prompt_txt):
         return ""
     left = _get_flag(sid, "recall_pending", env)
     if not isinstance(left, int) or left <= 0:
@@ -847,9 +951,18 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
                     steps.append(_ag_system_step("", user_markdown=notice))
 
         # Pending unified thrash/loop redirect
-        nudge = loop_guard.pop_pending_nudge(sid, cfg=cfg, env=env)
+        te_prompt_note = loop_guard.record_economizer_turn_event(
+            "UserPromptSubmit", payload, ws, sid, host, cfg=cfg, env=env,
+        )
+        nudge = (
+            None
+            if str(cfg.get("loop_guard_mode", "hybrid")).lower() == "economizer"
+            else loop_guard.pop_pending_nudge(sid, cfg=cfg, env=env)
+        )
         if nudge:
             steps.append(_ag_system_step(nudge))
+        elif te_prompt_note:
+            steps.append(_ag_system_step(te_prompt_note))
         if not cfg.get("shadow") and _has_flag(sid, "heredoc_recovery", env):
             _set_flag(sid, "heredoc_recovery", env, False)
             steps.append(_ag_system_step(_HEREDOC_RECOVERY))
@@ -862,10 +975,11 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
             except Exception:
                 pass
 
-        # Zero-command autopilot: index-ready notice & plain-language intent hints on new user turn
+        # Zero-command autopilot: index-ready notice, Orchestrator phase tracking, auto-subagent spawn & hints
         if not cfg.get("shadow"):
             try:
                 from runtime import autopilot as _ap
+                from runtime import subagent_verify as _sv
 
                 pending_ws = _get_flag(sid, "auto_index_pending", env)
                 if isinstance(pending_ws, str) and pending_ws:
@@ -875,18 +989,37 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
                         steps.append(_ag_system_step(
                             f"[Terser] Code index `{idx['repo']}` is now ready. Start repo work with `order(assemble_task_context)` or `search_symbols` using this repo ID."
                         ))
+                user_prompt = str(payload.get("lastUserInput") or "")
+                user_stripped = user_prompt.strip()
+                user_fp = hashlib.sha256(user_prompt.encode("utf-8", "replace")).hexdigest() if user_stripped else ""
+                if user_prompt.lstrip().startswith("[plan review]"):
+                    phase = "plan"
+                    if sid:
+                        _set_flag(sid, "orchestrator_phase", env, phase)
+                elif user_fp and sid and user_fp != _get_flag(sid, "last_user_prompt_fp", env):
+                    _set_flag(sid, "last_user_prompt_fp", env, user_fp)
+                    _set_flag(sid, "orchestrator_phase", env, "plan")
+                    phase = "plan"
+                else:
+                    phase = str(_get_flag(sid, "orchestrator_phase", env) or "") if sid else ""
+
+                if cfg.get("subagent_auto_spawn", True) and user_fp:
+                    if not sid or user_fp != _get_flag(sid, "auto_spawn_prompt", env):
+                        suggest, _why = _sv.should_suggest_spawn(user_prompt, orchestrator_phase=phase)
+                        if suggest:
+                            if sid:
+                                _set_flag(sid, "auto_spawn_prompt", env, user_fp)
+                            steps.append(_ag_system_step(_sv.AUTO_SPAWN_HINT_AG))
+
                 if inv_num <= 1 and cfg.get("intent_hints", True):
-                    user_prompt = str(payload.get("lastUserInput") or "")
                     hint = _ap.intent_hint(user_prompt, host)
                     if hint:
                         steps.append(_ag_system_step(hint))
-                prompt = str(payload.get("lastUserInput") or "")
-                if "`" in prompt:
-                    fingerprint = hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()
-                    if fingerprint != _get_flag(sid, "index_prompt", env):
-                        anchor = index_bridge.task_index_hint(ws, prompt, env)
+                if "`" in user_prompt:
+                    if user_fp != _get_flag(sid, "index_prompt", env):
+                        anchor = index_bridge.task_index_hint(ws, user_prompt, env)
                         if anchor:
-                            _set_flag(sid, "index_prompt", env, fingerprint)
+                            _set_flag(sid, "index_prompt", env, user_fp)
                             steps.append(_ag_system_step(anchor))
             except Exception:
                 pass
@@ -911,9 +1044,18 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
 
     # Claude Code / Codex UserPromptSubmit
     parts: list[str] = []
-    nudge = loop_guard.pop_pending_nudge(sid, cfg=cfg, env=env)
+    te_prompt_note = loop_guard.record_economizer_turn_event(
+        "UserPromptSubmit", payload, ws, sid, host, cfg=cfg, env=env,
+    )
+    nudge = (
+        None
+        if str(cfg.get("loop_guard_mode", "hybrid")).lower() == "economizer"
+        else loop_guard.pop_pending_nudge(sid, cfg=cfg, env=env)
+    )
     if nudge:
         parts.append(nudge)
+    elif te_prompt_note:
+        parts.append(te_prompt_note)
     recall = _post_compact_recall(sid, payload, cfg, env)
     if recall:
         parts.append(recall)
@@ -1073,21 +1215,37 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
                     # user's chosen Antigravity low-cost tier only when Model was omitted or `inherit`.
                     if cfg.get("subagent_model_routing", False):
                         try:
+                            from runtime import antigravity_proto, model_catalog
                             from runtime import subagent_verify as sv
 
                             ok, _why = sv.should_route(prompt, type_name, str(args.get("Model") or ""), env)
                             if ok:
-                                model = str(
-                                    cfg.get("subagent_cheap_model_antigravity") or sv.CHEAP_MODELS["antigravity"]
-                                ).strip()
-                                if model not in sv.AGY_SUBAGENT_MODELS:
-                                    model = sv.CHEAP_MODELS["antigravity"]
-                                effort = str(cfg.get("subagent_cheap_effort_antigravity") or "").strip().lower()
-                                overwrite["Model"] = model
+                                configured_id, effort = _resolve_ag_routing_target(cfg)
+                                parent_model = ""
+                                if sid:
+                                    try:
+                                        live = antigravity_proto.live_context(
+                                            sid,
+                                            str(payload.get("transcriptPath") or payload.get("transcript_path") or ""),
+                                            env,
+                                        )
+                                        if live and isinstance(live.get("model"), str):
+                                            parent_model = live["model"]
+                                    except Exception:
+                                        parent_model = ""
+                                overwrite["Model"] = sv.ag_invoke_subagent_model(
+                                    configured_id, parent_model=parent_model
+                                )
                                 if cfg.get("subagent_verify", True):
                                     overwrite["Prompt"] = sv.routed_prompt(overwrite["Prompt"], effort=effort)
-                                    _queue_ag_subagent_check(sid, model, ws, env)
-                                sv.record_routed(type_name, model, env)
+                                    _queue_ag_subagent_check(
+                                        sid, model_catalog.ag_swarm_model(configured_id, effort), ws, env
+                                    )
+                                elif effort:
+                                    eff_note = sv.effort_note(effort)
+                                    if eff_note:
+                                        overwrite["Prompt"] = f"{overwrite['Prompt'].rstrip()}\n\n{eff_note}"
+                                sv.record_routed(type_name, configured_id, env)
                         except Exception:
                             pass
                     return {"decision": "allow", "overwrite": overwrite}
@@ -1103,18 +1261,20 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
                     sw_overwrite: dict[str, Any] = {"brief": f"{brief.rstrip()}\n\n{_SUBAGENT_BRIEF_AG}"}
                     if cfg.get("subagent_model_routing", False) and not str(args.get("model") or "").strip():
                         try:
+                            from runtime import model_catalog
                             from runtime import subagent_verify as sv
 
                             ok, _why = sv.should_route(brief, "research", "", env)
                             if ok:
-                                model = str(
-                                    cfg.get("subagent_cheap_model_antigravity") or sv.CHEAP_MODELS["antigravity"]
-                                ).strip()
-                                effort = str(cfg.get("subagent_cheap_effort_antigravity") or "").strip().lower()
-                                sw_overwrite["model"] = model
+                                configured_id, effort = _resolve_ag_routing_target(cfg)
+                                sw_overwrite["model"] = model_catalog.ag_swarm_model(configured_id, effort)
                                 if cfg.get("subagent_verify", True):
                                     sw_overwrite["brief"] = sv.routed_prompt(sw_overwrite["brief"], effort=effort)
-                                sv.record_routed("swarm", model, env)
+                                elif effort:
+                                    eff_note = sv.effort_note(effort)
+                                    if eff_note:
+                                        sw_overwrite["brief"] = f"{sw_overwrite['brief'].rstrip()}\n\n{eff_note}"
+                                sv.record_routed("swarm", configured_id, env)
                         except Exception:
                             pass
                     return {"decision": "allow", "overwrite": sw_overwrite}
@@ -1343,6 +1503,10 @@ def handle_post_tool_use(
             if heredoc_failure and not cfg.get("shadow"):
                 _set_flag(sid, "heredoc_recovery", env)
 
+        if tool_name == "exit_plan_mode" and not is_err and sid:
+            _set_flag(sid, "orchestrator_phase", env, "execute")
+            return {}
+
         # Edit/Write -> seed read-cache after successful write/edit (or invalidate on error) + AST reindex + continuity
         ws = _workspace(payload, env)
         if tool_name in ("edit_file", "write_file", "replace_file_content", "multi_replace_file_content"):
@@ -1404,7 +1568,18 @@ def handle_post_tool_use(
             err_snip = context_sandbox.redact_text(str(payload.get("error") or ""), is_command=True)[:120]
             context_sandbox.record_session_event(sid, ws, "error", f"{tool_name}: {err_snip}", env=env)
 
-        loop_guard.record_tool_event(sid, tool_name, args, is_error=is_err, cfg=cfg, env=env)
+        ag_out_text = ag_response if isinstance(ag_response, str) else json.dumps(ag_response, default=str) if ag_response is not None else ""
+        lg_mode = str(cfg.get("loop_guard_mode", "hybrid")).lower()
+        nudge = None
+        if lg_mode != "economizer":
+            nudge = loop_guard.record_tool_event(
+                sid, tool_name, args, is_error=is_err, output_text=ag_out_text, cfg=cfg, env=env,
+            )
+        te_nudge = loop_guard.record_economizer_turn_event(
+            "PostToolUseFailure" if is_err else "PostToolUse", payload, ws, sid, host, cfg=cfg, env=env,
+        )
+        if not nudge and te_nudge:
+            loop_guard.queue_pending_nudge(sid, te_nudge, cfg=cfg, env=env)
         return {}
 
     # --- Claude Code & Codex PostToolUse / PostToolUseFailure ---
@@ -1575,6 +1750,11 @@ def handle_post_tool_use(
                 enhanced=bool(cfg.get("enhanced_compression", True)),
                 host=host, workspace=ws_mcp, env=env,
             )
+            if stats.get("archive_id"):
+                read_funnel.record_mcp_response_size(
+                    sid, tool_name, tool_input, len(raw_text.encode("utf-8", errors="replace")),
+                    archive_id=str(stats["archive_id"]), env=env,
+                )
             if stats["served_chars"] < int(stats["raw_chars"] * 0.85):
                 hso["hookEventName"] = "PostToolUse"
                 hso["updatedMCPToolOutput"] = comp
@@ -1687,9 +1867,26 @@ def handle_post_tool_use(
 
             err_snip = context_sandbox.redact_text(str(payload.get("error") or ""), is_command=True)[:120]
             context_sandbox.record_session_event(sid, ws_err, "error", f"{tool_name}: {err_snip}", env=env)
-    nudge = loop_guard.record_tool_event(sid, tool_name, tool_input, is_error=is_err, cfg=cfg, env=env)
+    resp_out_text = tool_resp if isinstance(tool_resp, str) else json.dumps(tool_resp, default=str) if tool_resp is not None else ""
+    lg_mode = str(cfg.get("loop_guard_mode", "hybrid")).lower()
+    nudge = None
+    if lg_mode != "economizer":
+        nudge = loop_guard.record_tool_event(
+            sid, tool_name, tool_input, is_error=is_err, output_text=resp_out_text, cfg=cfg, env=env,
+        )
+    te_nudge = loop_guard.record_economizer_turn_event(
+        "PostToolUseFailure" if is_failure_event else "PostToolUse",
+        payload,
+        _workspace(payload, env),
+        sid,
+        host,
+        cfg=cfg,
+        env=env,
+    )
     if nudge:
         extra_context.append(nudge)
+    elif te_nudge:
+        extra_context.append(te_nudge)
     if extra_context:
         hso["hookEventName"] = "PostToolUseFailure" if is_failure_event and host != "codex" else "PostToolUse"
         hso["additionalContext"] = "\n\n".join(extra_context)
@@ -1747,9 +1944,13 @@ def handle_stop(host: str, payload: dict[str, Any], cfg: dict[str, Any], env: di
     if cfg.get("shadow"):
         return {}
     _trigger_background_fold(host, payload, env)
+    ev = str(payload.get("hook_event_name") or "").lower()
+    if host in ("claude", "codex") and ev not in ("sessionend", "stopfailure") and not payload.get("stop_hook_active"):
+        loop_guard.record_economizer_turn_event(
+            "Stop", payload, _workspace(payload, env), _session_id(payload, host), host, cfg=cfg, env=env,
+        )
     if host not in ("claude", "codex") or not cfg.get("session_summary", True):
         return {}
-    ev = str(payload.get("hook_event_name") or "").lower()
     if ev in ("sessionend", "stopfailure") or payload.get("stop_hook_active"):
         return {}
     try:

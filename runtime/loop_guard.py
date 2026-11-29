@@ -20,7 +20,11 @@ _SID_RE = re.compile(r"^[0-9a-zA-Z_.-]{1,96}$")
 _TTL_SECONDS = 7 * 86400
 _STALE_SECONDS = 1800.0
 _REPEAT_AFTER = 3
+_HEREDOC_MIN_CHARS = 300
+_HEREDOC_REPEAT_AFTER = 8
 _LABEL_MAX = 80
+_HEREDOC_DELIM_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_SHELL_TOOLS = ("run_command", "bash", "shell", "exec_command", "local_shell", "powershell")
 _SHELL_EDIT_RE = re.compile(
     r"(?:"
     r"\bsed\s+(?:-[^\s]*i|--in-place)\b"
@@ -138,6 +142,41 @@ def _tool_signature(tool_name: str, args: dict[str, Any]) -> tuple[str, str] | N
     return None
 
 
+def _extract_heredoc_bodies(cmd: str) -> list[str]:
+    """Non-backtracking two-pass scanner extracting inline heredoc bodies."""
+    if not cmd or "<<" not in cmd:
+        return []
+    lines = cmd.splitlines()
+    bodies: list[str] = []
+    i = 0
+    while i < len(lines):
+        delims = [m.group(2) for m in _HEREDOC_DELIM_RE.finditer(lines[i])]
+        i += 1
+        if not delims:
+            continue
+        for delim in delims:
+            buf: list[str] = []
+            while i < len(lines):
+                raw_ln = lines[i]
+                i += 1
+                if raw_ln.strip() == delim:
+                    break
+                buf.append(raw_ln)
+            body = "\n".join(buf).strip()
+            if body:
+                bodies.append(body)
+    return bodies
+
+
+def _shell_command_text(tool_name: str, args: dict[str, Any]) -> str:
+    if (tool_name or "").lower() not in _SHELL_TOOLS:
+        return ""
+    cmd = args.get("CommandLine") or args.get("command") or args.get("cmd")
+    if isinstance(cmd, list):
+        cmd = " ".join(str(x) for x in cmd)
+    return cmd if isinstance(cmd, str) else ""
+
+
 def _should_fire(count: int, threshold: int) -> bool:
     return count >= threshold and ((count - threshold) % _REPEAT_AFTER == 0)
 
@@ -148,6 +187,7 @@ def record_tool_event(
     args: dict[str, Any],
     *,
     is_error: bool = False,
+    output_text: str = "",
     cfg: dict[str, Any],
     now: float | None = None,
     env: dict[str, str] | None = None,
@@ -174,21 +214,58 @@ def record_tool_event(
     state["last_ts"] = now
 
     fail_streaks = state.get("fail_streaks") if isinstance(state.get("fail_streaks"), dict) else {}
+    burn_streaks = state.get("burn_streaks") if isinstance(state.get("burn_streaks"), dict) else {}
+    heredoc_counts = state.get("heredoc_counts") if isinstance(state.get("heredoc_counts"), dict) else {}
+
+    cmd_text = _shell_command_text(tool_name, args or {})
+    burn_count = 0
+    heredoc_count = 0
+    heredoc_chars = 0
+
     if is_error:
         fail_count = int(fail_streaks.get(key) or 0) + 1
         fail_streaks[key] = fail_count
+        if cmd_text:
+            out_fp = hashlib.sha256(str(output_text or "")[:2000].encode("utf-8", errors="ignore")).hexdigest()[:12]
+            prev_b = burn_streaks.get(key)
+            if isinstance(prev_b, dict):
+                distinct = int(prev_b.get("distinct") or 1) + (1 if out_fp != prev_b.get("last_hash") else 0)
+                total_b = int(prev_b.get("count") or 0) + 1
+            else:
+                distinct = 1
+                total_b = 1
+            burn_streaks[key] = {"count": total_b, "distinct": distinct, "last_hash": out_fp}
+            if distinct >= 2:
+                burn_count = total_b
     else:
         # Successful edits (including shell-based edits like sed -i / patch / git apply)
         # represent real progress and reset prior failure streaks so re-running tests is never falsely nudged.
         low_tool = (tool_name or "").lower()
         if low_tool in ("edit_file", "write_file", "edit", "write", "multiedit", "apply_patch") or _is_shell_edit(tool_name, args or {}):
             fail_streaks.clear()
+            burn_streaks.clear()
         else:
             fail_streaks.pop(key, None)
+            burn_streaks.pop(key, None)
         fail_count = 0
+
+    if cmd_text:
+        for body in _extract_heredoc_bodies(cmd_text):
+            if len(body) >= _HEREDOC_MIN_CHARS:
+                h_fp = hashlib.sha256(" ".join(body.split()).encode("utf-8", errors="ignore")).hexdigest()[:16]
+                heredoc_count = int(heredoc_counts.get(h_fp) or 0) + 1
+                heredoc_counts[h_fp] = heredoc_count
+                heredoc_chars = max(heredoc_chars, len(body))
+
     if len(fail_streaks) > 50:
         fail_streaks = dict(list(fail_streaks.items())[-50:])
+    if len(burn_streaks) > 50:
+        burn_streaks = dict(list(burn_streaks.items())[-50:])
+    if len(heredoc_counts) > 50:
+        heredoc_counts = dict(list(heredoc_counts.items())[-50:])
     state["fail_streaks"] = fail_streaks
+    state["burn_streaks"] = burn_streaks
+    state["heredoc_counts"] = heredoc_counts
 
     # Shared cooldown prevents duplicate nudges across mechanisms
     cooldown = float(cfg.get("nudge_cooldown_s", 45))
@@ -199,7 +276,12 @@ def record_tool_event(
     same_thr = int(cfg.get("thrash_streak", 3))
     nudge: str | None = None
     if not in_cooldown:
-        if _should_fire(fail_count, fail_thr):
+        if _should_fire(burn_count, fail_thr):
+            nudge = (
+                f"[Terser] `{label}` failed {burn_count}x with changing errors. "
+                "Pause and inspect the underlying module/assumption before running it again."
+            )
+        elif _should_fire(fail_count, fail_thr):
             nudge = (
                 f"[Terser] `{label}` failed {fail_count}x in a row. "
                 "Stop repeating it—diagnose the root error or switch approach."
@@ -209,12 +291,104 @@ def record_tool_event(
                 f"[Terser] `{label}` ran {same_streak}x identically. "
                 "Verify what changed before running it again."
             )
+        elif _should_fire(heredoc_count, _HEREDOC_REPEAT_AFTER):
+            nudge = (
+                f"[Terser] Inline heredoc script ({heredoc_chars} chars) repeated {heredoc_count}x. "
+                "Use `terser-index` (`run_script`) or a scratch script file instead of re-sending it."
+            )
         if nudge:
             state["pending_nudge"] = nudge
             state["last_nudge_ts"] = now
 
     _save(session_id, state, now, env)
     return nudge
+
+
+def _extract_te_notice_text(result: Any) -> str | None:
+    if not isinstance(result, dict) or not result:
+        return None
+    parts: list[str] = []
+    hso = result.get("hookSpecificOutput")
+    if isinstance(hso, dict):
+        ctx = hso.get("additionalContext")
+        if isinstance(ctx, str) and ctx.strip():
+            parts.append(ctx.strip())
+    sys_msg = result.get("systemMessage")
+    if isinstance(sys_msg, str) and sys_msg.strip():
+        parts.append(sys_msg.strip())
+    steps = result.get("injectSteps")
+    if isinstance(steps, list):
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            for key in ("modelContext", "text", "userMarkdown"):
+                val = st.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+    return "\n\n".join(parts) if parts else None
+
+
+def queue_pending_nudge(
+    session_id: str,
+    nudge: str,
+    *,
+    cfg: dict[str, Any],
+    now: float | None = None,
+    env: dict[str, str] | None = None,
+) -> bool:
+    """Queue a redirect nudge for the next prompt/invocation if not in cooldown."""
+    if not nudge or not cfg.get("loop_guard", True) or cfg.get("shadow"):
+        return False
+    if not session_id or not _SID_RE.match(session_id):
+        return False
+    now = time.time() if now is None else float(now)
+    state = _load(session_id, env)
+    cooldown = float(cfg.get("nudge_cooldown_s", 45))
+    last_nudge_ts = float(state.get("last_nudge_ts") or 0.0)
+    if (now - last_nudge_ts) < cooldown or state.get("pending_nudge"):
+        return False
+    state["pending_nudge"] = nudge
+    state["last_nudge_ts"] = now
+    _save(session_id, state, now, env)
+    return True
+
+
+def record_economizer_turn_event(
+    event_name: str,
+    payload: dict[str, Any],
+    workspace: str,
+    session_id: str,
+    host: str,
+    *,
+    cfg: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """Forward turn/tool lifecycle events to TokenEconomizer's TurnGuard + hookqueue."""
+    cfg = cfg if cfg is not None else {}
+    if not cfg.get("loop_guard", True) or cfg.get("shadow"):
+        return None
+    if str(cfg.get("loop_guard_mode", "hybrid")).lower() == "terser":
+        return None
+    if not session_id or not _SID_RE.match(session_id):
+        return None
+    try:
+        ensure_vendor_paths()
+        from runtime.config import microskills_env
+        from tokeneconomizer.plugin import hook as te_hook  # type: ignore
+
+        e = microskills_env(cfg, dict(os.environ if env is None else env))
+        e.setdefault("TE_REPOMAP", "off")
+        e.setdefault("TE_TOOLPRUNE", "off")
+        ev = dict(payload or {})
+        ev["hook_event_name"] = event_name
+        if workspace and not ev.get("cwd"):
+            ev["cwd"] = workspace
+        if session_id and not ev.get("session_id"):
+            ev["session_id"] = session_id
+        res = te_hook.run(ev, e, host_hint=host)
+        return _extract_te_notice_text(res)
+    except Exception:
+        return None
 
 
 def pop_pending_nudge(

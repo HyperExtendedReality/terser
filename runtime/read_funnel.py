@@ -741,6 +741,69 @@ def _symbol_region_delta(file_path: str, old_text: str, new_text: str) -> str | 
     return out
 
 
+def slice_ref_tag(sha: str, start_line: int | None, end_line: int | None) -> str:
+    """Emit compact §ref:<sha12>:L<start>-<end>§ token for ranged SliceHit dedup."""
+    short = str(sha or "")[:12]
+    if not short:
+        return ""
+    if start_line is None and end_line is None:
+        return f"§ref:{short}§"
+    s = 1 if start_line is None else int(start_line)
+    e = str(int(end_line)) if end_line is not None else "EOF"
+    return f"§ref:{short}:L{s}-{e}§"
+
+
+def simhash64(text: str) -> int:
+    """Deterministic 64-bit SimHash over line/word shingles for near-duplicate detection."""
+    if not text:
+        return 0
+    weights = [0] * 64
+    lines = text.splitlines()
+    tokens = lines if len(lines) >= 8 else text.split()
+    for tok in tokens[:2000]:
+        s = tok.strip()
+        if not s:
+            continue
+        h = int.from_bytes(hashlib.blake2b(s.encode("utf-8", "ignore"), digest_size=8).digest(), "little")
+        for bit in range(64):
+            weights[bit] += 1 if (h >> bit) & 1 else -1
+    out = 0
+    for bit, w in enumerate(weights):
+        if w > 0:
+            out |= 1 << bit
+    return out
+
+
+def simhash_similarity(a: int, b: int) -> float:
+    return 1.0 - (bin((a ^ b) & ((1 << 64) - 1)).count("1") / 64.0)
+
+
+def _simhash_near_dup_diff(old_text: str, new_text: str, basename: str) -> str | None:
+    """Bounded line diff for near-duplicate edits (>0.6 SimHash similarity) exceeding normal T1 caps."""
+    if len(old_text) < 160 or len(new_text) < 160:
+        return None
+    if simhash_similarity(simhash64(old_text), simhash64(new_text)) <= 0.60:
+        return None
+    import difflib
+
+    diff_lines = list(
+        difflib.unified_diff(
+            old_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=f"a/{basename}",
+            tofile=f"b/{basename}",
+            n=2,
+            lineterm="",
+        )
+    )
+    if not diff_lines or len(diff_lines) > 120:
+        return None
+    body = "\n".join(diff_lines)
+    if len(body) >= int(len(new_text) * 0.70):
+        return None
+    return body
+
+
 def check_read(
     session_id: str,
     file_path: str,
@@ -799,8 +862,9 @@ def check_read(
             prev["last_tier"] = "t0"
             _save_store(session_id, store, now, env)
             rng = _format_range(start_line, end_line)
+            ref_tag = f" [{slice_ref_tag(str(prev.get('sha') or ''), start_line, end_line)}]" if (start_line is not None or end_line is not None) else ""
             reason = (
-                f"[Terser] `{basename}` ({rng}) is unchanged since your earlier read. "
+                f"[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} "
                 "Reuse the content already in context, or retry to refresh (e.g. after /compact)."
             )
             record_savings("read_dedup", st.st_size, len(reason), host=host, detail=basename, env=env)
@@ -868,8 +932,9 @@ def check_read(
                 prev["last_tier"] = "t0"
                 _save_store(session_id, store, now, env)
                 rng = _format_range(start_line, end_line)
+                ref_tag = f" [{slice_ref_tag(sha, start_line, end_line)}]" if (start_line is not None or end_line is not None) else ""
                 reason = (
-                    f"[Terser] `{basename}` ({rng}) is unchanged since your earlier read. "
+                    f"[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} "
                     "Reuse the content already in context, or retry to refresh (e.g. after /compact)."
                 )
                 record_savings("read_dedup", len(raw_bytes), len(reason), host=host, detail=basename, env=env)
@@ -952,6 +1017,15 @@ def check_read(
                         f"with current line numbers:\n{regions}\n(Retry read to load the full file.)"
                     )
                     tier = "t1sym"
+            if not reason and start_line is None and end_line is None:
+                near = _simhash_near_dup_diff(old_snapshot, text_snapshot, basename)
+                if near:
+                    sim = simhash_similarity(simhash64(old_snapshot), simhash64(text_snapshot))
+                    reason = (
+                        f"[Terser] `{basename}` near-duplicate delta (sim={sim:.2f}):\n"
+                        f"```diff\n{near}\n```\n(Retry read to load the full file.)"
+                    )
+                    tier = "t1"
             if reason:
                 prev["sha"] = sha
                 prev["mtime_ns"] = st.st_mtime_ns
@@ -1459,9 +1533,14 @@ def check_mcp_refetch(
         if 0.0 <= elapsed <= window and soft_denies < _SOFT_DENY_CAP:
             prev["soft_denies"] = soft_denies + 1
             _save_store(session_id, store, now, env)
+            aid = str(prev.get("archive_id") or "").strip()
+            recover = (
+                f" Retrieve archived output via `expand_sandbox(archive_id={aid!r})` or `terse expand {aid}`."
+                if aid
+                else " Reuse the earlier result, or retry if live state changed."
+            )
             reason = (
-                f"[Terser] Identical read-only MCP call `{display_name}` ran {max(1, int(elapsed))}s ago. "
-                "Reuse the earlier result, or retry if live state changed."
+                f"[Terser] Identical read-only MCP call `{display_name}` ran {max(1, int(elapsed))}s ago.{recover}"
             )
             raw_est = max(len(reason) + 1, int(prev.get("resp_bytes") or 2000))
             record_savings("mcp_dedup", raw_est, len(reason), host=host, detail=display_name, env=env)
@@ -1478,9 +1557,10 @@ def record_mcp_response_size(
     inner_args: Any,
     resp_bytes: int,
     *,
+    archive_id: str | None = None,
     env: dict[str, str] | None = None,
 ) -> None:
-    """Record actual MCP response byte length for accurate mcp_dedup savings telemetry."""
+    """Record actual MCP response byte length (and optional archive ID) for mcp_dedup."""
     if not session_id or not _SID_RE.match(session_id) or not display_name or resp_bytes <= 0:
         return
     try:
@@ -1492,6 +1572,8 @@ def record_mcp_response_size(
     prev = store["mcp"].get(fp)
     if isinstance(prev, dict):
         prev["resp_bytes"] = int(resp_bytes)
+        if archive_id:
+            prev["archive_id"] = str(archive_id)
         _save_store(session_id, store, time.time(), env)
 
 

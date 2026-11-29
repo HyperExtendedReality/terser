@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from runtime import model_catalog
 from runtime.config import state_home
 
 MARKER = "[Terser Verify]"
@@ -33,13 +34,20 @@ CONTRACT = (
     "If you can't confirm something, say so; don't guess. If the task needs design judgment, edits, "
     "or reasoning over many files, reply with `ESCALATE: <reason>` on the first line and stop."
 )
+AUTO_SPAWN_HINT_AG = (
+    "[Terser Auto-Subagent] Broad or multi-area lookup detected. Delegate independent read-only exploration slices "
+    "in parallel using built-in `invoke_subagent` (`TypeName=\"research\"`); to keep standard quota usage without "
+    "`--agent`, rely on rules (`AGENTS.md` / `GEMINI.md`) or skills rather than custom plugin agents. Require concise `path:line` summaries."
+)
 
-CHEAP_MODELS = {"claude": "haiku", "antigravity": "flash"}
-AGY_SUBAGENT_MODELS = ("flash_lite", "flash", "pro")
+CHEAP_MODELS = {"claude": "haiku", "antigravity": model_catalog.AG_DEFAULT_SUBAGENT_MODEL}
+DEFAULT_EFFORTS = {"claude": "low", "antigravity": model_catalog.AG_DEFAULT_SUBAGENT_EFFORT}
+AGY_SUBAGENT_TIERS = ("flash_lite", "flash", "pro")
+AGY_SUBAGENT_MODELS = tuple(entry["id"] for entry in model_catalog.AG_SUBAGENT_CATALOG)
 CLAUDE_SUBAGENT_MODELS = ("haiku", "sonnet", "opus", "fable")
 # Reasoning effort levels a routed subagent may be pinned to ("" = inherit).
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-AGY_EFFORT_LEVELS = ("low", "medium", "high", "max")
+AGY_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 _EFFORT_GUIDANCE = {
     "low": "Effort=low: do a fast, single-pass targeted lookup and return concise cited facts.",
     "medium": "Effort=medium: cross-check definitions and callers across relevant files before answering.",
@@ -71,6 +79,20 @@ _HEDGE_RE = re.compile(
     r"i(?:'m| am) not (?:sure|certain)|i (?:assume|guess)d?)\b"
 )
 _ESCALATE_RE = re.compile(r"(?im)^\s*\**ESCALATE\**\s*:")
+_SPAWN_MACHINE_RE = re.compile(
+    r"(?i)^\s*\[plan review\]|<task-notification>|<system-reminder>|\[SYSTEM NOTIFICATION"
+)
+_SPAWN_BROAD_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:across|throughout)\s+(?:the\s+)?(?:codebase|repo|repository|project|workspace|modules?|files?)\b"
+    r"|\b(?:entire|whole)\s+(?:repo|repository|codebase|project)\b"
+    r"|\ball\s+(?:files|modules|callers|usages|references|endpoints|handlers|tests)\b"
+    r"|\bevery\s+(?:place|caller|reference|usage|file|module|occurrence)\b"
+    r"|\b(?:audit|survey|inventory|map\s+out|architecture\s+overview|multi-?file|in\s+parallel)\b"
+    r"|\bcompare\b.{0,40}\b(?:modules?|files?|implementations?|approaches?|backends?)\b"
+    r"|\binvestigate\b.{0,40}\bacross\b"
+    r")"
+)
 
 _BACKOFF_DAYS = 7
 _BACKOFF_MIN_RUNS = 8
@@ -145,9 +167,38 @@ def should_route(prompt: str, sub_type: str, requested_model: str, env: dict[str
     return True, "low-complexity lookup"
 
 
+def effort_note(effort: str) -> str:
+    """Return effort guidance text for a configured effort level, or empty string."""
+    return _EFFORT_GUIDANCE.get((effort or "").strip().lower(), "")
+
+
+def ag_invoke_subagent_model(configured_model: str, *, parent_model: str = "") -> str:
+    """Resolve the valid `invoke_subagent.Model` enum ('inherit'|'flash_lite'|'flash'|'pro')."""
+    if parent_model and configured_model:
+        norm_cfg, _ = model_catalog.normalize_ag_model(configured_model)
+        cfg_key = model_catalog.model_key(norm_cfg or configured_model)
+        if cfg_key and model_catalog.model_key(parent_model) == cfg_key:
+            return "inherit"
+    return model_catalog.ag_invoke_tier(configured_model)
+
+
+def should_suggest_spawn(prompt: str, *, orchestrator_phase: str = "") -> tuple[bool, str]:
+    """Return `(suggest, reason)` for hinting parallel built-in `research` subagents."""
+    text = (prompt or "").strip()
+    if len(text) < 40 or text.startswith("/"):
+        return False, "too short or slash command"
+    if _SPAWN_MACHINE_RE.search(text):
+        return False, "machine/system prompt"
+    if (orchestrator_phase or "").strip().lower() == "execute":
+        return False, "orchestrator execute phase"
+    m = _SPAWN_BROAD_RE.search(text)
+    if not m:
+        return False, "no broad multi-area signal"
+    return True, f"broad lookup ({m.group(0)})"
+
+
 def routed_prompt(prompt: str, *, effort: str = "") -> str:
-    eff = (effort or "").strip().lower()
-    extra = _EFFORT_GUIDANCE.get(eff, "")
+    extra = effort_note(effort)
     block = f"{CONTRACT} {extra}".strip() if extra else CONTRACT
     return f"{prompt.rstrip()}\n\n{block}"
 
@@ -281,17 +332,23 @@ def check_routed_result(tool_input: dict[str, Any], tool_resp: Any, cwd: str, en
 __all__ = [
     "AGY_EFFORT_LEVELS",
     "AGY_SUBAGENT_MODELS",
+    "AGY_SUBAGENT_TIERS",
+    "AUTO_SPAWN_HINT_AG",
     "CHEAP_MODELS",
     "CLAUDE_SUBAGENT_MODELS",
     "CONTRACT",
+    "DEFAULT_EFFORTS",
     "EFFORT_LEVELS",
     "MARKER",
+    "ag_invoke_subagent_model",
     "check_routed_result",
+    "effort_note",
     "parent_note",
     "record_routed",
     "response_text",
     "routed_prompt",
     "should_route",
+    "should_suggest_spawn",
     "stats",
     "verify",
     "verify_reply_text",

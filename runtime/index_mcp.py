@@ -17,10 +17,12 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -121,6 +123,7 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     "get_symbol_coverage": {"args": '{"repo": "<name>", "path": "lcov.info", "symbol": "<id>"}', "desc": "Intersect a symbol with line coverage from LCOV or Cobertura"},
     "find_structural_matches": {"args": '{"repo": "<name>", "kind": "call", "name": "<callee>", "language": "<optional parser name>"}', "desc": "Find structural nodes using Python AST or installed tree-sitter grammars"},
     "find_cross_repo_references": {"args": '{"repo": "<name>", "symbol": "<id>", "repos": ["<other>"]}', "desc": "Find references to the same global SCIP identity in other indexed repositories"},
+    "winnow_symbols": {"args": '{"repo": "<name>", "query": "<terms>", "is_test": false, "limit": 20}', "desc": "Multi-axis ranked symbols (text match, fan-in, churn, fan-out, test filter)"},
 }
 
 _CODE_MODE_ACTIONS = frozenset({
@@ -131,7 +134,7 @@ _ANALYSIS_ACTIONS = frozenset({
     "find_implementations", "find_similar_symbols", "get_symbol_diff", "get_pr_risk_profile",
     "get_layer_violations", "list_workspaces", "import_scip", "preview_rename", "get_framework_routes",
     "get_code_graph", "get_test_impact", "get_symbol_coverage",
-    "find_structural_matches", "find_cross_repo_references",
+    "find_structural_matches", "find_cross_repo_references", "winnow_symbols",
 })
 
 
@@ -422,6 +425,22 @@ _TS_PARSERS: dict[str, Any] = {}
 _TS_DISABLED = object()
 
 
+class ParseBudget:
+    """Dual-clock parse budget: C timeout_micros + Python thread_time cooperative checkpoints."""
+
+    def __init__(self, max_thread_s: float = 1.5, timeout_micros: int = 2_000_000) -> None:
+        self.max_thread_s = max_thread_s
+        self.timeout_micros = timeout_micros
+        self.start_thread = time.thread_time()
+        self.steps = 0
+
+    def checkpoint(self) -> bool:
+        self.steps += 1
+        if self.steps % 64 == 0:
+            return (time.thread_time() - self.start_thread) <= self.max_thread_s
+        return True
+
+
 def _ts_parser(lang: str) -> Any:
     cached = _TS_PARSERS.get(lang)
     if cached is not None:
@@ -432,6 +451,11 @@ def _ts_parser(lang: str) -> Any:
             from tree_sitter_language_pack import get_parser  # type: ignore[import-not-found]
 
             parser = get_parser(lang)
+            if hasattr(parser, "timeout_micros"):
+                try:
+                    parser.timeout_micros = 2_000_000
+                except Exception:
+                    pass
         except Exception:
             parser = _TS_DISABLED
     _TS_PARSERS[lang] = parser
@@ -476,7 +500,10 @@ def _extract_treesitter_symbols(rel_path: str, text: str) -> list[dict[str, Any]
         lines = text.splitlines()
         syms: list[dict[str, Any]] = []
         stack: list[tuple[Any, str]] = [(tree.root_node, "")]
+        budget_clock = ParseBudget()
         while stack:
+            if not budget_clock.checkpoint():
+                break
             node, prefix = stack.pop()
             for child in reversed(node.named_children):
                 kind = _TS_KINDS.get(child.type)
@@ -1556,6 +1583,8 @@ def reindex_files(repo: str, paths: list[str], *, env: dict[str, str] | None = N
         return set()
     meta.update(file_count=file_count, symbol_count=symbol_count, indexed_at=round(time.time(), 1))
     atomic_write_json(metadata_path, meta)
+    for rel in indexed:
+        _invalidate_symbol_dedup(repo, rel)
     return {relative[rel] for rel in indexed}
 
 
@@ -1660,6 +1689,137 @@ def _source_snapshot(rel: str, raw: bytes) -> tuple[list[str], list[dict[str, An
     return text.splitlines(), symbols, imports
 
 
+_SESSION_SYMBOL_DEDUP: dict[tuple[str, str, str], tuple[str, str, int]] = {}
+_SESSION_CALL_SEQ = 0
+_REFRESH_COOLDOWN: dict[str, tuple[float, str]] = {}
+_WRR_WEIGHTS = {"identity": 2.0, "lexical": 1.0, "similarity": 0.8, "structural": 0.4}
+_WRR_K = 60.0
+_SHAPE_QUAL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*|\.[A-Za-z_][A-Za-z0-9_]*)+)\b")
+_SHAPE_CAMEL_RE = re.compile(r"\b([a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)\b")
+_SHAPE_SNAKE_RE = re.compile(r"\b([a-zA-Z0-9]+_[a-zA-Z0-9_]+)\b")
+_EXT_SUFFIX_RE = re.compile(r"\.(?:py|ts|tsx|js|jsx|rs|go|java|cpp|c|h|md|json|toml|yaml|yml)$", re.I)
+
+
+def _invalidate_symbol_dedup(repo_slug: str, rel_file: str | None = None) -> None:
+    if not repo_slug:
+        return
+    if rel_file is None:
+        for k in [k for k in _SESSION_SYMBOL_DEDUP if k[1] == repo_slug]:
+            _SESSION_SYMBOL_DEDUP.pop(k, None)
+        return
+    norm = rel_file.replace("\\", "/")
+    for k, v in list(_SESSION_SYMBOL_DEDUP.items()):
+        if k[1] == repo_slug and v[1].replace("\\", "/") == norm:
+            _SESSION_SYMBOL_DEDUP.pop(k, None)
+
+
+def detect_query_shape(query: str) -> dict[str, Any]:
+    """Extract up to 3 source-shaped tokens (qualified, camelCase, snake_case) for exact pinning."""
+    q = str(query or "")
+    qualified = [m for m in _SHAPE_QUAL_RE.findall(q) if not _EXT_SUFFIX_RE.search(m)]
+    camel = _SHAPE_CAMEL_RE.findall(q)
+    snake = _SHAPE_SNAKE_RE.findall(q)
+    tokens = list(dict.fromkeys([*qualified, *camel, *snake]))[:3]
+    return {"tokens": tokens, "has_shape": bool(tokens)}
+
+
+def fused_score_ceiling(active_channels: tuple[str, ...] = ("identity", "lexical", "similarity", "structural")) -> float:
+    return sum(_WRR_WEIGHTS[c] / (_WRR_K + 1.0) for c in active_channels if c in _WRR_WEIGHTS)
+
+
+def wrr_fuse_channels(channels: dict[str, list[str]]) -> dict[str, float]:
+    """Weighted Reciprocal Rank fusion across identity/lexical/similarity/structural lists."""
+    scores: dict[str, float] = {}
+    for ch, ranked_ids in channels.items():
+        w = _WRR_WEIGHTS.get(ch, 1.0)
+        for rank, sid in enumerate(ranked_ids, 1):
+            scores[sid] = scores.get(sid, 0.0) + w / (_WRR_K + rank)
+    return scores
+
+
+def calibrated_confidence(
+    top_scores: list[float],
+    *,
+    ceiling: float | None = None,
+    identity_hit: bool = False,
+    stale: bool = False,
+) -> float:
+    """Calibrated [0, 1] confidence from score gap, strength, identity hit, and freshness."""
+    if not top_scores or top_scores[0] <= 0:
+        return 0.0
+    top1 = float(top_scores[0])
+    top2 = float(top_scores[1]) if len(top_scores) > 1 else 0.0
+    gap = max(0.0, (top1 - top2) / max(1e-9, top1))
+    ceil = ceiling if ceiling and ceiling > 0 else max(top1, fused_score_ceiling(("identity", "lexical")))
+    strength = 1.0 - math.exp(-3.0 * top1 / ceil)
+    score = 0.50 * strength + 0.30 * gap + (0.20 if identity_hit else 0.0) - (0.15 if stale else 0.0)
+    return round(max(0.0, min(1.0, score)), 3)
+
+
+def compute_verdict(
+    matches: list[Any],
+    *,
+    confidence: float = 1.0,
+    truncated: bool = False,
+    size_withheld: int = 0,
+    stale: bool = False,
+) -> dict[str, Any]:
+    """Honesty verdict contract: refuses `absent` when index is truncated or has size-withheld files."""
+    if not matches:
+        if truncated or size_withheld > 0:
+            v = "degraded"
+        else:
+            v = "absent"
+    elif truncated or size_withheld > 0 or stale:
+        v = "degraded" if confidence < 0.45 else "ok"
+    elif confidence < 0.35:
+        v = "low_confidence"
+    else:
+        v = "ok"
+    return {
+        "verdict": v,
+        "confidence": confidence,
+        "truncated": bool(truncated),
+        "size_withheld": int(size_withheld),
+    }
+
+
+def refresh_on_read(slug: str, meta: dict[str, Any], *, env: dict[str, str] | None = None) -> str:
+    """Bounded refresh-on-read: 30s cooldown, 2.0s wall budget, <=50 dirty files inline."""
+    now = time.time()
+    prev = _REFRESH_COOLDOWN.get(slug)
+    if prev and (now - prev[0]) < 30.0:
+        return prev[1]
+    root = Path(str(meta.get("source_root") or ""))
+    if not root.is_dir() or not (root / ".git").exists():
+        _REFRESH_COOLDOWN[slug] = (now, "undetermined")
+        return "undetermined"
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=1.5, check=False,
+        )
+        if proc.returncode != 0:
+            _REFRESH_COOLDOWN[slug] = (now, "undetermined")
+            return "undetermined"
+        dirty: list[str] = []
+        for rec in proc.stdout.decode("utf-8", errors="replace").split("\0"):
+            if len(rec) > 3:
+                dirty.append(str(root / rec[3:]))
+        if not dirty:
+            _REFRESH_COOLDOWN[slug] = (now, "fresh")
+            return "fresh"
+        if len(dirty) > 50:
+            _REFRESH_COOLDOWN[slug] = (now, "too_many_files")
+            return "too_many_files"
+        reindex_files(slug, dirty, env=env)
+        _REFRESH_COOLDOWN[slug] = (now, "refreshed")
+        return "refreshed"
+    except Exception:
+        _REFRESH_COOLDOWN[slug] = (now, "undetermined")
+        return "undetermined"
+
+
 def _read_symbol_code(
     repo_doc: dict[str, Any],
     sym: dict[str, Any],
@@ -1669,6 +1829,9 @@ def _read_symbol_code(
     env: dict[str, str] | None = None,
     snapshots: dict[Path, bytes] | None = None,
     if_revision: str | None = None,
+    session_id: str = "",
+    max_lines: int | None = None,
+    raw_mode: bool = False,
 ) -> dict[str, Any]:
     root = Path(str(repo_doc.get("source_root") or ""))
     rel = str(sym.get("file") or "")
@@ -1725,27 +1888,57 @@ def _read_symbol_code(
     payload = {"id": current["id"], "file": rel, "start_line": s, "end_line": e, "_revision": digest}
     if if_revision == digest:
         return {**payload, "unchanged": True}
-    return {**payload, "source": "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s, e + 1))}
+
+    global _SESSION_CALL_SEQ
+    if session_id and not raw_mode and start_line is None and end_line is None:
+        dedup_key = (session_id, slug, current["id"])
+        prev_dedup = _SESSION_SYMBOL_DEDUP.get(dedup_key)
+        if prev_dedup and prev_dedup[0] == digest[:16] and prev_dedup[1] == rel:
+            return {
+                **payload,
+                "deduped": True,
+                "source": f"# [already in context: {current['id']} ({rel} L{s}-L{e}) @ {digest[:8]}]",
+            }
+        _SESSION_CALL_SEQ += 1
+        _SESSION_SYMBOL_DEDUP[dedup_key] = (digest[:16], rel, _SESSION_CALL_SEQ)
+
+    source_lines = [f"{ln}: {lines[ln - 1]}" for ln in range(s, e + 1)]
+    if not raw_mode and max_lines and len(source_lines) > max_lines:
+        from runtime import entropy_prune
+
+        lang = _TS_LANG_BY_EXT.get(fp.suffix.lower(), "")
+        body_only = "\n".join(lines[s - 1 : e])
+        pruned_body = entropy_prune.salience_truncate(body_only, lang, max_lines)
+        return {**payload, "pruned": True, "source": pruned_body}
+    return {**payload, "source": "\n".join(source_lines)}
 
 
 def _assemble_sources(
     repo_doc: dict[str, Any], matches: list[dict[str, Any]], budget: int,
-    *, env: dict[str, str] | None = None,
+    *, env: dict[str, str] | None = None, session_id: str = "", raw_mode: bool = False,
 ) -> dict[str, Any]:
     snapshots: dict[Path, bytes] = {}
     chunks: list[dict[str, Any]] = []
     used = 0
     deferred: list[dict[str, Any]] = []
     budget = max(1, min(16_000, budget))
+    per_sym_max_lines = max(25, budget // max(1, len(matches) * 6)) if not raw_mode else None
     for symbol in matches:
-        code = _read_symbol_code(repo_doc, symbol, snapshots=snapshots, env=env)
+        code = _read_symbol_code(
+            repo_doc, symbol, snapshots=snapshots, env=env,
+            session_id=session_id, max_lines=per_sym_max_lines, raw_mode=raw_mode,
+        )
         tokens = max(1, len(str(code.get("source") or "")) // 4)
         if used + tokens > budget:
             deferred.append({k: code.get(k) for k in ("id", "file", "start_line", "end_line")})
             continue
         chunks.append(code)
         used += tokens
-    return {"repo": repo_doc["repo"], "approx_tokens": used, "symbols": chunks, "deferred": deferred}
+    from runtime import task_router
+
+    res = {"repo": repo_doc["repo"], "approx_tokens": used, "symbols": chunks, "deferred": deferred}
+    res["offloadable"] = task_router.classify_offloadable(res)
+    return res
 
 
 def _task_search_terms(task: str) -> list[str]:
@@ -2771,17 +2964,45 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
             if db_syms is not None:
                 return {"file": fp, "symbols": db_syms}
         if action == "search_symbols":
-            q = str(args.get("query") or "").strip().lower()
+            q_raw = str(args.get("query") or "").strip()
+            q = q_raw.lower()
             terms = [t for t in re.split(r"\s+", q) if t]
             limit = int(args.get("limit") or 20)
+            fresh_state = refresh_on_read(r_slug, r_meta, env=env) if args.get("refresh") else "cached"
             db_matches = _db_query_search_symbols(r_slug, terms, limit, scope=str(args.get("path") or ""), env=env)
             if db_matches is not None:
-                return {"repo": r_slug, "matches": db_matches}
+                shape = detect_query_shape(q_raw)
+                id_hits: list[str] = []
+                lex_hits: list[str] = [str(m.get("id")) for m in db_matches]
+                if shape["has_shape"]:
+                    shape_low = {t.lower() for t in shape["tokens"]}
+                    for m in db_matches:
+                        if str(m.get("name") or "").lower() in shape_low or str(m.get("qualified_name") or "").lower() in shape_low:
+                            id_hits.append(str(m.get("id")))
+                fused = wrr_fuse_channels({"identity": id_hits, "lexical": lex_hits})
+                by_id = {str(m.get("id")): m for m in db_matches}
+                ordered = [by_id[sid] for sid in sorted(by_id, key=lambda sid: -fused.get(sid, 0.0))]
+                top_scores = sorted((fused.get(str(m.get("id")), 0.0) for m in ordered), reverse=True)
+                conf = calibrated_confidence(top_scores, identity_hit=bool(id_hits), stale=(fresh_state == "too_many_files"))
+                verdict = compute_verdict(
+                    ordered,
+                    confidence=conf,
+                    truncated=bool(r_meta.get("truncated")),
+                    size_withheld=int(r_meta.get("size_withheld") or 0),
+                    stale=(fresh_state == "too_many_files"),
+                )
+                return {"repo": r_slug, "matches": ordered, "_meta": {**verdict, "freshness": fresh_state}}
         if action == "get_symbol_source":
             sid = str(args.get("symbol_id") or "")
             db_sym = _db_query_symbol_by_id(r_slug, sid, env=env)
             if db_sym is not None:
-                return _read_symbol_code(r_meta, db_sym, **source_range, env=env)
+                return _read_symbol_code(
+                    r_meta, db_sym, **source_range,
+                    session_id=str(args.get("session_id") or ""),
+                    max_lines=int(args["max_lines"]) if args.get("max_lines") else None,
+                    raw_mode=bool(args.get("raw")),
+                    env=env,
+                )
             if _db_path(r_slug, env).is_file():
                 return {"error": f"Symbol `{sid}` not found in `{r_slug}`."}
         if action == "get_symbols":
@@ -2804,7 +3025,11 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
             budget = int(args.get("token_budget") or 4000)
             db_matches = _db_query_search_symbols(r_slug, terms, 12, env=env)
             if db_matches is not None:
-                return _assemble_sources(r_meta, db_matches, budget, env=env)
+                return _assemble_sources(
+                    r_meta, db_matches, budget, env=env,
+                    session_id=str(args.get("session_id") or ""),
+                    raw_mode=bool(args.get("raw")),
+                )
         if action == "get_blast_radius":
             sym_name = str(args.get("symbol") or args.get("query") or "").strip()
             if not sym_name:
@@ -3036,7 +3261,7 @@ _HUD_CONFIG_BOOL_KEYS = frozenset({
     "enabled", "shadow", "read_cache", "delta_diff", "outline_first", "form_repair",
     "bash_compress", "cmd_delta", "fts_sandbox", "loop_guard", "mcp_refetch_guard",
     "repo_map", "index_auto_reindex",
-    "subagent_model_routing", "subagent_verify",
+    "subagent_model_routing", "subagent_auto_spawn", "subagent_verify",
 })
 _HUD_CONFIG_STR_KEYS = frozenset({
     "subagent_cheap_model",
@@ -3110,8 +3335,23 @@ def _mcp_apps_enabled() -> bool:
     return client == "antigravity" or flag in ("1", "true", "yes")
 
 
+_CLIENT_COMPAT: dict[str, Any] = {}
+_SCHEMA_COMPAT_MINIMAL = False
+
+
 def _active_mcp_tools() -> list[dict[str, Any]]:
-    return [*_MCP_TOOLS, *_ANTIGRAVITY_APP_TOOLS] if _mcp_apps_enabled() else list(_MCP_TOOLS)
+    tools = [*_MCP_TOOLS, *_ANTIGRAVITY_APP_TOOLS] if _mcp_apps_enabled() else list(_MCP_TOOLS)
+    minimal = _SCHEMA_COMPAT_MINIMAL or bool(_CLIENT_COMPAT.get("minimal_schema")) or (
+        str(os.environ.get("TERSER_SCHEMA_COMPAT") or "").strip().lower() == "minimal"
+    )
+    if not minimal:
+        return tools
+    from runtime import host_compat
+
+    return [
+        {**t, "inputSchema": host_compat.strip_schema_for_minimal_compat(t.get("inputSchema", {}))}
+        for t in tools
+    ]
 
 
 def _read_hud_app_html() -> str:
@@ -3170,16 +3410,28 @@ def _handle_hud_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 if not isinstance(v, str):
                     raise ValueError(f"{k} must be a string")
                 sv_val = v.strip()[:64]
-                allowed = {
-                    "subagent_cheap_model": (*subagent_verify.CLAUDE_SUBAGENT_MODELS, "flash", "flash_lite", "pro"),
-                    "subagent_cheap_model_antigravity": ("flash_lite", "flash", "pro"),
-                    "subagent_cheap_effort_antigravity": ("", "low", "medium", "high", "max"),
-                    "subagent_cheap_effort": ("", "low", "medium", "high", "xhigh", "max"),
-                    "toolprune": ("propose", "auto", "off"),
-                    "code_discipline": ("minimal", "off"),
-                }.get(k)
-                if allowed is not None and sv_val not in allowed:
-                    raise ValueError(f"{k} must be one of {allowed}")
+                if k == "subagent_cheap_model_antigravity":
+                    from runtime import model_catalog as _mc
+
+                    norm_id, parsed_eff = _mc.normalize_ag_model(sv_val)
+                    valid_ids = {m["id"] for m in _mc.ag_subagent_models()}
+                    if norm_id and norm_id in valid_ids:
+                        sv_val = norm_id
+                    elif sv_val not in valid_ids:
+                        raise ValueError(f"{k} must be one of {tuple(sorted(valid_ids))}")
+                    if parsed_eff and "subagent_cheap_effort_antigravity" not in updates:
+                        cfg["subagent_cheap_effort_antigravity"] = parsed_eff
+                        changed["subagent_cheap_effort_antigravity"] = parsed_eff
+                else:
+                    allowed = {
+                        "subagent_cheap_model": (*subagent_verify.CLAUDE_SUBAGENT_MODELS, "flash", "flash_lite", "pro"),
+                        "subagent_cheap_effort_antigravity": ("", *subagent_verify.AGY_EFFORT_LEVELS),
+                        "subagent_cheap_effort": ("", *subagent_verify.EFFORT_LEVELS),
+                        "toolprune": ("propose", "auto", "off"),
+                        "code_discipline": ("minimal", "off"),
+                    }.get(k)
+                    if allowed is not None and sv_val not in allowed:
+                        raise ValueError(f"{k} must be one of {allowed}")
                 cfg[k] = sv_val
                 changed[k] = sv_val
             elif k in _HUD_CONFIG_FLOAT_KEYS:
@@ -3250,10 +3502,17 @@ def _compact_source_batch(symbols: list[dict[str, Any]]) -> list[str]:
     return blocks
 
 
-def format_mcp_response(action: str, payload: dict[str, Any], *, revision: bool = False) -> str:
+def format_mcp_response(action: str, payload: dict[str, Any], *, revision: bool = False, fmt: str = "auto") -> str:
     """Serialize MCP tool responses into compact, lossless text (~40-60% fewer tokens than indented JSON)."""
     if not isinstance(payload, dict) or "error" in payload:
         return json.dumps(payload, separators=(",", ":"))
+    mode = (fmt or "auto").strip().lower()
+    if mode == "json":
+        return json.dumps(payload, separators=(",", ":"))
+    if mode in ("munch", "gcx1"):
+        from runtime import wire_format
+
+        return wire_format.encode_wire(action, payload, fmt=mode)
 
     graph_text = format_graph_response(action, payload)
     if graph_text is not None:
@@ -3273,9 +3532,14 @@ def format_mcp_response(action: str, payload: dict[str, Any], *, revision: bool 
 
     if action == "search_symbols" and isinstance(payload.get("matches"), list):
         matches = payload["matches"]
+        meta = payload.get("_meta") if isinstance(payload.get("_meta"), dict) else {}
+        verdict = str(meta.get("verdict") or "")
+        warn = ""
+        if verdict in ("degraded", "low_confidence") or meta.get("truncated") or meta.get("size_withheld"):
+            warn = f" [verdict={verdict or 'degraded'}, conf={meta.get('confidence', 0)}]"
         if not matches:
-            return f"repo={payload.get('repo','')} matches=0"
-        lines = [f"repo={payload.get('repo','')} ({len(matches)} matches):"]
+            return f"repo={payload.get('repo','')} matches=0{warn}"
+        lines = [f"repo={payload.get('repo','')} ({len(matches)} matches{warn}):"]
         for s in matches:
             doc = f" # {s['doc']}" if s.get("doc") else ""
             lines.append(f"{s.get('id')} | L{s.get('start_line')}-{s.get('end_line')} | {s.get('signature','')}{doc}")
@@ -3401,7 +3665,9 @@ def format_mcp_response(action: str, payload: dict[str, Any], *, revision: bool 
             parts.append(f"--- stderr ---\n{payload['stderr']}")
         return "\n".join(parts)
 
-    return json.dumps(payload, separators=(",", ":"))
+    from runtime import wire_format
+
+    return wire_format.encode_wire(action, payload, fmt="auto")
 
 
 def _coerce_arg(value: Any, kind: str) -> Any:
@@ -3589,6 +3855,10 @@ def _handle_request(req: Any) -> dict[str, Any] | None:
         return _rpc_error(req_id, -32602, "params must be an object")
 
     if method == "initialize":
+        from runtime import host_compat
+
+        _CLIENT_COMPAT.clear()
+        _CLIENT_COMPAT.update(host_compat.detect_client_compat(params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else None))
         requested = params.get("protocolVersion")
         caps: dict[str, Any] = {"tools": {}}
         if _mcp_apps_enabled():
@@ -3639,6 +3909,11 @@ def _handle_request(req: Any) -> dict[str, Any] | None:
         tool = next((entry for entry in _active_mcp_tools() if entry["name"] == name), None)
         if tool is None or not isinstance(arguments, dict):
             return _rpc_error(req_id, -32602, "Expected a known tool name and an arguments object")
+        from runtime import host_compat
+
+        corrupt_msg = host_compat.detect_corrupted_mcp_args(str(name), arguments)
+        if corrupt_msg:
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": corrupt_msg}], "isError": True}}
         schema = tool["inputSchema"]
         types = {"string": str, "integer": int, "object": dict, "boolean": bool}
         for key in schema.get("required", []):
@@ -3658,9 +3933,10 @@ def _handle_request(req: Any) -> dict[str, Any] | None:
         else:
             try:
                 action, payload = _handle_tool_call(name, arguments)
-                inner = arguments.get("args") if name == "order" else None
+                inner = arguments.get("args") if name == "order" else arguments
                 use_revision = isinstance(inner, dict) and inner.get("reuse_visible_result") is True
-                message = format_mcp_response(action, payload, revision=use_revision)
+                wire_fmt = str(inner.get("format") or "auto") if isinstance(inner, dict) else "auto"
+                message = format_mcp_response(action, payload, revision=use_revision, fmt=wire_fmt)
             except ValueError as exc:
                 return _rpc_error(req_id, -32602, str(exc))
             result = {"content": [{"type": "text", "text": message}]}
@@ -3699,7 +3975,11 @@ def _serve_stdio() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _SCHEMA_COMPAT_MINIMAL
     args = list(sys.argv[1:] if argv is None else argv)
+    if "--schema-compat=minimal" in args:
+        _SCHEMA_COMPAT_MINIMAL = True
+        args = [a for a in args if a != "--schema-compat=minimal"]
     if len(args) == 3 and args[0] == "index-dirty":
         from runtime.tool_diagnostics import record_failure
 

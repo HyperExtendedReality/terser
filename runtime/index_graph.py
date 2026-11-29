@@ -207,6 +207,66 @@ def _walk(
     return hits, routes, False
 
 
+_REACH_EPOCH = 0
+
+
+def precompute_reachability(
+    edges: set[Edge],
+    seeds: list[str] | None = None,
+) -> dict[str, Any]:
+    """Precompute depth-1/2/3 incoming reachability sets with atomic epoch publication."""
+    global _REACH_EPOCH
+    incoming: defaultdict[str, set[str]] = defaultdict(set)
+    all_nodes: set[str] = set()
+    for e in edges:
+        incoming[e.target].add(e.source)
+        all_nodes.add(e.source)
+        all_nodes.add(e.target)
+    targets = list(seeds) if seeds is not None else sorted(all_nodes)
+    d1: dict[str, list[str]] = {}
+    d2: dict[str, list[str]] = {}
+    d3: dict[str, list[str]] = {}
+    for node in targets:
+        s1 = incoming.get(node, set())
+        s2: set[str] = set()
+        for p1 in s1:
+            s2.update(incoming.get(p1, set()))
+        s2 -= s1 | {node}
+        s3: set[str] = set()
+        for p2 in s2:
+            s3.update(incoming.get(p2, set()))
+        s3 -= s1 | s2 | {node}
+        d1[node] = sorted(s1)
+        d2[node] = sorted(s2)
+        d3[node] = sorted(s3)
+    _REACH_EPOCH += 1
+    return {
+        "reach_epoch": _REACH_EPOCH,
+        "reach_complete": True,
+        "d1": d1,
+        "d2": d2,
+        "d3": d3,
+    }
+
+
+def fast_blast_radius(reach_index: dict[str, Any], seed_ids: list[str]) -> dict[str, Any]:
+    """O(seeds) blast-radius lookup against a precomputed depth-3 reachability index."""
+    if not reach_index.get("reach_complete"):
+        return {"reach_complete": False, "impacted": []}
+    seen: dict[str, int] = {}
+    for seed in seed_ids:
+        for depth, key in ((1, "d1"), (2, "d2"), (3, "d3")):
+            for caller in (reach_index.get(key) or {}).get(seed, ()):
+                if caller not in seen or depth < seen[caller]:
+                    seen[caller] = depth
+    ranked = [{"node": n, "depth": d} for n, d in sorted(seen.items(), key=lambda kv: (kv[1], kv[0]))]
+    return {
+        "reach_epoch": reach_index.get("reach_epoch", 0),
+        "reach_complete": True,
+        "impacted": ranked,
+    }
+
+
 def get_code_graph(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     seeds, error = _selector(ctx, args, scip=True)
     if error:

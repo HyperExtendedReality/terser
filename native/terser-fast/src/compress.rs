@@ -22,11 +22,16 @@ pub fn strip_ansi_and_progress(text: &str) -> String {
             match bytes[i + 1] {
                 b'[' => {
                     // CSI sequence: ESC [ [0-?]* [ -/]* [@-~]
-                    i += 2;
+                    let seq_start = i + 2;
+                    i = seq_start;
                     while i < n && !(0x40..=0x7e).contains(&bytes[i]) {
                         i += 1;
                     }
                     if i < n {
+                        let param = &bytes[seq_start..i];
+                        if bytes[i] == b'K' && (param.is_empty() || param == b"0" || param == b"2") {
+                            out.push('\r');
+                        }
                         i += 1;
                     }
                     continue;
@@ -700,6 +705,61 @@ pub fn compress_output_with_ws(text: &str, command: &str, workspace: Option<&str
 
 /// Size above which even an explicitly scoped read gets the error-pinned window.
 pub const SCOPED_READ_MAX: usize = 40_000;
+/// Host-aware inline UTF-8 ceilings matching Python `output_compressor.HOST_INLINE_MAX_BYTES`.
+pub const HOST_INLINE_MAX_BYTES_AG: usize = 8_800;
+pub const HOST_INLINE_MAX_BYTES_CLAUDE: usize = 40_000;
+
+#[allow(dead_code)]
+pub fn host_inline_max_bytes(host: &str) -> Option<usize> {
+    if host.eq_ignore_ascii_case("antigravity") {
+        Some(HOST_INLINE_MAX_BYTES_AG)
+    } else if host.eq_ignore_ascii_case("claude") {
+        Some(HOST_INLINE_MAX_BYTES_CLAUDE)
+    } else {
+        None
+    }
+}
+
+/// Truncate `text` to `max_bytes` UTF-8 bytes using a newline-aligned 38% head / 62% tail split.
+pub fn truncate_head_tail_utf8(text: &str, max_bytes: usize, notice: &str) -> String {
+    if text.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let avail = max_bytes.saturating_sub(notice.len()).max(32);
+    let mut head_end = (avail * 38) / 100;
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut head = &text[..head_end];
+    if let Some(pos) = head.rfind('\n') {
+        if pos > head.len() / 2 {
+            head = &head[..pos];
+        }
+    }
+    let tail_budget = avail.saturating_sub(head_end);
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let mut tail = &text[tail_start..];
+    if let Some(pos) = tail.find('\n') {
+        if pos < tail.len() / 2 {
+            tail = &tail[pos + 1..];
+        }
+    }
+    let mut out = format!("{}{}{}", head.trim_end(), notice, tail.trim_start());
+    if out.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
 
 /// True when the command already selects a line range (`sed -n A,Bp`, `head -n N`,
 /// `tail -n N`, `awk 'NR..'`, PowerShell `-TotalCount`/`-Tail`/`Select-Object -First`).
@@ -1185,5 +1245,19 @@ mod tests {
             rows.len()
         );
         assert_eq!(value["errors"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn line_erase_csi_and_head_tail_utf8() {
+        let spin = "old spinner\x1b[2Knew progress";
+        assert_eq!(strip_ansi_and_progress(spin), "new progress");
+        let lines: String = (0..200).map(|i| format!("line-{i:03} payload\n")).collect();
+        let cut = truncate_head_tail_utf8(&lines, 600, "\n... [cut] ...\n");
+        assert!(cut.len() <= 600);
+        assert!(cut.contains("line-000"));
+        assert!(cut.contains("line-199"));
+        assert!(cut.contains("... [cut] ..."));
+        assert_eq!(host_inline_max_bytes("antigravity"), Some(8_800));
+        assert_eq!(host_inline_max_bytes("claude"), Some(40_000));
     }
 }

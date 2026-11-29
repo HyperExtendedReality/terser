@@ -122,3 +122,78 @@ def is_auto_approvable(command: str) -> bool:
         return False
     # Read-only commands must not write files through output flags.
     return not any(t in ("-o", "--output", "--output-file") or t.startswith("--output=") for t in toks)
+
+
+_INJECTION_RE = re.compile(r"[\n\r`<>]|\$\(|\$\{")
+
+
+def split_pipeline_stages(command: str) -> list[str] | None:
+    """Split a shell command on unquoted |, &&, ||, ; while rejecting subshell injection."""
+    if not command or not command.strip() or _INJECTION_RE.search(command):
+        return None
+    stages: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.extend((ch, command[i + 1]))
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+        elif ch == "\\" and i + 1 < n:
+            buf.extend((ch, command[i + 1]))
+            i += 2
+        elif command.startswith(("&&", "||"), i):
+            seg = "".join(buf).strip()
+            if not seg:
+                return None
+            stages.append(seg)
+            buf = []
+            i += 2
+        elif ch in ("|", ";"):
+            seg = "".join(buf).strip()
+            if not seg:
+                return None
+            stages.append(seg)
+            buf = []
+            i += 1
+        elif ch == "&":
+            return None  # Background job `&` is rejected
+        else:
+            buf.append(ch)
+            i += 1
+    if quote is not None:
+        return None
+    tail = "".join(buf).strip()
+    if not tail:
+        return None
+    stages.append(tail)
+    return stages
+
+
+def is_pipeline_readonly(command: str) -> bool:
+    """Verify every stage in a shell pipeline is strictly read-only without redirects/subshells."""
+    stages = split_pipeline_stages(command)
+    if not stages:
+        return False
+    for stage in stages:
+        if has_dangerous_chars(stage):
+            return False
+        toks = _tokens(stage)
+        if not _allowed(toks, _READONLY):
+            return False
+        if any(t in ("-o", "--output", "--output-file") or t.startswith("--output=") for t in toks):
+            return False
+    return True
