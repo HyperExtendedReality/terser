@@ -328,14 +328,29 @@ def code_edit(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dic
         return {"error": "Provide `edits`: a list of {path, old, new} | {path|glob, pattern, repl} | {symbol_id, source}."}
     root, slug = _root_for(args, env)
     apply = args.get("apply") is True
+    from runtime import code_workflows
+
+    verify = args.get("verify")
+    try:
+        profiles = code_workflows.check_profiles(verify) if verify is not None else []
+    except ValueError as exc:
+        return {"error": f"{exc} Nothing was written."}
     t = _helpers(root, apply, slug)
     notes: list[str] = []
     try:
         for i, e in enumerate(edits, start=1):
             if not isinstance(e, dict):
                 raise t.CodeModeError(f"edit {i} is not an object")
+            expected_revision = e.get("expected_revision")
+            if expected_revision is not None and "symbol_id" not in e:
+                if not isinstance(e.get("path"), str) or not e["path"]:
+                    raise t.CodeModeError(f"edit {i}: expected_revision requires a single file path")
+                t.require_revision(e["path"], expected_revision)
             if "symbol_id" in e:
-                t.edit_symbol(str(e["symbol_id"]), str(e.get("source") or ""))
+                t.edit_symbol(
+                    str(e["symbol_id"]), str(e.get("source") or ""),
+                    expected_revision=expected_revision,
+                )
             elif "old" in e:
                 t.replace(str(e.get("path") or ""), str(e["old"]), str(e.get("new") or ""), int(e.get("count", 1)))
             elif "pattern" in e:
@@ -353,13 +368,23 @@ def code_edit(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dic
     import io
 
     buf = io.StringIO()
-    edited = t._finish(buf)
+    try:
+        edited = t._finish(buf)
+    except t.CodeModeError as exc:
+        return {"error": f"{exc}. Nothing was written."}
     text = _READ_RE.sub("", buf.getvalue()).strip()
     if edited:
         _refresh_edited(edited, env)
     if notes:
         text = "\n".join(notes) + "\n" + text
-    return {"code_edit": text or "No changes.", "edited": edited}
+    result = {"code_edit": text or "No changes.", "edited": edited}
+    if profiles and apply:
+        verification = code_workflows.run_profiles(profiles, root, env)
+        result["verification"] = verification
+        result["code_edit"] += "\n\n" + verification["run_checks"]
+    elif profiles:
+        result["code_edit"] += "\n\nVerification runs with apply=true."
+    return result
 
 
 def _walk(node: Any, parts: list[str]) -> list[tuple[str, Any]]:
@@ -466,6 +491,23 @@ def dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = 
         return code_edit(args, env=env)
     if action == "code_query":
         return code_query(args, env=env)
+    if action in {"code_search_batch", "code_outline", "run_checks"}:
+        from runtime import code_workflows
+
+        if not _enabled(env):
+            return {"error": "Code Mode is off."}
+        if action == "code_search_batch":
+            return code_workflows.search_batch(args, env)
+        root, _ = _root_for(args, env)
+        if not root.is_dir():
+            return {"error": f"Working directory not found: {root}"}
+        if action == "code_outline":
+            return code_workflows.outline_and_slices(args, root, env)
+        try:
+            profiles = code_workflows.check_profiles(args.get("profiles"))
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return code_workflows.run_profiles(profiles, root, env)
     return None
 
 
@@ -482,7 +524,7 @@ def format_response(action: str, payload: dict[str, Any]) -> str | None:
         if payload.get("stderr"):
             parts.append("--- stderr ---\n" + str(payload["stderr"]).rstrip())
         return "\n".join(p for p in parts if p)
-    for key in ("code_search", "code_edit", "code_query"):
+    for key in ("code_search", "code_edit", "code_query", "code_search_batch", "code_outline", "run_checks"):
         if action == key and key in payload:
             return str(payload[key])
     return None

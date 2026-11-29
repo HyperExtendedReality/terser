@@ -11,8 +11,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
+
+from .host_probe import probe_mcp
 
 RUNTIME_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = RUNTIME_DIR.parent
@@ -222,15 +225,19 @@ def merge_cursor_mcp(doc: dict[str, Any], python_exe: str, root: Path = PLUGIN_R
     return out
 
 
-def install_cursor(python_exe: str, *, dry_run: bool = False, env: dict[str, str] | None = None) -> Path:
+def install_cursor(
+    python_exe: str, *, dry_run: bool = False, env: dict[str, str] | None = None, use_native: bool = True,
+) -> Path:
     home = cursor_home(env)
     hooks_path, mcp_path = home / "hooks.json", home / "mcp.json"
     print(f"[Cursor] Hooks: {hooks_path}  MCP: {mcp_path}")
     if dry_run:
         print(f"  (dry-run) Would merge {len(CURSOR_EVENTS)} terser hooks and the terser-index MCP server")
         return hooks_path
-    _write_json(hooks_path, merge_cursor_hooks(_load_json(hooks_path), python_exe))
-    _write_json(mcp_path, merge_cursor_mcp(_load_json(mcp_path), python_exe))
+    hooks = merge_cursor_hooks(_load_json(hooks_path), python_exe, use_native=use_native)
+    mcp = merge_cursor_mcp(_load_json(mcp_path), python_exe)
+    _write_json(hooks_path, hooks)
+    _write_json(mcp_path, mcp)
     print("  Installed. Cursor reloads hooks.json on save. Restart it to pick up the MCP server.")
     return hooks_path
 
@@ -253,20 +260,24 @@ def uninstall_cursor(*, dry_run: bool = False, env: dict[str, str] | None = None
 # ---------------------------------------------------------------------------
 
 def _probe_hook(python_exe: str, host: str, event: str, payload: dict[str, Any]) -> tuple[bool, str]:
-    """Run the hook end to end, the way the host would, with a harmless payload."""
+    """Probe the hook against an isolated state directory."""
     try:
-        res = subprocess.run(
-            [python_exe, "-E", "-s", "-X", "utf8", _hook_script(PLUGIN_ROOT), "--host", host, "--event", event],
-            input=json.dumps(payload), capture_output=True, text=True, timeout=20,
-        )
-    except Exception as exc:  # noqa: BLE001 - surfaced to the user verbatim
-        return False, f"hook did not run: {exc}"
-    text = (res.stdout or "").strip()
-    try:
-        reply = json.loads(text) if text else {}
-    except ValueError:
-        return False, f"hook printed non-JSON: {text[:120]!r}"
-    return True, json.dumps(reply)
+        with tempfile.TemporaryDirectory(prefix="terser-hook-doctor-") as work:
+            state = Path(work) / "state"
+            res = subprocess.run(
+                [python_exe, "-E", "-s", "-X", "utf8", _hook_script(PLUGIN_ROOT), "--host", host, "--event", event],
+                input=json.dumps(dict(payload, cwd=work)), capture_output=True, encoding="utf-8", timeout=10,
+                cwd=work, env={**os.environ, "TERSER_HOME": str(state), "TERSER_PYTHON_WORKER": "0"},
+            )
+            if res.returncode or (state / "errors.log").is_file():
+                return False, f"hook failed (exit {res.returncode})"
+            output = res.stdout.strip()
+            reply = json.loads(output) if output else {}
+            if not isinstance(reply, dict):
+                return False, "hook output must be a JSON object"
+            return True, json.dumps(reply)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return False, f"hook probe failed: {exc}"
 
 
 def doctor(host: str, python_exe: str, env: dict[str, str] | None = None) -> bool:
@@ -277,26 +288,43 @@ def doctor(host: str, python_exe: str, env: dict[str, str] | None = None) -> boo
         installed = path.is_file()
         checks.append((installed, f"plugin file {path}"))
         if installed:
-            text = path.read_text(encoding="utf-8")
-            checks.append((json.dumps(_hook_script(PLUGIN_ROOT)) in text,
-                           "plugin points at this checkout's unified_hook.py"))
+            try:
+                text = path.read_text(encoding="utf-8")
+                checks.append((text == render_opencode_plugin(python_exe),
+                               "plugin matches the installed Python interpreter and hooks"))
+            except (OSError, ValueError) as exc:
+                checks.append((False, f"{path} unreadable: {exc}"))
         ok, detail = _probe_hook(python_exe, "opencode", "tool.execute.before",
                                  {"tool": "bash", "sessionID": "terser-doctor", "args": {"command": "echo ok"}})
         checks.append((ok, f"hook round-trip: {detail}"))
     elif host == "cursor":
-        hooks_path = cursor_home(env) / "hooks.json"
+        home = cursor_home(env)
+        hooks_path = home / "hooks.json"
         try:
             doc = _load_json(hooks_path)
-            parse_ok = True
-        except Exception as exc:  # noqa: BLE001
-            doc, parse_ok = {}, False
-            checks.append((False, f"{hooks_path} unreadable: {exc}"))
-        if parse_ok:
             hooks = doc.get("hooks") or {}
-            missing = [e for e in CURSOR_EVENTS if not any(_is_terser_cursor_hook(h) for h in hooks.get(e) or [])]
-            checks.append((not missing, f"hooks.json events wired ({len(CURSOR_EVENTS) - len(missing)}/{len(CURSOR_EVENTS)})"
-                           + (f", missing {', '.join(missing)}" if missing else "")))
+            invalid = []
+            for event in CURSOR_EVENTS:
+                owned = [h for h in hooks.get(event) or [] if _is_terser_cursor_hook(h)]
+                valid = {cursor_hook_command(python_exe, event, use_native=native) for native in (False, True)}
+                if len(owned) != 1 or owned[0].get("command") not in valid:
+                    invalid.append(event)
+            checks.append((not invalid, f"hooks.json events wired ({len(CURSOR_EVENTS) - len(invalid)}/{len(CURSOR_EVENTS)})"
+                           + (f", check {', '.join(invalid)}" if invalid else "")))
             checks.append((doc.get("version") == 1, "hooks.json version 1"))
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            checks.append((False, f"{hooks_path} unreadable: {exc}"))
+        mcp_path = home / "mcp.json"
+        try:
+            config = (_load_json(mcp_path).get("mcpServers") or {}).get("terser-index")
+            expected = merge_cursor_mcp({}, python_exe)["mcpServers"]["terser-index"]
+            if not isinstance(config, dict) or any(config.get(key) != value for key, value in expected.items()):
+                raise ValueError("terser-index config differs from the installed entry")
+            with tempfile.TemporaryDirectory(prefix="terser-mcp-doctor-") as work:
+                tools = probe_mcp([config["command"], *config["args"]], config["env"], work)
+            checks.append((True, f"MCP handshake: {tools} tools"))
+        except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+            checks.append((False, f"{mcp_path}: {exc}"))
         ok, detail = _probe_hook(python_exe, "cursor", "preToolUse",
                                  {"hook_event_name": "preToolUse", "conversation_id": "terser-doctor",
                                   "tool_name": "Shell", "tool_input": {"command": "echo ok"}})

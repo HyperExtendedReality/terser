@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -241,10 +242,10 @@ def ensure_native(*, force_rebuild: bool = False) -> Path | None:
     return None
 
 
-def _build_antigravity_hooks(plugin_dir: Path, python_exe: str) -> dict[str, Any]:
+def _build_antigravity_hooks(plugin_dir: Path, python_exe: str, *, use_native: bool = True) -> dict[str, Any]:
     hook_py = str(plugin_dir / "runtime" / "unified_hook.py")
     fast_bin = _native_bin_path(plugin_dir)
-    use_native = fast_bin.is_file()
+    use_native = use_native and fast_bin.is_file()
 
     def cmd(event: str) -> str:
         if use_native and event in _HOT_EVENTS:
@@ -292,35 +293,118 @@ def _sync_tree(src: Path, dst: Path, *, ignore) -> None:
     shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
 
 
-def install_antigravity(*, dest_root: Path | None = None, dry_run: bool = False) -> Path:
+def _check_antigravity(root: Path) -> tuple[int, float]:
+    from runtime.host_probe import COUNTER_TOOLS, probe_mcp
+
+    manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
+    hooks = json.loads((root / "hooks.json").read_text(encoding="utf-8"))["terser"]
+    config = json.loads((root / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]["terser-index"]
+    if manifest.get("name") != "terser" or not manifest.get("version"):
+        raise ValueError("Invalid Antigravity plugin manifest")
+    expected = _build_antigravity_hooks(root, config["command"])["terser"]
+    python_hooks = _build_antigravity_hooks(root, config["command"], use_native=False)["terser"]
+    if hooks not in (expected, python_hooks):
+        raise ValueError("Antigravity hooks differ from the expected event wiring for this install")
+    if Path(config["args"][-1]) != root / "runtime" / "index_mcp.py":
+        raise ValueError("Antigravity MCP command targets a different installation")
+    with tempfile.TemporaryDirectory(prefix=".terser-smoke-") as work:
+        state = Path(work) / "state"
+        python = config["command"]
+        script = str(root / "runtime" / "unified_hook.py")
+        probe_env = {**os.environ, "TERSER_HOME": str(state), "TERSER_PYTHON_WORKER": "0"}
+
+        def hook_probe(command: list[str], event: str, **payload: Any) -> float:
+            payload.update(cwd=work, session_id="terser-doctor", hook_event_name=event)
+            t0 = time.perf_counter()
+            reply = subprocess.run([*command, "--host", "antigravity", "--event", event],
+                                   input=json.dumps(payload), cwd=work, env=probe_env, text=True,
+                                   encoding="utf-8", capture_output=True, timeout=10)
+            elapsed = (time.perf_counter() - t0) * 1000
+            if reply.returncode or (state / "errors.log").is_file():
+                raise ValueError(f"Antigravity {event} hook failed (exit {reply.returncode})")
+            if reply.stdout.strip() and not isinstance(json.loads(reply.stdout), dict):
+                raise ValueError(f"Antigravity {event} returned an invalid hook response")
+            return elapsed
+
+        elapsed = hook_probe([python, "-E", "-s", "-X", "utf8", script], "SessionStart")
+        if hooks != python_hooks:
+            hook_probe([str(_native_bin_path(root)), "--python", python, "--script", script], "PreToolUse",
+                       tool_name="run_command", tool_input={"CommandLine": "echo ok"})
+        mcp_env = config.get("env", {})
+        if mcp_env.get("TERSER_CLIENT_ID") != "antigravity":
+            raise ValueError("Antigravity MCP client ID is missing or incorrect")
+        tool_names = COUNTER_TOOLS | {"terser_hud", "terser_hud_snapshot", "terser_hud_set_config"}
+        tool_count = probe_mcp([config["command"], *config["args"]], mcp_env, work, expected_tools=tool_names)
+    return tool_count, elapsed
+
+
+def install_antigravity(*, dest_root: Path | None = None, dry_run: bool = False, use_native: bool = True) -> Path:
     is_live_install = dest_root is None
     target = (dest_root / "terser") if dest_root else (_antigravity_home() / "config" / "plugins" / "terser")
+    target = target.absolute()
     python_exe = _resolve_python()
     print(f"[Antigravity 2.0] Target plugin dir: {target}")
     if dry_run:
-        print("  (dry-run) Would copy native Antigravity bundle, write OS-native hooks.json & mcp_config.json")
+        print("  (dry-run) Would stage, verify, and install the Antigravity bundle")
         return target
 
-    # Copy only Antigravity-relevant files in place (safe on Windows even while Antigravity is running)
-    _sync_tree(
-        PLUGIN_ROOT,
-        target,
-        ignore=shutil.ignore_patterns(
-            ".git", "__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".DS_Store",
-            "dist", "tests", "native", ".claude-plugin", ".codex-plugin", ".mcp.json",
-            "commands", "hooks",
-        ),
+    ignore = shutil.ignore_patterns(
+        ".git", "__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".DS_Store",
+        "dist", "tests", "native", ".claude-plugin", ".codex-plugin", ".mcp.json",
+        "commands", "hooks", ".terser-stage-*", *(() if use_native else ("bin",)),
     )
-    if is_live_install:
-        # Write platform-native direct-Python hooks.json (eliminates shell-fallback latency on Windows)
-        hooks_doc = _build_antigravity_hooks(target, python_exe)
-        (target / "hooks.json").write_text(json.dumps(hooks_doc, indent=2) + "\n", encoding="utf-8")
-        # Write machine-resolved mcp_config.json with bundled terser-index Counter front door
-        mcp_doc = _build_mcp_config("antigravity", plugin_dir=target)
-        (target / "mcp_config.json").write_text(json.dumps(mcp_doc, indent=2) + "\n", encoding="utf-8")
-        print(f"  Installed Antigravity 2.0 plugin at {target}")
-    else:
+    if not is_live_install:
+        _sync_tree(PLUGIN_ROOT, target, ignore=ignore)
         print(f"  Built portable Antigravity 2.0 bundle at {target}")
+        return target
+
+    def write_config(root: Path, paths: Path) -> None:
+        hooks_doc = _build_antigravity_hooks(root, python_exe, use_native=use_native)
+        if paths != root:
+            for entries in hooks_doc["terser"].values():
+                for entry in entries:
+                    for hook in entry.get("hooks", [entry]):
+                        hook["command"] = hook["command"].replace(str(root), str(paths))
+        mcp_doc = _build_mcp_config("antigravity", plugin_dir=paths)
+        for filename, doc in (("hooks.json", hooks_doc), ("mcp_config.json", mcp_doc)):
+            (root / filename).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+    source_root = PLUGIN_ROOT.resolve()
+    live_root = target.resolve()
+    if source_root.is_relative_to(live_root) or live_root.is_relative_to(source_root):
+        raise ValueError("The source checkout and live Antigravity plugin must be separate directories")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".terser-stage-") as tmp:
+        staging = Path(tmp)
+        candidate = staging / "candidate"
+        previous = staging.with_name(staging.name + "-previous")
+        _sync_tree(PLUGIN_ROOT, candidate, ignore=ignore)
+        write_config(candidate, candidate)
+        tools, elapsed = _check_antigravity(candidate)
+        print(f"  Staged smoke test passed ({tools} MCP tools, SessionStart {elapsed:.0f} ms)")
+        write_config(candidate, target)
+        had_previous = target.exists()
+        if had_previous:
+            os.rename(target, previous)
+        try:
+            os.rename(candidate, target)
+        except OSError:
+            if had_previous:
+                try:
+                    os.rename(previous, target)
+                except OSError as restore_error:
+                    raise ValueError(f"Could not restore the previous install at {previous}: {restore_error}") from restore_error
+            raise
+        if had_previous:
+            try:
+                if previous.resolve().parent == target.parent.resolve() and not previous.is_symlink():
+                    shutil.rmtree(previous)
+                else:
+                    print(f"  Previous install retained at {previous}")
+            except OSError:
+                print(f"  Previous install retained at {previous}")
+    print(f"  Installed Antigravity 2.0 plugin at {target}")
     return target
 
 
@@ -618,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--claude", action="store_true", help="Print Claude Code plugin install/update commands")
     ap.add_argument("--opencode", action="store_true", help="Install/update the opencode plugin (~/.config/opencode/plugins/terser.js)")
     ap.add_argument("--cursor", action="store_true", help="Merge terser hooks + terser-index MCP into ~/.cursor/hooks.json and mcp.json")
-    ap.add_argument("--doctor", action="store_true", help="Check the selected --opencode/--cursor install end to end")
+    ap.add_argument("--doctor", action="store_true", help="Check selected Antigravity, Codex, OpenCode, or Cursor installations")
     ap.add_argument("--all", action="store_true", help="Install/configure for Antigravity 2.0, Codex, and Claude Code")
     ap.add_argument("--build-dist", action="store_true", help="Build standalone dist/ bundles for all 3 platforms")
     ap.add_argument("--build-native", action="store_true", help="Force-rebuild the Rust hot-path accelerator (bin/terser-fast)")
@@ -630,21 +714,41 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if not any((args.antigravity, args.codex, args.claude, args.all, args.build_dist, args.build_native, args.bump,
-                args.opencode, args.cursor, args.statusline)):
+                args.opencode, args.cursor, args.statusline, args.doctor)):
         ap.print_help()
         return 0
+
+    if args.doctor:
+        sys.path.insert(0, str(PLUGIN_ROOT))
+        from runtime import codex_doctor, host_install
+
+        python_exe = os.path.realpath(sys.executable)
+        ok = True
+        if args.antigravity or args.all:
+            try:
+                root = (_antigravity_home() / "config" / "plugins" / "terser").absolute()
+                tools, elapsed = _check_antigravity(root)
+                version = json.loads((root / "plugin.json").read_text(encoding="utf-8"))["version"]
+                print(f"[Antigravity doctor] Terser {version}: {tools} MCP tools, SessionStart {elapsed:.0f} ms")
+            except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
+                print(f"[Antigravity doctor] {exc}", file=sys.stderr)
+                ok = False
+        if args.codex or args.all:
+            staged = _CODEX_MARKETPLACE / "terser"
+            root = staged if staged.is_dir() else PLUGIN_ROOT
+            ok = codex_doctor.run(root, os.getcwd()) and ok
+        for host, on in (("opencode", args.opencode), ("cursor", args.cursor)):
+            if on:
+                ok = host_install.doctor(host, python_exe) and ok
+        if not (args.antigravity or args.codex or args.all or args.opencode or args.cursor):
+            ap.error("--doctor requires a supported host")
+        return 0 if ok else 1
 
     if args.opencode or args.cursor:
         sys.path.insert(0, str(PLUGIN_ROOT))
         from runtime import host_install
 
         python_exe = os.path.realpath(sys.executable)
-        if args.doctor:
-            ok = True
-            for host, on in (("opencode", args.opencode), ("cursor", args.cursor)):
-                if on:
-                    ok = host_install.doctor(host, python_exe) and ok
-            return 0 if ok else 1
         try:
             if args.opencode:
                 if args.uninstall:
@@ -655,7 +759,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.uninstall:
                     host_install.uninstall_cursor(dry_run=args.dry_run)
                 else:
-                    host_install.install_cursor(python_exe, dry_run=args.dry_run)
+                    host_install.install_cursor(python_exe, dry_run=args.dry_run, use_native=not args.no_native)
         except (OSError, ValueError) as exc:
             print(f"[Hosts] {exc}", file=sys.stderr)
             return 1
@@ -673,10 +777,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.build_dist:
         build_dist()
     if args.antigravity or args.all:
-        if args.uninstall:
-            uninstall_antigravity(dry_run=args.dry_run)
-        else:
-            install_antigravity(dry_run=args.dry_run)
+        sys.path.insert(0, str(PLUGIN_ROOT))
+        try:
+            if args.uninstall:
+                uninstall_antigravity(dry_run=args.dry_run)
+            else:
+                install_antigravity(dry_run=args.dry_run, use_native=not args.no_native)
+        except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
+            print(f"[Antigravity] {exc}", file=sys.stderr)
+            return 1
     if args.codex or args.all:
         try:
             if args.uninstall:

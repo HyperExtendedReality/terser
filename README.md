@@ -36,7 +36,7 @@ cd terser
 | **opencode** | `python scripts/install.py --opencode`, then add the MCP entry it prints | V1 tool hooks and Counter MCP |
 | **Cursor** | `python scripts/install.py --cursor` | Hooks and MCP merged into your Cursor config |
 
-`python scripts/install.py --all` prepares Antigravity, Codex, and Claude Code. Use `--dry-run` to preview. Verify with `python runtime/cli.py --host codex doctor` (replace `codex` with your host), or `python scripts/install.py --opencode --doctor` and `--cursor --doctor`.
+`python scripts/install.py --all` prepares Antigravity, Codex, and Claude Code. Use `--dry-run` to preview. The Antigravity installer stages the bundle and probes its hooks and MCP server before replacing the live plugin. Run `python scripts/install.py --antigravity --doctor` to probe an existing installation, or `python runtime/cli.py --host codex doctor` to check Codex. For opencode and Cursor, use the installer with `--doctor` and the corresponding host flag.
 
 ### Bash for Code Mode
 
@@ -116,6 +116,20 @@ Use `order` from `terser-index` for operations that should return a small result
 
 For compiler-precise references, import a SCIP index. Architecture and history actions include `get_hotspots`, `get_blast_radius`, `get_pr_risk_profile`, and `get_layer_violations`. Set per-repository indexing and analysis options in `<repo>/.terser/config.toml`. See the [index action guide](skills/terser-index/SKILL.md).
 
+### Batch work, inspect changes, and resume
+
+| Workflow | Terser action |
+| --- | --- |
+| Search and read | `code_search_batch` combines supported search operations. `code_outline` returns symbol boundaries and requested line ranges across files. |
+| Verify edits | Add `verify` profiles to `code_edit`, or run independent checks with `run_checks`. Each check reports its outcome and can link to archived output. |
+| Fetch targeted context | `get_context_manifest` and `search_context` find relevant ranges. `fetch_context` and `recut_context` return bounded pages with revisions and cursors for follow-up reads. |
+| Inspect impact | `get_code_graph`, `get_test_impact`, and `get_symbol_coverage` expose source evidence, reachable tests, and measured coverage from LCOV or Cobertura reports. Structural matching currently uses the Python AST. Cross-repo lookup requires matching global SCIP identities in registered indexes. |
+| Check freshness | `index_status` reports index worker state. The worker reconciles checkout changes while active. `overlay_update` and `overlay_clear` let an editor provide session-scoped unsaved text for supported outline and literal search operations. |
+
+Session briefs can include a short list of changed files and project scripts. Terser discovers the scripts without running them. Enable automatic workspace memory with `terse config set memory=true` to store bounded, redacted summaries of edits and errors with references to local events.
+
+Use `terse benchmark-workflow --help` to compare two Antigravity runs with verified task outcomes. The comparison reports model turns, tool activity, cache usage when available, and elapsed time.
+
 ### Native hooks and faster local I/O
 
 - **Rust dispatch.** `terser-fast` handles eligible read-funnel, output-compression, loop-guard, and lifecycle events. Native JSON and NDJSON folding covers supported payloads up to 64 KB, including nested envelopes. Fast no-op gates skip Python where possible, and a warm Python worker handles delegated cases. Codex’s fast paths preserve the original tool result and return hook metadata.
@@ -162,6 +176,9 @@ Use `scripts/terse` on macOS or Linux, `scripts\terse.cmd` on Windows, or `pytho
 | `terse route "<task>"` · `terse routing status` | Inspect task complexity and routing |
 | `terse exec --sid <id> -- <cmd...>` | Run a bounded command with archive-backed deltas |
 | `terse benchmark` · `terse --host codex benchmark` | Reproduce savings or measure Codex hooks |
+| `terse benchmark-workflow --help` | Compare Antigravity workflow runs with verified outcomes |
+| `terse memory add/search/edit/delete/export/repair` | Manage memory for the current workspace. Pass a single subcommand at a time. |
+| `terse dashboard --memory` | Generate the local workspace memory viewer |
 | `terse config show` · `terse microskills` · `terse toolprune` | Inspect settings, learned environment facts, and tool pruning |
 
 Claude Code also has `/terser:status`, `/terser:audit`, `/terser:dashboard`, `/terser:doctor`, `/terser:tune`, and `/terser:routing`.
@@ -181,6 +198,8 @@ Use `terse config show` to see effective settings, `terse config set <key>=<valu
 | `TERSER_OUTLINE_FIRST=0` · `TERSER_BASH_COMPRESS=0` | Disable outline-first reads or shell-output compression |
 | `TERSER_INTENT_HINTS=0` · `TERSER_LOOP_GUARD=0` | Disable prompt-time hints or loop intervention |
 | `TERSER_CODE_MODE=0` | Disable local Code Mode script and batch actions |
+| `TERSER_WORKSPACE_SNAPSHOT=0` | Omit the changed-file and project-script snapshot from session briefs |
+| `TERSER_MEMORY=1` | Enable automatic workspace memory capture and recall |
 
 <details>
 <summary><strong>Additional controls</strong></summary>

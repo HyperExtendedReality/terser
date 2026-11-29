@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from runtime.index_bridge import workspace_index_summary
-from runtime.config import ensure_vendor_paths, normalize_workspace, workspace_hash
+from runtime.config import ensure_vendor_paths
 
 _LINE_MAX_CHARS = 180
 
@@ -77,6 +77,21 @@ def _load_continuity(workspace: str, host: str, env: dict[str, str] | None = Non
         except OSError:
             continue
     return []
+
+
+def _load_memory(workspace: str, cfg: dict[str, Any], env: dict[str, str] | None) -> list[str]:
+    if not workspace or not cfg.get("memory"):
+        return []
+    try:
+        from runtime.memory import MemoryStore
+
+        records = MemoryStore(workspace, env).recall(limit=min(4, int(cfg.get("memory_recall_limit", 4))))
+        return [
+            f'- [{record["kind"]}, {record["source"]}] {json.dumps(_clean_line(record["text"]), ensure_ascii=False)}'
+            for record in records
+        ]
+    except Exception:
+        return []
 
 
 def _line_key(line: str) -> str:
@@ -183,9 +198,25 @@ def build_session_brief(
                 cont = context_sandbox.build_continuity_snapshot(workspace, max_chars=450, env=env)
             except Exception:
                 cont = []
-        if cont and host != "codex":
-            sections.append("Prior session:\n" + "\n".join(cont))
-            notice_parts.append("continuity restored")
+
+    snapshot: list[str] = []
+    if workspace and cfg.get("workspace_snapshot", True):
+        try:
+            from runtime.workspace_snapshot import workspace_snapshot
+
+            snapshot = workspace_snapshot(workspace, max_chars=min(420, max_chars // 3))
+        except Exception:
+            pass
+    remembered = _load_memory(workspace, cfg, env)
+
+    def append_context(lines: list[str], heading: str, budget: int, notice: str) -> int:
+        kept = _fit_lines(new_lines(lines), budget - len(heading) - 1)
+        if not kept:
+            return budget
+        section = heading + "\n".join(kept)
+        sections.append(section)
+        notice_parts.append(notice)
+        return budget - len(section) - 1
 
     if host == "codex":
         # Reserve room for complete continuity lines, then display static context first.
@@ -209,7 +240,21 @@ def build_session_brief(
         if index_section and _line_key(index_section) not in observed and len(index_section) <= budget:
             sections.append(index_section)
             notice_parts.append(f"code index ready ({idx['symbols']} symbols)" if idx else "PageRank repo map")
+            budget -= len(index_section) + 1
+        budget = append_context(snapshot, "Workspace snapshot:\n", budget, "workspace snapshot")
+        append_context(remembered, "Workspace memory (historical data):\n", budget, "workspace memory")
         if resume:
+            sections.append(continuity)
+            notice_parts.append("continuity restored")
+    else:
+        budget = max_chars - len(brief_header) - sum(len(section) + 1 for section in sections)
+        if cfg.get("lean_replies", True):
+            budget -= len(_LEAN_LINE) + 1
+        continuity = "Prior session:\n" + "\n".join(cont) if cont else ""
+        available = budget - len(continuity) - bool(continuity)
+        available = append_context(snapshot, "Workspace snapshot:\n", available, "workspace snapshot")
+        append_context(remembered, "Workspace memory (historical data):\n", available, "workspace memory")
+        if continuity:
             sections.append(continuity)
             notice_parts.append("continuity restored")
 

@@ -23,13 +23,6 @@ from runtime.config import normalize_workspace, state_home
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _INDEX_MCP_PY = _PLUGIN_ROOT / "runtime" / "index_mcp.py"
 
-_CODE_EXTS = frozenset({
-    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
-    ".go", ".rs", ".java", ".kt", ".kts", ".cs", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp",
-    ".rb", ".php", ".swift", ".scala", ".lua", ".dart", ".zig", ".gd", ".sql",
-})
-
-
 def code_index_dir(env: dict[str, str] | None = None) -> Path:
     e = env if env is not None else os.environ
     raw = (e.get("TERSER_INDEX_PATH") or "").strip()
@@ -97,8 +90,13 @@ def spawn_auto_index(
     if root == home or root.parent == root:
         return False
     existing = workspace_index_summary(str(root), env=env)
-    if existing and (existing.get("source_root") != normalize_workspace(str(root)) or not refresh):
-        return False
+    if existing:
+        if existing.get("source_root") != normalize_workspace(str(root)) or not refresh:
+            return False
+        from runtime import index_queue
+
+        if index_queue.status(code_index_dir(env) / "dirty", existing["repo"])["worker_running"]:
+            return False
     from runtime.config import workspace_hash
 
     stamp = state_home(env) / "auto-index" / f"{workspace_hash(str(root))}.stamp"
@@ -128,17 +126,16 @@ def spawn_reindex_files(paths: list[str], *, env: dict[str, str] | None = None) 
     """Enqueue a tool's edits together and start at most one drainer per checkout."""
     if not paths or not _INDEX_MCP_PY.is_file():
         return False
-    from runtime import index_queue
+    from runtime import index_live, index_queue
 
     folder = code_index_dir(env)
+    extensions: dict[str, set[str]] = {}
     groups: dict[str, list[Path]] = {}
     indexes: dict[Path, dict[str, Any] | None] = {}
     for item in paths:
         if not item or "\x00" in item:
             continue
         p = Path(item)
-        if p.suffix.lower() not in _CODE_EXTS:
-            continue
         try:
             p = p.resolve()
         except (OSError, RuntimeError):
@@ -147,6 +144,15 @@ def spawn_reindex_files(paths: list[str], *, env: dict[str, str] | None = None) 
             indexes[p.parent] = workspace_index_summary(str(p.parent), env=env)
         index = indexes[p.parent]
         if index:
+            suffix = p.suffix.lower()
+            if suffix not in index_live.SOURCE_EXTENSIONS:
+                from runtime import index_analysis
+
+                root = index["source_root"]
+                if root not in extensions:
+                    extensions[root] = index_analysis.index_rules(root)[1]
+                if suffix not in extensions[root]:
+                    continue
             groups.setdefault(index["repo"], []).append(p)
     queued = False
     for repo, files in groups.items():

@@ -25,6 +25,7 @@ import sys
 import time
 from collections import defaultdict
 from contextlib import closing
+from io import StringIO
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ _PLUGIN_ROOT = _THIS_DIR.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
+from runtime import index_live
 from runtime.config import atomic_write_json, normalize_workspace, state_home
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -46,17 +48,7 @@ _SKIP_DIRS = frozenset({
     ".pytest_cache", ".mypy_cache", ".ruff_cache", "vendor",
 })
 
-_CODE_EXTS = frozenset({
-    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
-    ".go", ".rs", ".java", ".kt", ".kts", ".cs", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp",
-    ".rb", ".php", ".swift", ".scala", ".lua", ".dart", ".zig", ".gd", ".sql",
-    # Extended languages (structural regex per language, see _EXTRA_SYM_PATTERNS)
-    ".ex", ".exs", ".erl", ".hrl", ".hs", ".ml", ".mli", ".fs", ".fsx", ".clj", ".cljs", ".cljc",
-    ".lisp", ".el", ".scm", ".r", ".jl", ".nim", ".cr", ".sol", ".proto", ".graphql", ".gql",
-    ".tf", ".hcl", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".pl", ".pm", ".groovy", ".gradle",
-    ".hx", ".d", ".pas", ".pp", ".f90", ".f95", ".vue", ".svelte", ".mm", ".elm", ".vb", ".cmake",
-    ".m", ".cu", ".cuh", ".hlsl", ".glsl", ".wgsl", ".v", ".sv", ".vhd", ".vhdl", ".odin", ".mojo",
-})
+_CODE_EXTS = index_live.SOURCE_EXTENSIONS
 
 _MAX_FILE_BYTES = 512 * 1024
 
@@ -68,18 +60,23 @@ _GENERIC_SYM_RE = re.compile(
 )
 
 _ACTIONS_MENU: dict[str, dict[str, str]] = {
+    **index_live.ACTIONS,
     "index_folder": {"args": '{"path": "<abs-path>"}', "desc": "Index or refresh a local repository folder"},
     "list_repos": {"args": "{}", "desc": "List all indexed repositories"},
     "get_file_tree": {"args": '{"repo": "<name>"}', "desc": "List indexed source files in a repo"},
-    "get_file_outline": {"args": '{"repo": "<name>", "file_path": "<rel-path>"}', "desc": "List symbols & line spans in a file"},
+    "get_file_outline": {"args": '{"repo": "<name>", "file_path": "<rel-path>", "overlay_session": "<optional id>"}', "desc": "List symbols & line spans in a file"},
     "get_repo_outline": {"args": '{"repo": "<name>"}', "desc": "Compact top-level file/symbol overview"},
     "search_symbols": {"args": '{"repo": "<name>", "query": "<terms>"}', "desc": "Search functions, classes, structs, methods"},
     "get_symbol_source": {"args": '{"repo": "<name>", "symbol_id": "<id>", "start_line": 1, "end_line": 20}', "desc": "Fetch exact symbol source. In Codex order.args, reuse_visible_result=true permits reuse of a verified same-turn result"},
     "get_symbols": {"args": '{"repo": "<name>", "symbol_ids": ["<id>"]}', "desc": "Fetch exact source for multiple symbols"},
-    "search_text": {"args": '{"repo": "<name>", "query": "<text>", "path": "<relative path>", "glob": "<pattern>", "limit": 40, "regex": false, "live": false, "case_sensitive": false}', "desc": "Search indexed files, or use live ripgrep with regex/glob"},
+    "search_text": {"args": '{"repo": "<name>", "query": "<text>", "path": "<relative path>", "glob": "<pattern>", "limit": 40, "regex": false, "live": false, "case_sensitive": false, "overlay_session": "<optional id>"}', "desc": "Search indexed files, or use live ripgrep with regex/glob"},
     "hud": {"args": '{"session_id": "<optional session ID>", "cwd": "<workspace>"}', "desc": "Show Terser session savings and context usage"},
     "get_blast_radius": {"args": '{"repo": "<name>", "symbol": "<name>"}', "desc": "Find files referencing a symbol"},
     "assemble_task_context": {"args": '{"repo": "<name>", "task": "<desc>", "token_budget": 4000}', "desc": "Assemble top matching symbols within a token budget"},
+    "get_context_manifest": {"args": '{"repo": "<name>", "task": "<optional description>", "path": "<optional relative scope>", "limit": 12}', "desc": "List revisioned source slices relevant to a task or path"},
+    "search_context": {"args": '{"repo": "<name>", "query": "<terms>", "path": "<optional relative scope>", "limit": 12}', "desc": "Rank matching symbols and source lines together"},
+    "fetch_context": {"args": '{"repo": "<name>", "path": "<relative file>", "start_line": 1, "end_line": 40, "limit": 80, "if_revision": "<optional revision>"}', "desc": "Read a bounded source slice, optionally only when its revision has changed"},
+    "recut_context": {"args": '{"cursor": "<next_cursor>", "limit": 80}', "desc": "Continue a pinned source slice or select another exact range"},
     "invalidate_cache": {"args": '{"repo": "<name>"}', "desc": "Delete stored index for a repository"},
     "search_sandbox": {"args": '{"archive_id": "--last", "query": "<terms>", "limit": 5}', "desc": "BM25 FTS5 search over an archived output or indexed doc"},
     "expand_sandbox": {"args": '{"archive_id": "--last", "start_line": 1, "end_line": 60}', "desc": "Read an exact line range from an archived output"},
@@ -99,7 +96,10 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     # Code Mode (runtime/code_mode.py): work runs locally, only results come back
     "run_script": {"args": '{"code": "for h in t.grep(r\\"TODO\\", \\"*.py\\"): print(h)", "language": "python", "apply": false, "intent": "<terms>"}', "desc": "Run a local python/node/bash/powershell script; only stdout returns. Python gets `t` helpers (files, grep, count, symbols, source, refs, read, json, toml, csv, replace, sub, write, edit_symbol); edits are a diff until apply=true"},
     "code_search": {"args": '{"all": ["<regex>"], "any": [], "none": ["<regex>"], "glob": "*.ts", "mode": "files|count|hits"}', "desc": "One-call multi-pattern search: files matching ALL/ANY/NONE of several regexes"},
-    "code_edit": {"args": '{"edits": [{"path": "a.py", "old": "x", "new": "y"}, {"glob": "*.py", "pattern": "re", "repl": "r"}, {"symbol_id": "<id>", "source": "<code>"}], "apply": true}', "desc": "Batch exact/regex/whole-symbol edits across files, all-or-nothing; diff when apply=false, diffstat when applied"},
+    "code_search_batch": {"args": '{"queries": [{"action": "search_symbols", "args": {"query": "parse"}}, {"action": "search_text", "args": {"query": "TODO"}}]}', "desc": "Run up to 8 mixed code_search, search_symbols, and search_text requests with separate results"},
+    "code_outline": {"args": '{"paths": ["src/main.py"], "slices": [{"path": "src/main.py", "start_line": 4, "end_line": 10}]}', "desc": "Get declaration outlines and exact source from inclusive line ranges in one call"},
+    "run_checks": {"args": '{"profiles": [{"name": "tests", "argv": ["python", "-m", "unittest"], "timeout": 60}]}', "desc": "Run independent named checks concurrently and return their exit status and diagnostics"},
+    "code_edit": {"args": '{"edits": [{"path": "a.py", "old": "x", "new": "y"}, {"glob": "*.py", "pattern": "re", "repl": "r"}, {"symbol_id": "<id>", "source": "<code>"}], "apply": true, "verify": [{"name": "tests", "argv": ["python", "-m", "unittest"]}]}', "desc": "Stage batch exact, regex, or symbol edits, then show a diff or apply and run optional verification checks"},
     "code_query": {"args": '{"path": "package.json", "select": "dependencies.*"} | {"path": "pyproject.toml", "outline": true}', "desc": "Select values from JSON/JSONL/TOML/CSV/INI by dotted path, or outline the keys"},
     "fetch_and_index": {"args": '{"url": "https://...", "query": "<terms>"}', "desc": "Fetch a web page, archive it in sandbox.db, return its outline plus the sections matching query"},
     # Repository analysis (runtime/index_analysis.py); any graph/analysis action accepts path_prefix
@@ -114,13 +114,22 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     "get_layer_violations": {"args": '{"repo": "<name>", "layers": [{"name": "ui", "paths": ["src/ui/**"]}, {"name": "core", "paths": ["src/core/**"]}]}', "desc": "Imports that break a declared layer order (or [[layers]] in .terser/config.toml)"},
     "list_workspaces": {"args": '{"repo": "<name>"}', "desc": "Monorepo members (npm/pnpm/yarn/lerna, Cargo, go.work, uv) with index counts"},
     "import_scip": {"args": '{"repo": "<name>", "path": "index.scip"}', "desc": "Load a SCIP index so find_references returns compiler-precise results"},
+    "get_code_graph": {"args": '{"repo": "<name>", "symbol": "<id or path>", "direction": "both", "depth": 2}', "desc": "Traverse typed dependency edges with source locations and provenance"},
+    "get_test_impact": {"args": '{"repo": "<name>", "symbol": "<id>", "depth": 4}', "desc": "Trace indexed tests to a symbol, file, or Git changes when no symbol is supplied"},
+    "get_symbol_coverage": {"args": '{"repo": "<name>", "path": "lcov.info", "symbol": "<id>"}', "desc": "Intersect a symbol with line coverage from LCOV or Cobertura"},
+    "find_structural_matches": {"args": '{"repo": "<name>", "kind": "call", "name": "<callee>"}', "desc": "Find Python AST calls, definitions, imports, and other structural nodes"},
+    "find_cross_repo_references": {"args": '{"repo": "<name>", "symbol": "<id>", "repos": ["<other>"]}', "desc": "Find references to the same global SCIP identity in other indexed repositories"},
 }
 
-_CODE_MODE_ACTIONS = frozenset({"run_script", "code_search", "code_edit", "code_query"})
+_CODE_MODE_ACTIONS = frozenset({
+    "run_script", "code_search", "code_edit", "code_query", "code_search_batch", "code_outline", "run_checks",
+})
 _ANALYSIS_ACTIONS = frozenset({
     "get_hotspots", "get_symbol_history", "get_untested_symbols", "get_class_hierarchy",
     "find_implementations", "find_similar_symbols", "get_symbol_diff", "get_pr_risk_profile",
     "get_layer_violations", "list_workspaces", "import_scip",
+    "get_code_graph", "get_test_impact", "get_symbol_coverage",
+    "find_structural_matches", "find_cross_repo_references",
 })
 
 
@@ -671,7 +680,7 @@ def _db_query_file_outline(slug: str, fp: str, *, env: dict[str, str] | None = N
         return None
 
 
-def _db_query_search_symbols(slug: str, terms: list[str], limit: int, *, env: dict[str, str] | None = None) -> list[dict[str, Any]] | None:
+def _db_query_search_symbols(slug: str, terms: list[str], limit: int, *, scope: str = "", env: dict[str, str] | None = None) -> list[dict[str, Any]] | None:
     dbp = _db_path(slug, env)
     if not dbp.is_file():
         return None
@@ -695,6 +704,8 @@ def _db_query_search_symbols(slug: str, terms: list[str], limit: int, *, env: di
             scored: list[tuple[int, dict[str, Any]]] = []
             for r in rows:
                 s = dict(r)
+                if scope and scope != "." and s["file"] != scope and not s["file"].startswith(scope + "/"):
+                    continue
                 hay = f"{s.get('qualified_name','')} {s.get('signature','')} {s.get('file','')}".lower()
                 score = sum(3 if t in s.get("name", "").lower() else (1 if t in hay else 0) for t in terms)
                 if score > 0:
@@ -1089,21 +1100,30 @@ def _search_repo_text(slug: str, root: Path, files: list[str], args: dict[str, A
             scope = (root / scope).resolve().relative_to(root.resolve()).as_posix()
         except (OSError, ValueError):
             return {"error": "Search path must stay within the indexed repo."}
+    overlays = index_live.overlay_texts(slug, args, env)
     if args.get("regex") is True or args.get("glob") or args.get("live") is True:
+        if overlays:
+            return {"error": "Editor overlays support literal indexed search."}
         from runtime.grep_search import search
 
         return search(root, slug, q, scope, args, limit, env)
     if scope and scope != ".":
         files = [rel for rel in files if rel == scope or rel.startswith(scope + "/")]
+        overlays = {rel: body for rel, body in overlays.items() if rel == scope or rel.startswith(scope + "/")}
     exact = args.get("case_sensitive") is True
     needle = q if exact else q.lower()
     hits: list[dict[str, Any]] = []
     has_ignore = user_filters.ignore_present(str(root), env)
-    for rel in _text_candidates(slug, root, files, q, env=env):
+    candidates = _text_candidates(slug, root, files, q, env=env)
+    if overlays:
+        candidates = sorted(set(candidates).union(overlays))
+    for rel in candidates:
         if has_ignore and user_filters.ignored_by(str(root / rel), str(root), env=env):
             continue
         try:
-            with (root / rel).open(encoding="utf-8", errors="replace") as stream:
+            reader = (StringIO(overlays[rel], newline=None) if rel in overlays else
+                      (root / rel).open(encoding="utf-8", errors="replace"))
+            with reader as stream:
                 for number, raw in enumerate(stream, 1):
                     line = raw.rstrip("\r\n")
                     found = (line if exact else line.lower()).find(needle)
@@ -1646,6 +1666,7 @@ def _read_symbol_code(
     end_line: int | None = None,
     env: dict[str, str] | None = None,
     snapshots: dict[Path, bytes] | None = None,
+    if_revision: str | None = None,
 ) -> dict[str, Any]:
     root = Path(str(repo_doc.get("source_root") or ""))
     rel = str(sym.get("file") or "")
@@ -1699,15 +1720,10 @@ def _read_symbol_code(
     e = min(current["end_line"], end_line if end_line is not None else len(lines), len(lines))
     if e < s:
         return {"error": f"Requested range does not overlap `{current['id']}` (lines {current['start_line']}-{current['end_line']})."}
-    snippet = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s, e + 1))
-    return {
-        "id": current["id"],
-        "file": rel,
-        "start_line": s,
-        "end_line": e,
-        "source": snippet,
-        "_revision": digest,
-    }
+    payload = {"id": current["id"], "file": rel, "start_line": s, "end_line": e, "_revision": digest}
+    if if_revision == digest:
+        return {**payload, "unchanged": True}
+    return {**payload, "source": "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(s, e + 1))}
 
 
 def _assemble_sources(
@@ -1993,7 +2009,10 @@ def _graph_ctx(args: dict[str, Any], env: dict[str, str] | None) -> _GraphCtx | 
     if prefix:
         # Monorepo scoping: restrict every graph/analysis view to one subtree.
         ctx.files = [f for f in ctx.files if f == prefix or f.startswith(prefix + "/")]
-        ctx.symbols = [s for s in ctx.symbols if str(s.get("file", "")).startswith(prefix + "/")]
+        ctx.symbols = [
+            s for s in ctx.symbols
+            if s.get("file") == prefix or str(s.get("file", "")).startswith(prefix + "/")
+        ]
     return ctx
 
 
@@ -2017,21 +2036,19 @@ def _references(ctx: _GraphCtx, name: str) -> list[dict[str, Any]]:
 
 
 def _action_find_references(ctx: _GraphCtx, args: dict[str, Any]) -> dict[str, Any]:
-    name = _simple_name(str(args.get("symbol") or args.get("name") or args.get("query") or ""))
+    ref = str(args.get("symbol") or args.get("symbol_id") or args.get("name") or args.get("query") or "").strip()
+    if ref and args.get("precise") is not False:
+        from runtime import index_analysis
+
+        precise = index_analysis.scip_reference_result(ctx, ref, args)
+        if precise is not None:
+            return precise
+    name = _simple_name(ref)
     if not name:
         return {"error": "Provide `symbol` name."}
     defs = [s.get("id") for s in ctx.defs_named(name)]
-    if args.get("precise") is not False:
-        try:
-            from runtime import index_analysis
-
-            precise = index_analysis.scip_references(ctx, name)
-        except Exception:
-            precise = None
-        if precise is not None:
-            return {"repo": ctx.slug, "symbol": name, "definitions": defs, "references": precise, "source": "scip"}
     refs = _references(ctx, name)
-    return {"repo": ctx.slug, "symbol": name, "definitions": defs, "references": refs}
+    return {"repo": ctx.slug, "symbol": name, "definitions": defs, "references": refs, "source": "text"}
 
 
 def _module_parts(module: str) -> list[str]:
@@ -2537,6 +2554,8 @@ def format_graph_response(action: str, p: dict[str, Any]) -> str | None:
         total = sum(len(r["lines"]) for r in refs)
         defs = ", ".join(str(d) for d in p.get("definitions", [])[:5]) or "none indexed"
         lines = [f"repo={repo} symbol={p.get('symbol')} ({total} refs in {len(refs)} files; def: {defs}):"]
+        if p.get("scip_symbol"):
+            lines.append(f"  SCIP: {p['scip_symbol']}")
         lines.extend(f"  {r['file']}: {_fmt_lines(r['lines'])}" for r in refs[:60])
         if len(refs) > 60:
             lines.append(f"  ... +{len(refs) - 60} files")
@@ -2599,6 +2618,12 @@ def format_graph_response(action: str, p: dict[str, Any]) -> str | None:
 
 
 def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
+    from runtime import index_context
+
+    if action in index_context.ACTIONS:
+        return index_context.dispatch(action, args, env=env)
+    if action in index_live.ACTIONS:
+        return index_live.dispatch(action, args, env=env)
     if action == "hud":
         from runtime import hud
 
@@ -2708,17 +2733,26 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
             return {"error": "start_line and end_line must be positive integers."}
         if source_range.get("end_line", float("inf")) < source_range.get("start_line", 1):
             return {"error": "end_line must be at least start_line."}
+        if args.get("if_revision") is not None:
+            source_range["if_revision"] = args["if_revision"]
     if action == "invalidate_cache" and not repo_name:
         return {"error": "Provide explicit `repo` name to invalidate."}
     # Fast SQLite-first paths (avoid loading entire repo into memory for targeted queries)
     resolved = _resolve_repo_slug(repo_name, env=env)
     if resolved is not None:
         r_slug, r_meta = resolved
+        if action == "get_file_outline" and args.get("overlay_session"):
+            rel = index_live.buffer_path(Path(r_meta["source_root"]), args.get("file_path"))
+            overlays = index_live.overlay_texts(r_slug, args, env)
+            if rel in overlays:
+                symbols, _ = _extract_source(rel, overlays[rel])
+                return {"file": rel, "symbols": symbols, "overlay": True}
         if action == "search_text":
             files = _db_query_files(r_slug, env=env)
             if files is not None:
                 return _search_repo_text(r_slug, Path(r_meta["source_root"]), files, args, env)
         if action == "invalidate_cache":
+            index_live.forget_repo(r_slug, env)
             for ext in (".meta.json", ".json", ".db", ".db-wal", ".db-shm"):
                 try:
                     (index_dir(env) / f"{r_slug}{ext}").unlink(missing_ok=True)
@@ -2738,7 +2772,7 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
             q = str(args.get("query") or "").strip().lower()
             terms = [t for t in re.split(r"\s+", q) if t]
             limit = int(args.get("limit") or 20)
-            db_matches = _db_query_search_symbols(r_slug, terms, limit, env=env)
+            db_matches = _db_query_search_symbols(r_slug, terms, limit, scope=str(args.get("path") or ""), env=env)
             if db_matches is not None:
                 return {"repo": r_slug, "matches": db_matches}
         if action == "get_symbol_source":
@@ -2813,6 +2847,7 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
         return {"error": f"Repository `{repo_name}` not indexed. Call `index_folder` first."}
 
     if action == "invalidate_cache":
+        index_live.forget_repo(doc["repo"], env)
         for ext in (".meta.json", ".json", ".db", ".db-wal", ".db-shm"):
             p = index_dir(env) / f"{doc['repo']}{ext}"
             try:
@@ -2840,7 +2875,10 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
         q = str(args.get("query") or "").strip().lower()
         terms = [t for t in re.split(r"\s+", q) if t]
         scored: list[tuple[int, dict[str, Any]]] = []
+        scope = str(args.get("path") or "")
         for s in doc.get("symbols", []):
+            if scope and scope != "." and s["file"] != scope and not s["file"].startswith(scope + "/"):
+                continue
             hay = f"{s.get('qualified_name','')} {s.get('signature','')} {s.get('file','')}".lower()
             score = sum(3 if t in s.get("name", "").lower() else (1 if t in hay else 0) for t in terms)
             if score > 0:
@@ -3409,10 +3447,26 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[s
         return "menu", {"actions": items}
     if name == "route":
         task = str(arguments.get("task") or "").lower()
-        if any(k in task for k in ("purge", "clear archive", "delete archive")):
+        if task in _ACTIONS_MENU:
+            rec = task
+        elif "context manifest" in task:
+            rec = "get_context_manifest"
+        elif "hybrid search" in task or "search context" in task:
+            rec = "search_context"
+        elif "continue source" in task or "recut context" in task:
+            rec = "recut_context"
+        elif "fetch context" in task or "conditional source" in task:
+            rec = "fetch_context"
+        elif any(k in task for k in ("purge", "clear archive", "delete archive")):
             rec = "purge_sandbox"
         elif any(k in task for k in ("script", "codemod", "code mode", "parse every", "for each file")):
             rec = "run_script"
+        elif any(k in task for k in ("mixed search", "batch search", "search batch")):
+            rec = "code_search_batch"
+        elif any(k in task for k in ("exact slice", "line slice", "outline and slice", "batch outline")):
+            rec = "code_outline"
+        elif any(k in task for k in ("check profile", "parallel checks", "concurrent checks")):
+            rec = "run_checks"
         elif any(k in task for k in ("batch edit", "edit several", "edit many", "multiple edits", "replace across", "bulk replace")):
             rec = "code_edit"
         elif any(k in task for k in ("files that contain", "but not", "files containing", "multi-pattern")):
@@ -3425,6 +3479,18 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[s
             rec = "get_hotspots"
         elif any(k in task for k in ("history of", "who changed", "when did", "blame")):
             rec = "get_symbol_history"
+        elif any(k in task for k in ("cross-repo references", "cross-repository references", "references across repos")):
+            rec = "find_cross_repo_references"
+        elif "typed dependency" in task or "code graph" in task:
+            rec = "get_code_graph"
+        elif "test impact" in task or "impacted tests" in task:
+            rec = "get_test_impact"
+        elif any(k in task for k in ("lcov", "cobertura", "symbol coverage", "coverage report")):
+            rec = "get_symbol_coverage"
+        elif "ast pattern" in task or "structural match" in task:
+            rec = "find_structural_matches"
+        elif "index status" in task or "index freshness" in task:
+            rec = "index_status"
         elif any(k in task for k in ("untested", "no tests", "test coverage", "missing tests")):
             rec = "get_untested_symbols"
         elif any(k in task for k in ("implementations", "implements", "subclasses of", "implementers")):
@@ -3627,11 +3693,10 @@ def _serve_stdio() -> int:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) == 3 and args[0] == "index-dirty":
-        from runtime.index_queue import drain
         from runtime.tool_diagnostics import record_failure
 
         try:
-            completed = drain(index_dir() / "dirty", args[1], args[2], reindex_files)
+            completed = index_live.run_worker(args[1], args[2])
         except (OSError, ValueError, sqlite3.Error):
             completed = False
         if not completed:
@@ -3651,10 +3716,13 @@ def main(argv: list[str] | None = None) -> int:
         root = Path(os.path.expanduser(args[1])).resolve()
         cap = int(args[2]) if len(args) >= 3 and args[2].isdigit() else 5000
         if root.is_dir():
-            result = index_folder(str(root), max_files=cap)
-            if result.get("error"):
-                from runtime.tool_diagnostics import record_failure
+            from runtime.tool_diagnostics import record_failure
 
+            try:
+                completed = index_live.run_auto_index(root, cap)
+            except (OSError, ValueError, sqlite3.Error):
+                completed = False
+            if not completed:
                 record_failure("index", "", "auto-index", "index_write_error")
         return 0
     return _serve_stdio()

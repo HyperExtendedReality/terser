@@ -14,6 +14,7 @@ Commands:
   mcp-proxy -- <cmd>  Wrap a stdio MCP server and compress what it returns
   security-report  Secret-leak and config audit for this workspace
   dashboard     Generate/refresh local analytics dashboard
+  memory        Capture, query, edit, delete, or export workspace memory
   expand <id>   Retrieve full raw output from ~/.terser/archive/<id>.txt
   exec          Run explicit non-interactive argv with Codex command deltas
   config        Show or set Terser settings (show | set key=value ... | reset)
@@ -429,6 +430,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_status(eff_host, cwd, sub)
     if cmd == "config":
         return _cmd_config(sub)
+    if cmd == "memory":
+        from runtime.memory_cli import run_memory_cli
+
+        return run_memory_cli(cwd, sub)
     if cmd == "expand":
         if not sub:
             print("Usage: terse expand <archive-id|--last> [start_line end_line | --raw]", file=sys.stderr)
@@ -472,6 +477,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print(rmap)
         return 0
+    if cmd == "benchmark-workflow":
+        benchmark = _PLUGIN_ROOT / "scripts" / "benchmark_workflow.py"
+        if not benchmark.is_file():
+            print("Workflow benchmark script not found.", file=sys.stderr)
+            return 1
+        return subprocess.run([sys.executable, str(benchmark), *sub], check=False).returncode
     if cmd == "benchmark":
         codex_bench = host == "codex" or "--codex" in sub
         bench_py = _PLUGIN_ROOT / "scripts" / ("benchmark_codex.py" if codex_bench else "benchmark.py")
@@ -573,6 +584,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             path = analytics.write_dashboard(
                 eff_host, open_browser="--no-open" not in sub, price_in=price_in, reread_turns=reread,
+                memory_workspace=cwd if "--memory" in sub else None,
             )
             print(f"Dashboard: {path}")
         return 0

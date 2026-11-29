@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
-import os
 import queue
 import shutil
 import subprocess
 import threading
 from pathlib import Path
 from typing import Any
+
+from .host_probe import COUNTER_TOOLS, probe_mcp
 
 
 def _app_status(codex: str, cwd: str) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
@@ -66,21 +67,7 @@ def _probe_mcp(root: Path, cwd: str) -> int:
     def expand(arg: str) -> str:
         return arg.replace("${PLUGIN_ROOT}", str(root)).replace("${CLAUDE_PLUGIN_ROOT}", str(root))
     command = [expand(server["command"]), *(expand(arg) for arg in server["args"])]
-    rpc = (
-        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}\n'
-        '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
-        '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
-        '{"jsonrpc":"2.0","id":3,"method":"ping"}\n'
-    )
-    run = subprocess.run(command, input=rpc, cwd=cwd, env=dict(os.environ, **server.get("env", {})),
-                         text=True, encoding="utf-8", capture_output=True, timeout=5, check=True)
-    results = {item.get("id"): item.get("result") for item in map(json.loads, run.stdout.splitlines())}
-    if results[1]["serverInfo"]["name"] != "terser-index" or results[3] != {}:
-        raise ValueError("Unexpected MCP handshake")
-    names = {tool["name"] for tool in results[2]["tools"]}
-    if names != {"menu", "route", "order", "index_folder", "search_symbols", "get_symbol_source"}:
-        raise ValueError("Unexpected MCP tool surface")
-    return len(names)
+    return probe_mcp(command, server.get("env", {}), cwd)
 
 
 def run(root: Path, cwd: str) -> bool:
@@ -119,11 +106,11 @@ def run(root: Path, cwd: str) -> bool:
             print("  [WARN] Codex returned duplicate Terser plugin hook registrations")
         installed_server = next((server for server in servers if server.get("pluginId") == "terser@terser"), None)
         if installed_server is not None:
-            tools = len(installed_server.get("tools", {}))
-            if tools == 6:
+            tools = set(installed_server.get("tools") or {})
+            if tools == COUNTER_TOOLS:
                 print("  [PASS] Codex MCP registration: 6 tools discovered by the host")
             else:
-                print(f"  [FAIL] Codex MCP registration: {installed_server.get('toolsError') or f'{tools} tools discovered'}")
+                print(f"  [FAIL] Codex MCP registration: {installed_server.get('toolsError') or f'{len(tools)} tools discovered with unexpected names'}")
                 ok = False
         elif plugin_hooks and not global_mcp:
             print("  [WARN] Codex MCP registration: the host did not report the plugin server")

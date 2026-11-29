@@ -1,0 +1,106 @@
+"""Regression coverage for typed edges and exact SCIP selection."""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from runtime import index_mcp
+
+
+def _uint(value: int) -> bytes:
+    if value < 128:
+        return bytes([value])
+    return bytes([value & 127 | 128]) + _uint(value >> 7)
+
+
+def _field(number: int, value: bytes) -> bytes:
+    return _uint(number << 3 | 2) + _uint(len(value)) + value
+
+
+def _doc(path: str, *occurrences: tuple[str, int, bool]) -> bytes:
+    data = _field(1, path.encode())
+    for identity, line, is_def in occurrences:
+        occurrence = _field(1, _uint(line - 1) + b"\x00\x01") + _field(2, identity.encode())
+        data += _field(2, occurrence + b"\x18" + bytes([is_def]))
+    return _field(2, data)
+
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = {"TERSER_HOME": str(self.root / "state"), "TERSER_INDEX_PATH": str(self.root / "index")}
+        self.repo = self._index("producer", {
+            "alpha.py": "def run():\n    return 1\n",
+            "beta.py": "def run():\n    return 2\n",
+            "service.py": "from alpha import run as first\n\ndef provide():\n    return first()\n",
+            "tests/test_service.py": "from service import provide\n\ndef test_provide():\n    assert provide() == 1\n",
+            "notes.py": "# first()\nexample = 'first()'\n",
+        })
+
+    def _index(self, folder: str, files: dict[str, str]) -> str:
+        root = self.root / folder
+        for rel, text in files.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        return index_mcp.index_folder(str(root), env=self.env)["repo"]
+
+    def action(self, action: str, **args):
+        return index_mcp.dispatch_action(action, dict({"repo": self.repo}, **args), env=self.env)
+
+    def test_graph_and_test_impact_follow_import_alias(self):
+        graph = self.action("get_code_graph", symbol="alpha.py::run", direction="in")
+        self.assertEqual([(edge["source"], edge["target"], edge["line"]) for edge in graph["edges"]], [
+            ("service.py::provide", "alpha.py::run", 4),
+            ("tests/test_service.py::test_provide", "service.py::provide", 4),
+        ])
+        self.assertTrue(all(edge["provenance"] == "python-ast" and edge["kind"] == "calls" for edge in graph["edges"]))
+        impact = self.action("get_test_impact", symbol="alpha.py::run")
+        self.assertEqual(impact["tests"][0]["depth"], 2)
+        self.assertEqual(impact["tests"][0]["evidence"][0]["file"], "tests/test_service.py")
+        self.assertEqual(self.action("get_test_impact", symbol="beta.py::run")["tests"], [])
+        self.assertIn("error", self.action("get_code_graph", symbol="run"))
+        matches = self.action("find_structural_matches", kind="call", name="first")["matches"]
+        self.assertEqual([(match["file"], match["line"]) for match in matches], [("service.py", 4)])
+
+    def test_report_coverage_counts_only_measured_lines_in_range(self):
+        report = self.root / "producer" / "lcov.info"
+        report.write_text("SF:service.py\nDA:1,25\nDA:3,1\nDA:4,0\nend_of_record\n", encoding="utf-8")
+        hit = self.action("get_symbol_coverage", symbol="service.py::provide")
+        self.assertEqual((hit["measured_lines"], hit["covered_lines"], hit["uncovered_lines"], hit["percent"]),
+                         (2, 1, [4], 50.0))
+        self.assertIsNone(self.action("get_symbol_coverage", symbol="beta.py::run")["percent"])
+
+    def test_scip_overloads_scope_and_cross_repo_identity(self):
+        alpha = "scip-python python producer 1 alpha/run()."
+        beta = "scip-python python producer 1 beta/run()."
+        producer = self.root / "producer" / "index.scip"
+        producer.write_bytes(
+            _doc("alpha.py", (alpha, 1, True)) + _doc("beta.py", (beta, 1, True))
+            + _doc("service.py", (alpha, 4, False))
+        )
+        self.assertEqual(self.action("import_scip")["imported"], 3)
+        self.assertCountEqual(self.action("find_references", symbol="run")["candidates"], [alpha, beta])
+        self.assertEqual(self.action("find_references", symbol="beta.py::run")["references"], [])
+        self.assertEqual(self.action("find_references", symbol=alpha, path_prefix="alpha.py")["references"], [])
+        self.assertEqual(self.action("find_references", symbol="alpha.py::run")["references"],
+                         [{"file": "service.py", "lines": [4]}])
+        typed = self.action("get_code_graph", symbol=alpha, direction="in", kinds=["references"])
+        self.assertEqual([(edge["kind"], edge["provenance"]) for edge in typed["edges"]],
+                         [("references", "scip")])
+
+        consumer = self._index("consumer", {"entry.py": "from alpha import run\nrun()\n"})
+        (self.root / "consumer" / "index.scip").write_bytes(
+            _doc("entry.py", (alpha, 2, False), (beta, 1, False))
+        )
+        self.assertEqual(self.action("import_scip", repo=consumer)["imported"], 2)
+        cross = self.action("find_cross_repo_references", symbol="alpha.py::run", repos=[consumer])
+        self.assertEqual(cross["matches"], [{"repo": consumer, "file": "entry.py", "line": 2,
+                                            "kind": "reference", "provenance": "scip"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

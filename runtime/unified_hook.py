@@ -78,6 +78,7 @@ from runtime.config import (
     atomic_write_json,
     ensure_vendor_paths,
     load_config,
+    normalize_workspace,
     record_funnel_event,
     record_savings,
     state_home,
@@ -614,13 +615,24 @@ def _touch_lease(name: str, env: dict[str, str]) -> bool:
 
 def _trigger_background_fold(host: str, payload: dict[str, Any], env: dict[str, str]) -> None:
     """Spawn ONE lease-debounced background worker to run TO rollup + TE fold."""
-    if not _touch_lease(f"rollup-{host}", env):
-        return
+    rollup_due = _touch_lease(f"rollup-{host}", env)
+    if not rollup_due:
+        cfg = load_config(env)
+        ws = _workspace(payload, env)
+        sid = _session_id(payload, host)
+        if not cfg.get("memory") or cfg.get("shadow") or not ws or not sid:
+            return
+        episode_key = hashlib.sha256(
+            json.dumps([host, normalize_workspace(ws), sid]).encode("utf-8")
+        ).hexdigest()[:24]
+        if not _touch_lease(f"episode-{episode_key}", env):
+            return
+        payload = dict(payload, _terser_episode_only=True)
     # Persist payload to a short-lived temp file so the detached worker has full context
     worker_dir = state_home(env) / "jobs"
     try:
         worker_dir.mkdir(parents=True, exist_ok=True)
-        job_file = worker_dir / f"{host}-{os.getpid()}-{int(time.time())}.json"
+        job_file = worker_dir / f"{host}-{os.getpid()}-{time.time_ns()}.json"
         job_file.write_text(json.dumps(payload), encoding="utf-8")
     except OSError:
         return
@@ -645,6 +657,27 @@ def _run_background_fold(host: str, job_path: str, env: dict[str, str]) -> None:
             p.unlink(missing_ok=True)
     except Exception:
         pass
+
+    cfg = load_config(env)
+    if cfg.get("memory") and not cfg.get("shadow"):
+        try:
+            from runtime import context_sandbox
+            from runtime.memory import MemoryStore
+
+            workspace = _workspace(payload, env)
+            session_id = _session_id(payload, host)
+            events = context_sandbox.session_episode_events(workspace, session_id, env=env)
+            if events:
+                text = "\n".join(f"{kind.title()}: {summary}" for _, kind, summary in events)
+                evidence_ids = ", ".join(str(event_id) for event_id, _, _ in events)
+                MemoryStore(workspace, env).capture_episode(
+                    text, session_id=session_id, source=host,
+                    evidence=f"{host} session event IDs {evidence_ids}",
+                )
+        except Exception:
+            pass
+    if payload.get("_terser_episode_only"):
+        return
 
     ensure_vendor_paths()
 
@@ -1360,7 +1393,7 @@ def handle_post_tool_use(
         if is_err and ws and not cfg.get("shadow"):
             from runtime import context_sandbox
 
-            err_snip = str(payload.get("error") or "")[:120]
+            err_snip = context_sandbox.redact_text(str(payload.get("error") or ""), is_command=True)[:120]
             context_sandbox.record_session_event(sid, ws, "error", f"{tool_name}: {err_snip}", env=env)
 
         loop_guard.record_tool_event(sid, tool_name, args, is_error=is_err, cfg=cfg, env=env)
@@ -1644,7 +1677,7 @@ def handle_post_tool_use(
         if ws_err:
             from runtime import context_sandbox
 
-            err_snip = str(payload.get("error") or "")[:120]
+            err_snip = context_sandbox.redact_text(str(payload.get("error") or ""), is_command=True)[:120]
             context_sandbox.record_session_event(sid, ws_err, "error", f"{tool_name}: {err_snip}", env=env)
     nudge = loop_guard.record_tool_event(sid, tool_name, tool_input, is_error=is_err, cfg=cfg, env=env)
     if nudge:

@@ -1135,6 +1135,7 @@ def dashboard_html(
     *,
     price_in: float | None = None,
     reread_turns: float = DEFAULT_REREAD_TURNS,
+    memory_workspace: str | None = None,
 ) -> str:
     price = pricing(price_in=price_in)
     since = time.time() - days * 86400
@@ -1177,6 +1178,27 @@ def dashboard_html(
         f"<td>{s.turns}</td><td>${session_cost(s, price):.2f}</td><td>{g[0]} {g[1]}</td><td>{e(g[2][0] if g[2] else '-')}</td></tr>"
         for s, g in zip(sessions[:15], grades[:15])
     ) or "<tr><td colspan=6 class='muted'>No transcripts for this host.</td></tr>"
+    memory_panel = ""
+    if memory_workspace:
+        from sqlite3 import Error as SQLiteError
+
+        from runtime.memory import MemoryStore
+
+        try:
+            records = MemoryStore(memory_workspace, env).recall(limit=12)
+            rows = "".join(
+                f"<tr><td>{e(str(record['kind']))}</td><td>{e(str(record['text']))}</td>"
+                f"<td>{e(str(record['evidence']))}</td></tr>"
+                for record in records
+            )
+            body = rows or '<tr><td colspan="3">No workspace memories yet.</td></tr>'
+        except (OSError, ValueError, SQLiteError):
+            body = '<tr><td colspan="3">Workspace memory could not be read.</td></tr>'
+        memory_panel = (
+            '<br><div class="card wrap"><h3>Workspace memory</h3><table>'
+            '<tr><th>Kind</th><th>Record</th><th>Evidence</th></tr>'
+            + body + '</table></div>'
+        )
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Terser Dashboard</title><style>{_DASH_CSS}</style></head><body><main>
 <h1>Terser Dashboard</h1><div class="muted">Last {days:g} days · host {e(host)} · generated {e(time.strftime('%Y-%m-%d %H:%M'))}</div>
@@ -1184,7 +1206,7 @@ def dashboard_html(
 <div class="card wrap"><h3>Savings by layer</h3><table><tr><th>Layer</th><th>Events</th><th>Saved</th><th></th></tr>{cat_rows}</table></div><br>
 <div class="card wrap"><h3>Savings by day</h3><table>{day_rows}</table></div><br>
 <div class="card wrap"><h3>Recent sessions</h3><table><tr><th>Started</th><th>Project</th><th>Turns</th><th>Est. cost</th><th>Grade</th><th>Top issue</th></tr>{sess_rows}</table></div>
-<p class="muted">{e(_assumptions(price, reread_turns))}</p></main></body></html>"""
+{memory_panel}<p class="muted">{e(_assumptions(price, reread_turns))}</p></main></body></html>"""
 
 
 def write_dashboard(
@@ -1194,10 +1216,17 @@ def write_dashboard(
     env: dict[str, str] | None = None,
     price_in: float | None = None,
     reread_turns: float = DEFAULT_REREAD_TURNS,
+    memory_workspace: str | None = None,
 ) -> Path:
     out = state_home(env) / "dashboard.html"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(dashboard_html(host, env=env, price_in=price_in, reread_turns=reread_turns), encoding="utf-8")
+    out.write_text(
+        dashboard_html(
+            host, env=env, price_in=price_in, reread_turns=reread_turns,
+            memory_workspace=memory_workspace,
+        ),
+        encoding="utf-8",
+    )
     if open_browser:
         try:
             webbrowser.open(out.as_uri())

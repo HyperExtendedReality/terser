@@ -98,7 +98,7 @@ def _match(lang: str, line: str) -> bool:
     return False
 
 
-def outline(text: str, file_path: str) -> str | None:
+def outline(text: str, file_path: str, *, min_rows: int = 3) -> str | None:
     """Return a skeleton of ``text`` or ``None`` when no useful outline exists."""
     ext = Path(file_path).suffix.lower()
     lang = _LANG_BY_EXT.get(ext)
@@ -139,7 +139,7 @@ def outline(text: str, file_path: str) -> str | None:
         if len(rows) >= _MAX_ROWS:
             rows.append("... (more symbols follow)")
             break
-    if len(rows) < 3:
+    if len(rows) < min_rows:
         return None
     head = f"imports: {imports} line(s) from L{first_import}" if imports else ""
     return "\n".join(([head] if head else []) + rows)

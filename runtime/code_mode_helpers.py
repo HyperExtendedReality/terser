@@ -30,10 +30,12 @@ import csv as _csv
 import configparser
 import difflib
 import fnmatch
+import hashlib
 import io
 import json as _json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
@@ -50,6 +52,7 @@ ROOT: Path = Path.cwd()
 APPLY = False
 _REPO = ""
 _staged: dict[Path, tuple[str, str]] = {}  # path -> (original text, new text)
+_created: set[Path] = set()
 _bytes_read = 0
 _files_cache: list[str] | None = None
 
@@ -73,6 +76,7 @@ def _init(root: str, apply: bool, repo: str = "") -> None:
     APPLY = bool(apply)
     _REPO = repo
     _staged.clear()
+    _created.clear()
     _bytes_read = 0
     _files_cache = None
 
@@ -311,6 +315,10 @@ def _stage(p: Path, new_text: str) -> None:
     original = ""
     if p.is_file():
         original = p.read_bytes().decode("utf-8", errors="strict")
+    elif not p.exists():
+        _created.add(p)
+    else:
+        raise CodeModeError(f"{_rel(p)} is not a regular file")
     _staged[p] = (original, new_text)
 
 
@@ -346,16 +354,33 @@ def write(path: str, text: str) -> None:
     _stage(_resolve(path), text)
 
 
-def edit_symbol(symbol_id: str, new_source: str) -> None:
+def require_revision(path: str, expected: str) -> None:
+    p = _resolve(path)
+    if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
+        raise CodeModeError("expected_revision must be a lowercase SHA-256 file hash")
+    if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != expected:
+        raise CodeModeError(f"{_rel(p)} changed since the requested revision")
+
+
+def edit_symbol(symbol_id: str, new_source: str, *, expected_revision: str | None = None) -> None:
     """Replace a whole indexed symbol (its exact line span) with ``new_source``."""
     res = _index().dispatch_action("get_symbol_source", {"repo": _repo(), "symbol_id": symbol_id})
     if "error" in res:
         raise CodeModeError(res["error"])
     p = _resolve(str(res.get("file") or ""))
     start, end = int(res["start_line"]), int(res["end_line"])
+    indexed_revision = res.get("_revision")
+    if expected_revision is not None:
+        require_revision(str(p), expected_revision)
+    if indexed_revision:
+        require_revision(str(p), indexed_revision)
     text = _current(p)
     nl = "\r\n" if "\r\n" in text else "\n"
     body = text.splitlines(keepends=True)
+    if p in _staged:
+        original = _staged[p][0].splitlines(keepends=True)
+        if body[start - 1:end] != original[start - 1:end] or len(body) != len(original):
+            raise CodeModeError(f"{_rel(p)} symbol span changed during staging")
     replacement = new_source.replace("\r\n", "\n").rstrip("\n").replace("\n", nl) + nl
     body[start - 1:end] = [replacement]
     _stage(p, "".join(body))
@@ -381,10 +406,18 @@ def diffstat() -> list[str]:
 
 def _write_atomic(p: Path, text: str) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.terser-tmp")
-    with open(tmp, "w", encoding="utf-8", newline="") as fh:
-        fh.write(text)
-    os.replace(tmp, p)
+    mode = stat.S_IMODE(p.stat().st_mode) if p.is_file() else None
+    tmp = p.with_name(f".{p.name}.{os.urandom(8).hex()}.terser-tmp")
+    with tmp.open("x", encoding="utf-8", newline="") as stream:
+        try:
+            stream.write(text)
+            stream.close()
+            if mode is not None:
+                tmp.chmod(mode)
+            os.replace(tmp, p)
+        finally:
+            stream.close()
+            tmp.unlink(missing_ok=True)
 
 
 def _finish(stream: Any = None) -> list[str]:
@@ -394,6 +427,13 @@ def _finish(stream: Any = None) -> list[str]:
     edited: list[str] = []
     if changed:
         if APPLY:
+            for p, before, _ in changed:
+                unchanged = (
+                    not p.exists() if p in _created
+                    else p.is_file() and p.read_bytes() == before.encode("utf-8")
+                )
+                if not unchanged:
+                    raise CodeModeError(f"{_rel(p)} changed during staging")
             for p, _, after in changed:
                 _write_atomic(p, after)
                 edited.append(str(p))

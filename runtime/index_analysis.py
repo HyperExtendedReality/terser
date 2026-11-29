@@ -39,11 +39,13 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from runtime import index_graph
+
 ANALYSIS_ACTIONS = frozenset({
     "get_hotspots", "get_symbol_history", "get_untested_symbols", "get_class_hierarchy",
     "find_implementations", "find_similar_symbols", "get_symbol_diff", "get_pr_risk_profile",
     "get_layer_violations", "list_workspaces", "import_scip",
-})
+}) | index_graph.ACTIONS.keys()
 
 _CALLABLE_KINDS = frozenset({
     "function", "def", "fn", "func", "method", "class", "struct", "interface", "trait", "enum",
@@ -111,14 +113,7 @@ def glob_match(rel: str, pattern: str) -> bool:
 def _ctx(args: dict[str, Any], env: dict[str, str] | None) -> Any:
     from runtime import index_mcp
 
-    ctx = index_mcp._graph_ctx(args, env)
-    if isinstance(ctx, dict):
-        return ctx
-    prefix = str(args.get("path_prefix") or "").strip().strip("/")
-    if prefix:
-        ctx.files = [f for f in ctx.files if f == prefix or f.startswith(prefix + "/")]
-        ctx.symbols = [s for s in ctx.symbols if str(s.get("file", "")).startswith(prefix + "/") or s.get("file") == prefix]
-    return ctx
+    return index_mcp._graph_ctx(args, env)
 
 
 def _is_test(rel: str, extra_globs: list[str]) -> bool:
@@ -688,19 +683,23 @@ def _fields(buf: bytes):
     while i < n:
         key, i = _varint(buf, i)
         field, wire = key >> 3, key & 7
+        if field == 0:
+            raise ValueError("invalid field number")
         if wire == 0:
             val, i = _varint(buf, i)
             yield field, wire, val
         elif wire == 2:
             ln, i = _varint(buf, i)
+            if ln > n - i:
+                raise ValueError("truncated length-delimited field")
             yield field, wire, buf[i:i + ln]
             i += ln
-        elif wire == 1:
-            yield field, wire, buf[i:i + 8]
-            i += 8
-        elif wire == 5:
-            yield field, wire, buf[i:i + 4]
-            i += 4
+        elif wire in (1, 5):
+            size = 8 if wire == 1 else 4
+            if size > n - i:
+                raise ValueError("truncated fixed-width field")
+            yield field, wire, buf[i:i + size]
+            i += size
         else:
             raise ValueError(f"unsupported wire type {wire}")
 
@@ -717,9 +716,20 @@ def scip_symbol_name(symbol: str) -> str:
     """Simple name from a SCIP symbol string (`... pkg/Foo#bar().` -> `bar`)."""
     if symbol.startswith("local "):
         return ""
-    s = re.sub(r"\([^)]*\)", "", symbol.rstrip(".#/:!"))
-    parts = [p for p in re.split(r"[/#.:`\s]", s) if p]
-    return parts[-1].strip("`") if parts else ""
+    descriptors = _scip_descriptors(symbol)
+    return descriptors[-1] if descriptors else ""
+
+
+def _scip_descriptors(symbol: str) -> list[str]:
+    # The first four fields are scheme, manager, package, and version.
+    # Spaces inside package fields are escaped as doubled spaces.
+    header = re.match(r"(?:[^ ]+(?:  [^ ]+)* ){4}", symbol)
+    if header is None:
+        return []
+    body = symbol[header.end():]
+    parts = re.findall(r"`(?:[^`]|\x60\x60)*`|[^/#.:`()[\]!]+|\([^)]*\)", body)
+    return [p[1:-1].replace("``", "`") if p.startswith("`") else p
+            for p in parts if not p.startswith("(")]
 
 
 def parse_scip(data: bytes) -> list[tuple[str, str, str, int, int]]:
@@ -731,21 +741,22 @@ def parse_scip(data: bytes) -> list[tuple[str, str, str, int, int]]:
         rel, occs = "", []
         for f2, w2, v2 in _fields(val):
             if f2 == 1 and w2 == 2:
-                rel = v2.decode("utf-8", "replace")
+                rel = v2.decode("utf-8", "replace").replace("\\", "/")
             elif f2 == 2 and w2 == 2:
                 occs.append(v2)
         for occ in occs:
             rng: list[int] = []
             sym, roles = "", 0
             for f3, w3, v3 in _fields(occ):
-                if f3 == 1:
-                    rng = _packed(v3) if w3 == 2 else rng + [v3]
+                if f3 == 1 and w3 in (0, 2):
+                    rng.extend(_packed(v3) if w3 == 2 else [v3])
                 elif f3 == 2 and w3 == 2:
                     sym = v3.decode("utf-8", "replace")
                 elif f3 == 3 and w3 == 0:
                     roles = v3
             name = scip_symbol_name(sym)
-            if rel and sym and name and rng:
+            if (rel and not rel.startswith("/") and ":" not in rel and ".." not in rel.split("/")
+                    and sym and name and len(rng) in (3, 4) and all(v < 2**31 for v in rng)):
                 rows.append((sym, name, rel, int(rng[0]) + 1, 1 if roles & 1 else 0))
     return rows
 
@@ -764,13 +775,14 @@ def import_scip(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         return {"error": f"SCIP file not found: {path} (generate one with scip-python, scip-typescript, rust-analyzer scip, ...)."}
     try:
         rows = parse_scip(path.read_bytes())
-    except (ValueError, IndexError) as exc:
+    except (OSError, ValueError, IndexError) as exc:
         return {"error": f"Could not decode SCIP index: {exc}"}
     dbp = _scip_db(ctx)
     try:
         with closing(sqlite3.connect(str(dbp), timeout=5.0)) as conn, conn:
             conn.execute("CREATE TABLE IF NOT EXISTS scip_occ (symbol TEXT, name TEXT, file TEXT, line INTEGER, is_def INTEGER)")
             conn.execute("CREATE INDEX IF NOT EXISTS scip_occ_name ON scip_occ(name)")
+            conn.execute("CREATE INDEX IF NOT EXISTS scip_occ_identity ON scip_occ(symbol, is_def)")
             conn.execute("DELETE FROM scip_occ")
             conn.executemany("INSERT INTO scip_occ VALUES (?, ?, ?, ?, ?)", rows)
     except sqlite3.Error as exc:
@@ -778,26 +790,76 @@ def import_scip(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     return {"imported": len(rows), "symbols": len({r[0] for r in rows}), "files": len({r[2] for r in rows}), "source": str(path)}
 
 
-def scip_references(ctx: Any, name: str) -> list[dict[str, Any]] | None:
-    """Precise references for ``name`` from an imported SCIP index, or None when absent."""
+def _scip_occurrences(ctx: Any, column: str, value: str) -> list[tuple[str, str, int, int]]:
     dbp = _scip_db(ctx)
     if not dbp.is_file():
-        return None
+        return []
     try:
         with closing(sqlite3.connect(str(dbp), timeout=3.0)) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scip_occ'").fetchone():
-                return None
-            rows = conn.execute("SELECT file, line FROM scip_occ WHERE name = ? AND is_def = 0", (name,)).fetchall()
+            rows = conn.execute(
+                f"SELECT symbol, file, line, is_def FROM scip_occ WHERE {column} = ?", (value,)
+            ).fetchall()
     except sqlite3.Error:
-        return None
+        return []
+    return rows
+
+
+def scip_reference_result(ctx: Any, ref: str, args: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve one SCIP identifier before looking up its occurrences."""
+    from runtime import index_mcp
+
+    exact = _scip_occurrences(ctx, "symbol", ref)
+    if not exact and len(ref.split()) >= 5:
+        return {"error": f"SCIP symbol not found: {ref}"}
+    name = scip_symbol_name(ref) if exact else index_mcp._simple_name(ref)
+    rows = exact or _scip_occurrences(ctx, "name", name)
+    files = set(ctx.files)
+    definitions = [s for s in ctx.symbols if ref in (s.get("id"), s.get("qualified_name"))]
+    file = str(args.get("file_path") or "").replace("\\", "/")
+    if file:
+        definitions = [s for s in (definitions or ctx.defs_named(name)) if s.get("file") == file]
+    if rows and not exact and (file or "::" in ref or "." in ref):
+        locations = {(s["file"], s["start_line"]) for s in definitions}
+        identities = {sid for sid, rel, line, is_def in rows if is_def and (rel, line) in locations}
+        if len(identities) != 1 and definitions:
+            qualified = {tuple(str(s["qualified_name"]).split(".")) for s in definitions}
+            identities = {sid for sid in identities if any(
+                tuple(_scip_descriptors(sid)[-len(q):]) == q for q in qualified if len(q) > 1
+            )} or identities
+        if not identities:
+            return {"error": f"No SCIP definition matches `{ref}`. Pass a full SCIP symbol or use precise=false."}
+        rows = [row for row in rows if row[0] in identities]
+    elif rows and not exact and args.get("path_prefix"):
+        scoped_defs = {sid for sid, rel, _, is_def in rows if is_def and rel in files}
+        scoped_refs = {sid for sid, rel, _, _ in rows if rel in files}
+        rows = [row for row in rows if row[0] in (scoped_defs or scoped_refs)]
     if not rows:
         return None
+    identities = sorted({row[0] for row in rows})
+    if len(identities) != 1:
+        return {"error": f"Ambiguous SCIP symbol `{ref}`. Pass a full SCIP symbol or indexed symbol ID.",
+                "candidates": identities[:30]}
     by_file: dict[str, list[int]] = {}
-    for rel, line in rows:
-        by_file.setdefault(str(rel), []).append(int(line))
+    definition_sites = []
+    for _, rel, line, is_def in sorted(set(rows)):
+        if rel not in files:
+            continue
+        if is_def:
+            definition_sites.append({"file": rel, "line": line})
+        else:
+            by_file.setdefault(rel, []).append(line)
     out = [{"file": f, "lines": sorted(set(ls))} for f, ls in by_file.items()]
     out.sort(key=lambda r: (-len(r["lines"]), r["file"]))
-    return out
+    def_locations = {(site["file"], site["line"]) for site in definition_sites}
+    defs = definitions or ctx.defs_named(name)
+    return {"repo": ctx.slug, "symbol": name, "scip_symbol": identities[0], "source": "scip",
+            "definitions": [s["id"] for s in defs if (s["file"], s["start_line"]) in def_locations],
+            "definition_sites": definition_sites, "references": out}
+
+
+def scip_references(ctx: Any, name: str) -> list[dict[str, Any]] | None:
+    result = scip_reference_result(ctx, name, {})
+    return result.get("references") if result else None
 
 
 # ---------------------------------------------------------------------------
@@ -811,6 +873,7 @@ _HANDLERS = {
     "get_symbol_diff": get_symbol_diff, "get_pr_risk_profile": get_pr_risk_profile,
     "get_layer_violations": get_layer_violations, "list_workspaces": list_workspaces,
     "import_scip": import_scip,
+    **index_graph.ACTIONS,
 }
 
 

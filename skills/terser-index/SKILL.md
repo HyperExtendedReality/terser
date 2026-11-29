@@ -9,7 +9,7 @@ description: Symbol-first AST navigation, source retrieval, blast radius, and sa
 
 1. **Discover / route**: `route(task="...")` recommends an action; `menu(query="...")` prints exact arg shapes.
 2. **Locate symbols**: `search_symbols` → then fetch ONLY the exact body with `get_symbol_source` (`symbol_id`, optional `start_line`/`end_line`). Batch several with `get_symbols` (`symbol_ids`).
-3. **One-call task context**: `assemble_task_context` (`task`, `token_budget`).
+3. **Task context**. Use `assemble_task_context` (`task`, `token_budget`) for source in one call. Use `search_context` (`query`, optional `path` and `limit`) to rank symbol and text hits together, or `get_context_manifest` (optional `task`, `path`, and `limit`) for exact ranges and their revisions. Read a range with `fetch_context` (`path`, `start_line`, `end_line`, optional `limit`), and pass the previous revision as `if_revision` when you already have the source. Use `recut_context` with a new range or a returned `next_cursor`. A cursor becomes stale when the source file changes.
 4. **Structure**: `get_repo_outline`, `get_file_tree`, `get_file_outline` (`file_path`), `search_text` (`query`, `path`, `limit`, `case_sensitive`). Set `regex: true`, `glob`, or `live: true` for live ripgrep.
 5. **Usage & graph**:
    - `find_references` (`symbol`): every line using the name, definition lines excluded.
@@ -25,11 +25,14 @@ description: Symbol-first AST navigation, source retrieval, blast radius, and sa
 7. **Review**: `get_changed_symbols` (`ref` default worktree vs index, `staged`, `include_untracked`) maps `git diff` hunks to symbols; `find_dead_code` (`limit`, `include_tests`) lists symbols whose name is never referenced. Both are name-based: dynamic dispatch and reflection are not seen.
 8. **Archived output** (from compressed tool results): `search_sandbox` (`archive_id` or `--last`, `query`) runs Porter + trigram search merged by reciprocal rank fusion, and retries once with a spelling correction when nothing matches; `expand_sandbox` reads a line range (omit lines for the full text); `index_sandbox_file` (`path`) indexes a large doc or log; `purge_sandbox` deletes by `archive_id`, `session`, or `all: true`.
 9. **Commands**: `execute_filtered` (`argv`, `intent`, `cwd`) runs a safe command and returns only the matching parts of large output. `execute_batch` (`commands` list, `queries`, `cwd`) runs up to 8 commands in one call the same way.
-10. **Index maintenance**: Git repos are indexed in the background at startup and refreshed during active sessions (up to `index_auto_init_max_files`). Reuse the repo ID on follow-ups. For other folders, or to force a refresh: `order(action="index_folder", args={"path": "<abs-path>"})`. `list_repos` lists indexes; `invalidate_cache` (`repo`) deletes one.
+10. **Index maintenance**: Git repos are indexed in the background at startup and refreshed during active sessions (up to `index_auto_init_max_files`). Reuse the repo ID on follow-ups. For other folders, or to force a refresh: `order(action="index_folder", args={"path": "<abs-path>"})`. `list_repos` lists indexes; `invalidate_cache` (`repo`) deletes one. Use `index_status` to see queued changes, watch activity, and the last reconciliation. An editor can call `overlay_update` with a file, buffer version, text, and `overlay_session`. Pass the same session to `get_file_outline` or literal `search_text` to see that buffer, then call `overlay_clear` with a newer version when the buffer is saved or closed.
 11. **Code Mode** (the work runs locally; only the result comes back):
     - `run_script` (`code`, `language` python|node|bash|powershell, `intent`, `apply`): write a short script instead of reading files. Python scripts get `t`: `t.files(glob)`, `t.grep(rx, glob)`, `t.count(rx, glob)`, `t.symbols(q)`, `t.source(id)`, `t.refs(name)`, `t.read(p, start, end)`, `t.json/toml/csv/ini/py_ast(p)`, and staged edits `t.replace(p, old, new)`, `t.sub(p, rx, repl)`, `t.write(p, text)`, `t.edit_symbol(id, src)`. Print only what you need. Edits come back as a diff unless `apply: true`; a script that fails writes nothing.
     - `code_search` (`all`, `any`, `none` regex lists, `glob`, `mode` files|count|hits): "files that use X but not Y" in one call.
-    - `code_edit` (`edits`: `{path, old, new}`, `{path|glob, pattern, repl}`, `{symbol_id, source}`, `{path, content}`; `apply`): many edits in one call, checked together, written all-or-nothing.
+    - `code_edit` (`edits`: `{path, old, new}`, `{path|glob, pattern, repl}`, `{symbol_id, source}`, `{path, content}`; `apply`): stages and validates edits before writing. Set `expected_revision` on a path or symbol edit to require a matching SHA-256 file hash.
+    - `code_search_batch` takes up to eight mixed `code_search`, `search_symbols`, or `search_text` queries with per-query results.
+    - `code_outline` combines declaration outlines (`paths`) and exact source ranges (`slices`) in one call.
+    - `run_checks` runs independent named command profiles in parallel and returns exit statuses and diagnostics. Supply profiles as `verify` when applying `code_edit` to run checks after writing.
     - `code_query` (`path`, `select` dotted path like `dependencies.*` or `items[0].name`, or `outline: true`): values from JSON/JSONL/TOML/CSV/INI without reading the file.
     - `fetch_and_index` (`url`, `query`): fetch a page once, archive it, get its outline plus matching sections; follow up with `search_sandbox`.
 12. **Analysis** (all accept `path_prefix` to scope a monorepo member):
@@ -38,6 +41,8 @@ description: Symbol-first AST navigation, source retrieval, blast radius, and sa
     - `get_class_hierarchy` / `find_implementations` (`symbol`): ancestors, descendants, implementers.
     - `get_symbol_diff` (`symbol`, `ref`): one symbol's change. `get_pr_risk_profile` (`base`): changed symbols scored by refs, tests, churn, size.
     - `get_layer_violations` (`layers` or `[[layers]]` in `.terser/config.toml`), `list_workspaces`, `import_scip` (`path`: a `.scip` file, after which `find_references` is compiler-precise).
+    - `get_code_graph` traverses typed dependency edges with source locations and provenance. `get_test_impact` traces indexed tests to a symbol, file, or Git changes.
+    - `get_symbol_coverage` maps LCOV or Cobertura line results to a symbol. `find_structural_matches` finds Python AST nodes by kind and name. `find_cross_repo_references` matches global SCIP identities across indexed repositories.
 13. **Session usage**: `hud` (`session_id`, `cwd`) shows attributed savings and current context usage when available.
 
 Rules:

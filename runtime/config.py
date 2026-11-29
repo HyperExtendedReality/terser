@@ -66,6 +66,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "continuity_restore": True,
     "context_fill_nudges": True,
     "compact_recall": True,
+    "workspace_snapshot": True,
+    "memory": False,
+    "memory_recall_limit": 4,
     "lean_replies": True,
     "fanout_checkpoint": True,
     "python_worker": True,             # Warm hook worker for delegated events (same dispatch, no per-call interpreter start)
@@ -138,6 +141,8 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
         ("TERSER_AUTO_REINDEX", "index_auto_reindex"),
         ("TERSER_GREP_ANSWER", "index_grep_answer"),
         ("TERSER_SESSION_BRIEF", "session_brief"),
+        ("TERSER_MEMORY", "memory"),
+        ("TERSER_WORKSPACE_SNAPSHOT", "workspace_snapshot"),
         ("TERSER_SUBAGENT_ROUTING", "subagent_model_routing"),
         ("TERSER_SUBAGENT_VERIFY", "subagent_verify"),
         ("TERSER_PYTHON_WORKER", "python_worker"),

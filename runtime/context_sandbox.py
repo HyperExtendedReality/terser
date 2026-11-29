@@ -883,6 +883,26 @@ def record_session_event(
         pass
 
 
+def session_episode_events(
+    workspace: str,
+    session_id: str,
+    *,
+    env: dict[str, str] | None = None,
+) -> list[tuple[int, str, str]]:
+    """Read the latest recorded edits and errors for this exact workspace and session."""
+    norm_ws = normalize_workspace(workspace)
+    if not norm_ws or not session_id or len(session_id) > 80 or not _db_path(env).is_file():
+        return []
+    with closing(_connect(env)) as conn:
+        rows = conn.execute(
+            "SELECT MAX(id), kind, summary FROM session_events "
+            "WHERE workspace=? AND session_id=? AND kind IN ('edit','error') "
+            "GROUP BY kind, summary ORDER BY MAX(created_at) DESC, kind, summary LIMIT 8",
+            (norm_ws, session_id),
+        ).fetchall()
+    return [(int(event_id), str(kind), str(summary)) for event_id, kind, summary in rows]
+
+
 def build_continuity_snapshot(
     workspace: str,
     *,
