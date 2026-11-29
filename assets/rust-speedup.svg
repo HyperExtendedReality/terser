@@ -16,7 +16,7 @@
   <rect x="1" y="1" width="998" height="472" rx="23" fill="url(#dots)"/>
   <g fill="#eafaff" font-family="Segoe UI, Helvetica, Arial, sans-serif">
     <text x="42" y="60" font-size="32" font-weight="700">Native Rust vs Python latency</text>
-    <text x="42" y="94" fill="#a8c7d6" font-size="18">Median wall-clock time (ms, lower is faster) · same workloads, no old Python added</text>
+    <text x="42" y="94" fill="#a8c7d6" font-size="18">Median wall-clock time (ms, lower is faster) · same workloads</text>
     <rect x="742" y="42" width="16" height="12" rx="3" fill="#49788e"/>
     <text x="765" y="53" fill="#c7e1ea" font-size="16">Python</text>
     <rect x="842" y="42" width="16" height="12" rx="3" fill="url(#teal)"/>
