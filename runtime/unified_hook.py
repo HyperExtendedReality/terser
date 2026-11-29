@@ -614,9 +614,12 @@ def _touch_lease(name: str, env: dict[str, str]) -> bool:
 
 
 def _trigger_background_fold(host: str, payload: dict[str, Any], env: dict[str, str]) -> None:
-    """Spawn ONE lease-debounced background worker to run TO rollup + TE fold."""
-    rollup_due = _touch_lease(f"rollup-{host}", env)
-    if not rollup_due:
+    """Debounce rollups separately from completed-session learning."""
+    event = str(payload.get("hook_event_name") or "").lower()
+    rollup_due = event != "sessionstart" and _touch_lease(f"rollup-{host}", env)
+    if event == "sessionstart" or (not rollup_due and (event == "sessionend" or host == "antigravity" and event == "stop")):
+        payload = dict(payload, _terser_fold_only=True)
+    elif not rollup_due:
         cfg = load_config(env)
         ws = _workspace(payload, env)
         sid = _session_id(payload, host)
@@ -659,7 +662,7 @@ def _run_background_fold(host: str, job_path: str, env: dict[str, str]) -> None:
         pass
 
     cfg = load_config(env)
-    if cfg.get("memory") and not cfg.get("shadow"):
+    if cfg.get("memory") and not cfg.get("shadow") and payload.get("hook_event_name") != "SessionStart":
         try:
             from runtime import context_sandbox
             from runtime.memory import MemoryStore
@@ -681,19 +684,21 @@ def _run_background_fold(host: str, job_path: str, env: dict[str, str]) -> None:
 
     ensure_vendor_paths()
 
-    # 1. Session micro-skills fold (updates EnvFacts/microskills + toolprune ledger).
-    # Skipped for mid-session checkpoints: the fold belongs to session end.
+    # Fold each completed session even when the host's analytics lease is still active.
     try:
-        if payload.get("_terser_trigger") == "pre-fanout":
-            raise LookupError("mid-session checkpoint")
+        from runtime.config import microskills_env
         from tokeneconomizer.plugin import hook as te_hook  # type: ignore
 
+        event = str(payload.get("hook_event_name") or "").lower()
         ev = dict(payload)
-        ev.setdefault("hook_event_name", "SessionEnd" if host in ("claude", "codex") else "Stop")
-        te_hook.run(ev, env, host_hint=host)
+        if not payload.get("_terser_trigger") and (host not in ("claude", "codex") or event == "sessionend"):
+            ev.setdefault("hook_event_name", "Stop")
+            te_hook.run(ev, microskills_env(cfg, env), host_hint=host)
     except Exception:
         pass
 
+    if payload.get("_terser_fold_only"):
+        return
     # 2. Continuity capture / dashboard refresh (native analytics)
     try:
         from runtime import analytics
@@ -726,6 +731,9 @@ def handle_session_start(host: str, payload: dict[str, Any], cfg: dict[str, Any]
 
     if sid and _has_flag(sid, "brief_sent", env) and source == "startup":
         return {}
+
+    if host == "antigravity" and sid and not cfg.get("shadow") and cfg.get("microskills") != "off":
+        _trigger_background_fold(host, dict(payload, hook_event_name="SessionStart"), env)
 
     extra_notices: list[str] = []
     if sid and not _get_flag(sid, "started_at", env):

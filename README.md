@@ -116,6 +116,8 @@ Use `order` from `terser-index` for operations that should return a small result
 
 For compiler-precise references, import a SCIP index. Architecture and history actions include `get_hotspots`, `get_blast_radius`, `get_pr_risk_profile`, and `get_layer_violations`. Set per-repository indexing and analysis options in `<repo>/.terser/config.toml`. See the [index action guide](skills/terser-index/SKILL.md).
 
+`preview_rename` uses a global SCIP symbol and verifies source bytes and identifier ranges before returning edits. For indexes without embedded text, pass the exact compiler-input Git revision as `source_ref` to `import_scip`. Supply `position_encoding` at import only when the indexer omits it and you know which encoding it used. Supply `stage_session` to inspect the proposed text in an overlay. The preview covers occurrences supplied by the compiler index. Build and language-specific conflict checks are separate.
+
 ### Batch work, inspect changes, and resume
 
 | Workflow | Terser action |
@@ -123,10 +125,24 @@ For compiler-precise references, import a SCIP index. Architecture and history a
 | Search and read | `code_search_batch` combines supported search operations. `code_outline` returns symbol boundaries and requested line ranges across files. |
 | Verify edits | Add `verify` profiles to `code_edit`, or run independent checks with `run_checks`. Each check reports its outcome and can link to archived output. |
 | Fetch targeted context | `get_context_manifest` and `search_context` find relevant ranges. `fetch_context` and `recut_context` return bounded pages with revisions and cursors for follow-up reads. |
-| Inspect impact | `get_code_graph`, `get_test_impact`, and `get_symbol_coverage` expose source evidence, reachable tests, and measured coverage from LCOV or Cobertura reports. Structural matching currently uses the Python AST. Cross-repo lookup requires matching global SCIP identities in registered indexes. |
-| Check freshness | `index_status` reports index worker state. The worker reconciles checkout changes while active. `overlay_update` and `overlay_clear` let an editor provide session-scoped unsaved text for supported outline and literal search operations. |
+| Inspect impact | `get_code_graph`, `get_test_impact`, and `get_symbol_coverage` expose dependency and test evidence. `find_structural_matches` uses Python AST and installed tree-sitter grammars. `get_framework_routes` reports FastAPI and Flask declarations and Next.js and SvelteKit file-based routes. |
+| Try alternate edits | Use `overlay_fork` with a source `overlay_session` and `new_session` to copy editor buffers and their versions. Query the new session with `get_file_outline` or literal `search_text`, and use `overlay_drop` when finished. Forks are process-local and files without overlays are read from the checkout. |
 
 Session briefs can include a short list of changed files and project scripts. Terser discovers the scripts without running them. Enable automatic workspace memory with `terse config set memory=true` to store bounded, redacted summaries of edits and errors with references to local events.
+
+### Automatic skill induction
+
+Terser learns repository-specific guidance from completed sessions. Candidate guidance requires evidence from distinct sessions before it can appear in a session brief. Hosts with a model runner can make background proposer calls.
+
+Antigravity 2.0 can learn recurring verification commands locally, such as `cargo test`, from successful shell results. When a conversation starts, Terser processes quiet conversations from that repository in the background. Subsequent conversations can receive the learned guidance.
+
+| Setting | Behavior |
+| --- | --- |
+| `terse config set microskills=on` | Default. Learn environment facts and induce skills from session evidence. |
+| `terse config set microskills=envfacts` | Learn environment facts only. |
+| `terse config set microskills=off` | Disable learning and injection. |
+
+Run `terse microskills` to inspect learned guidance.
 
 Use `terse benchmark-workflow --help` to compare two Antigravity runs with verified task outcomes. The comparison reports model turns, tool activity, cache usage when available, and elapsed time.
 

@@ -193,8 +193,14 @@ def antigravity_session_to_claude(path, out_path):
         tool_id = f"agy-{n}"
         out.append({"type": "assistant", "cwd": item["cwd"], "message": {"content": [
             {"type": "tool_use", "id": tool_id, "name": item["name"], "input": item["args"]}]}})
+        content = item["content"]
+        code = item["exit_code"]
+        if item["is_error"] and not code:
+            code = 1
+        if code is not None and item["name"] == "Bash":
+            content = f"Exit code: {code}\n{content}"
         out.append({"type": "user", "message": {"content": [
-            {"type": "tool_result", "tool_use_id": tool_id, "content": item["content"],
+            {"type": "tool_result", "tool_use_id": tool_id, "content": content,
              "is_error": item["is_error"]}]}})
     try:
         with open(out_path, "w", encoding="utf-8") as fh:

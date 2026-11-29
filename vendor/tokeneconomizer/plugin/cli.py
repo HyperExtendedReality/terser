@@ -64,6 +64,8 @@ from .paths import state_root
 
 def _ctx(args, env=None, session_id=None):
     host = hosts.HOSTS[args.host]()
+    if env is None:
+        env = getattr(args, "env", None)
     return LiveContext.build(host, args.cwd, env, session_id=session_id)
 
 
@@ -1102,13 +1104,14 @@ def _expand_argline(argv):
     return argv
 
 
-def main(argv=None):
+def main(argv=None, *, env=None):
     try:
         argv = _expand_argline(argv)
     except ValueError as e:
         print(f"te: could not read the arguments: {e}")
         return 2
     args = build_parser().parse_args(argv)
+    args.env = env
     if args.host is None:
         args.host = hosts.default_host(recent=_recent_host(args.cwd))
     try:

@@ -333,9 +333,11 @@ def _run_te_cli(host: str, cwd: str, te_args: list[str]) -> int:
         return 1
     ensure_vendor_paths()
     try:
+        from runtime.config import microskills_env
         from tokeneconomizer.plugin import cli as te_cli  # type: ignore
 
-        return int(te_cli.main(["--host", host, "--cwd", cwd, *te_args]) or 0)
+        env = microskills_env(load_config(), dict(os.environ))
+        return int(te_cli.main(["--host", host, "--cwd", cwd, *te_args], env=env) or 0)
     except Exception as exc:
         print(f"Terser micro-skills CLI error: {exc}", file=sys.stderr)
         return 1

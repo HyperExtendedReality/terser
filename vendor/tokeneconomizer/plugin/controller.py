@@ -329,6 +329,8 @@ class LiveController:
 
     def stop(self):
         if self.cfg.loopguard == "off" or self.p.get("stop_hook_active"):
+            if self.host.name == "antigravity" and self.cfg.microskills != "off":
+                self._save(self._session())
             return {}
         s = self._session()
         data = s.get("turn")

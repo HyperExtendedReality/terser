@@ -62,7 +62,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "repo_map": True,                 # Byte-stable PageRank fallback when AST index is absent
     "repo_map_max_tokens": 300,
     "code_discipline": "minimal",     # "minimal" (7-rung minimalism, never cuts safety) | "off"
-    "microskills": "envfacts",        # "envfacts" (LLM-free, fast) | "on" | "off"
+    "microskills": "on",              # "on" | "envfacts" (environment facts only) | "off"
     "continuity_restore": True,
     "context_fill_nudges": True,
     "compact_recall": True,
@@ -130,6 +130,9 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
         cfg["enabled"] = False
     if _truthy(env.get("TERSER_SHADOW")):
         cfg["shadow"] = True
+    profile = env.get("TERSER_MICROSKILLS", "").strip().lower()
+    if profile in ("off", "envfacts", "on", "envfacts+distiller"):
+        cfg["microskills"] = profile
     for env_key, cfg_key in (
         ("TERSER_BASH_COMPRESS", "bash_compress"),
         ("TERSER_FORM_REPAIR", "form_repair"),
@@ -162,6 +165,17 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
             elif _truthy(v):
                 cfg[cfg_key] = True
     return cfg
+
+
+def microskills_env(cfg: dict[str, Any], env: dict[str, str]) -> dict[str, str]:
+    """Use Terser's profile while honoring explicit vendor settings at the default."""
+    child = dict(env, TE_MICROSKILLS_DEFAULT="on")
+    profile = cfg.get("microskills")
+    if cfg.get("shadow"):
+        child["TE_MICROSKILLS"] = "off"
+    elif profile in ("off", "envfacts", "envfacts+distiller") or env.get("TERSER_MICROSKILLS", "").strip().lower() == "on":
+        child["TE_MICROSKILLS"] = str(profile)
+    return child
 
 
 _O_TMPFILE_FLAGS = (

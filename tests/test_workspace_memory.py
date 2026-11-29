@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -87,6 +89,69 @@ class WorkspaceMemoryTests(unittest.TestCase):
         self.assertEqual(record["text"], "Edit: renderer.py")
         self.assertEqual(record["session_id"], "one")
         self.assertEqual(record["evidence"], "codex session event IDs 1")
+
+    def test_session_end_learning_bypasses_rollup_lease(self):
+        from runtime.config import ensure_vendor_paths
+
+        ensure_vendor_paths()
+        from tokeneconomizer.plugin import hook as vendor_hook
+        from tokeneconomizer.plugin.config import load_config as vendor_config
+
+        payload = {"cwd": str(self.workspace), "session_id": "one", "hook_event_name": "SessionEnd"}
+        env = dict(self.env)
+        with patch.object(unified_hook, "_touch_lease", return_value=False), \
+             patch.object(unified_hook, "_spawn_detached") as spawn:
+            unified_hook._trigger_background_fold("codex", payload, env)
+        job = spawn.call_args.args[0][-1]
+        with patch.object(vendor_hook, "run") as fold:
+            unified_hook._run_background_fold("codex", job, env)
+        event, child_env = fold.call_args.args
+        self.assertEqual(event["hook_event_name"], "SessionEnd")
+        self.assertEqual(vendor_config(str(self.base), env=child_env).microskills, "envfacts+distiller")
+
+        Path(job).write_text(json.dumps(dict(payload, hook_event_name="Stop", _terser_fold_only=True)),
+                             encoding="utf-8")
+        with patch.object(vendor_hook, "run") as fold:
+            unified_hook._run_background_fold("codex", job, env)
+        fold.assert_not_called()
+
+    def test_antigravity_default_induces_a_workflow_from_finished_transcripts(self):
+        from runtime.config import ensure_vendor_paths, load_config, microskills_env
+
+        ensure_vendor_paths()
+        from tokeneconomizer.plugin import history, repos
+        from tokeneconomizer.plugin.config import load_config as vendor_config
+
+        env = dict(self.env, TOKENECONOMIZER_HOME=str(self.base / "vendor"), TE_FOLD_SYNC="1")
+        self.assertEqual(load_config(env)["microskills"], "on")
+        for profile in ("off", "envfacts"):
+            configured = dict(env, TERSER_MICROSKILLS=profile)
+            child = microskills_env(load_config(configured), configured)
+            self.assertEqual(vendor_config(str(self.base), env=child, host="antigravity").microskills, profile)
+
+        now = time.time()
+        with patch.object(history, "maybe_start"), patch.object(repos, "start_migration"):
+            for index in range(5):
+                transcript = self.base / f"transcript-{index}.jsonl"
+                steps = [
+                    {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Verify the project"},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command",
+                        "args": {"CommandLine": "cargo test", "Cwd": str(self.workspace)}}]},
+                    {"type": "COMMAND", "source": "MODEL", "exit_code": 0, "content": "test result: ok"},
+                ]
+                transcript.write_text("".join(json.dumps(step) + "\n" for step in steps), encoding="utf-8")
+                payload = {"hookEventName": "SessionStart", "conversationId": f"session-{index}",
+                           "workspacePaths": [str(self.workspace)], "transcriptPath": str(transcript)}
+                with patch.object(unified_hook, "_spawn_detached") as spawn, \
+                     patch.object(unified_hook.index_bridge, "spawn_auto_index", return_value=False):
+                    unified_hook.dispatch("SessionStart", payload, host_hint="antigravity", env=env)
+                unified_hook._run_background_fold("antigravity", spawn.call_args.args[0][-1], env)
+                os.utime(transcript, (now - 1200, now - 1200))
+        with patch.object(unified_hook, "_spawn_detached"), \
+             patch.object(unified_hook.index_bridge, "spawn_auto_index", return_value=False):
+            result = unified_hook.dispatch("SessionStart", dict(payload, conversationId="next-session"),
+                                           host_hint="antigravity", env=env)
+        self.assertIn("Repository verification has used `cargo test` successfully.", json.dumps(result))
 
     def test_brief_injects_bounded_memory_when_enabled(self):
         self.memory.capture("Use a stable fixture.")

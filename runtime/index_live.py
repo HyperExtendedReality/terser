@@ -42,6 +42,14 @@ ACTIONS = {
         "args": '{"repo": "<name>", "overlay_session": "<id>", "file_path": "<relative path>", "version": 2}',
         "desc": "Discard an editor buffer after a save or close",
     },
+    "overlay_fork": {
+        "args": '{"repo": "<name>", "overlay_session": "<source id>", "new_session": "<unused id>"}',
+        "desc": "Copy a session's buffers and versions into an independent speculative session",
+    },
+    "overlay_drop": {
+        "args": '{"repo": "<name>", "overlay_session": "<id>"}',
+        "desc": "Discard all buffers and versions in an overlay session",
+    },
 }
 
 
@@ -109,6 +117,7 @@ class _Buffer:
 
 
 _buffers: dict[tuple[str, str, str, str], _Buffer] = {}
+_forks: dict[tuple[str, str, str], float] = {}
 _buffer_lock = RLock()
 
 
@@ -126,8 +135,12 @@ def buffer_path(root: Path, raw: Any) -> str | None:
 
 
 def _prune(now: float) -> None:
-    for key in [key for key, value in _buffers.items() if now - value.updated > _OVERLAY_TTL]:
+    expired = {scope for scope, updated in _forks.items() if now - updated > _OVERLAY_TTL}
+    for key in [key for key, value in _buffers.items()
+                if key[:3] in expired or (key[:3] not in _forks and now - value.updated > _OVERLAY_TTL)]:
         del _buffers[key]
+    for scope in expired:
+        del _forks[scope]
 
 
 def _scope(repo: str, env: dict[str, str] | None, session: str) -> tuple[str, str, str]:
@@ -155,6 +168,62 @@ def forget_repo(repo: str, env: dict[str, str] | None) -> None:
     with _buffer_lock:
         for key in [key for key in _buffers if key[:2] == scope]:
             del _buffers[key]
+        for key in [key for key in _forks if key[:2] == scope]:
+            del _forks[key]
+
+
+def _valid_session(session: Any) -> bool:
+    return isinstance(session, str) and bool(session.strip()) and len(session) <= 128
+
+
+def _reserve_fork(destination: tuple[str, str, str], count: int, now: float) -> str | None:
+    if destination in _forks or any(key[:3] == destination for key in _buffers):
+        return "The destination overlay session already exists."
+    if len(_forks) >= _MAX_OVERLAYS or len(_buffers) + count > _MAX_OVERLAYS:
+        return "Overlay capacity reached. Drop an overlay session and retry."
+    _forks[destination] = now
+    return None
+
+
+def stage_overlay(repo: str, session: Any, texts: dict[str, str], env: dict[str, str] | None) -> str | None:
+    """Publish a complete set of candidate buffers or leave the session absent."""
+    from runtime.index_mcp import _MAX_FILE_BYTES
+
+    if not _valid_session(session):
+        return "Provide an unused stage_session of 1 to 128 characters."
+    if any(len(text.encode("utf-8")) > _MAX_FILE_BYTES for text in texts.values()):
+        return "A candidate buffer exceeds the index file-size limit."
+    destination = _scope(repo, env, session)
+    now = time.monotonic()
+    with _buffer_lock:
+        _prune(now)
+        if error := _reserve_fork(destination, len(texts), now):
+            return error
+        for rel, text in texts.items():
+            _buffers[(*destination, rel)] = _Buffer(1, text, now)
+    return None
+
+
+def _branch_action(action: str, scope: tuple[str, str, str], args: dict[str, Any]) -> dict[str, Any]:
+    now = time.monotonic()
+    with _buffer_lock:
+        _prune(now)
+        source = {key: value for key, value in _buffers.items() if key[:3] == scope}
+        if action == "overlay_drop":
+            for key in source:
+                del _buffers[key]
+            _forks.pop(scope, None)
+            return {"repo": scope[1], "overlay_session": scope[2], "dropped": len(source)}
+        target = args.get("new_session")
+        if not _valid_session(target) or target == scope[2]:
+            return {"error": "Provide a distinct new_session of 1 to 128 characters."}
+        destination = (*scope[:2], target)
+        if error := _reserve_fork(destination, len(source), now):
+            return {"error": error}
+        for key, value in source.items():
+            _buffers[(*destination, key[3])] = _Buffer(value.version, value.text, now)
+        return {"repo": scope[1], "overlay_session": target, "forked_from": scope[2],
+                "buffers": sum(value.text is not None for value in source.values())}
 
 
 def dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -172,8 +241,11 @@ def dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = 
         }
     session = args.get("overlay_session")
     version = args.get("version")
-    if not isinstance(session, str) or not session.strip() or len(session) > 128:
+    if not _valid_session(session):
         return {"error": "Provide an overlay_session of 1 to 128 characters."}
+    scope = _scope(repo, env, session)
+    if action in ("overlay_fork", "overlay_drop"):
+        return _branch_action(action, scope, args)
     if type(version) is not int or not 0 <= version < 2**63:
         return {"error": "Provide a nonnegative integer buffer version."}
     root = Path(metadata["source_root"])
@@ -196,14 +268,21 @@ def dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = 
         except UnicodeError:
             return {"error": "Provide valid UTF-8 text."}
     now = time.monotonic()
-    key = (*_scope(repo, env, session), rel)
+    key = (*scope, rel)
     with _buffer_lock:
         _prune(now)
         current = _buffers.get(key)
         if current and (version < current.version or (version == current.version and content != current.text)):
             return {"error": "Buffer version is older than the current state.", "version": current.version}
         if len(_buffers) >= _MAX_OVERLAYS and key not in _buffers:
-            oldest = min(_buffers, key=lambda item: _buffers[item].updated)
+            if scope in _forks:
+                return {"error": "Overlay capacity reached. Drop an overlay session and retry."}
+            candidates = [item for item in _buffers if item[:3] not in _forks]
+            if not candidates:
+                return {"error": "Overlay capacity reached. Drop an overlay session and retry."}
+            oldest = min(candidates, key=lambda item: _buffers[item].updated)
             del _buffers[oldest]
         _buffers[key] = _Buffer(version, content, now)
+        if scope in _forks:
+            _forks[scope] = now
     return {"repo": repo, "file": rel, "version": version, "active": content is not None}

@@ -113,11 +113,13 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     "get_pr_risk_profile": {"args": '{"repo": "<name>", "base": "origin/main"}', "desc": "Changed symbols scored by blast radius, tests, churn, and size"},
     "get_layer_violations": {"args": '{"repo": "<name>", "layers": [{"name": "ui", "paths": ["src/ui/**"]}, {"name": "core", "paths": ["src/core/**"]}]}', "desc": "Imports that break a declared layer order (or [[layers]] in .terser/config.toml)"},
     "list_workspaces": {"args": '{"repo": "<name>"}', "desc": "Monorepo members (npm/pnpm/yarn/lerna, Cargo, go.work, uv) with index counts"},
-    "import_scip": {"args": '{"repo": "<name>", "path": "index.scip"}', "desc": "Load a SCIP index so find_references returns compiler-precise results"},
+    "import_scip": {"args": '{"repo": "<name>", "path": "index.scip", "source_ref": "<optional compiler-input Git commit>", "position_encoding": "<optional utf-8|utf-16|utf-32 fallback>"}', "desc": "Load compiler occurrences and optionally associate them with the Git snapshot used to index"},
+    "preview_rename": {"args": '{"repo": "<name>", "symbol": "<SCIP identity or indexed name>", "new_name": "<identifier>", "stage_session": "<optional unused overlay id>"}', "desc": "Plan a source-verified SCIP rename and optionally stage it in an overlay"},
+    "get_framework_routes": {"args": '{"repo": "<name>", "framework": "<optional name>", "path_prefix": "<optional path>", "limit": 50}', "desc": "Identify framework route declarations with source and convention evidence"},
     "get_code_graph": {"args": '{"repo": "<name>", "symbol": "<id or path>", "direction": "both", "depth": 2}', "desc": "Traverse typed dependency edges with source locations and provenance"},
     "get_test_impact": {"args": '{"repo": "<name>", "symbol": "<id>", "depth": 4}', "desc": "Trace indexed tests to a symbol, file, or Git changes when no symbol is supplied"},
     "get_symbol_coverage": {"args": '{"repo": "<name>", "path": "lcov.info", "symbol": "<id>"}', "desc": "Intersect a symbol with line coverage from LCOV or Cobertura"},
-    "find_structural_matches": {"args": '{"repo": "<name>", "kind": "call", "name": "<callee>"}', "desc": "Find Python AST calls, definitions, imports, and other structural nodes"},
+    "find_structural_matches": {"args": '{"repo": "<name>", "kind": "call", "name": "<callee>", "language": "<optional parser name>"}', "desc": "Find structural nodes using Python AST or installed tree-sitter grammars"},
     "find_cross_repo_references": {"args": '{"repo": "<name>", "symbol": "<id>", "repos": ["<other>"]}', "desc": "Find references to the same global SCIP identity in other indexed repositories"},
 }
 
@@ -127,7 +129,7 @@ _CODE_MODE_ACTIONS = frozenset({
 _ANALYSIS_ACTIONS = frozenset({
     "get_hotspots", "get_symbol_history", "get_untested_symbols", "get_class_hierarchy",
     "find_implementations", "find_similar_symbols", "get_symbol_diff", "get_pr_risk_profile",
-    "get_layer_violations", "list_workspaces", "import_scip",
+    "get_layer_violations", "list_workspaces", "import_scip", "preview_rename", "get_framework_routes",
     "get_code_graph", "get_test_impact", "get_symbol_coverage",
     "find_structural_matches", "find_cross_repo_references",
 })
@@ -3505,6 +3507,12 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[s
             rec = "get_pr_risk_profile"
         elif any(k in task for k in ("layer", "architecture rule", "boundary violation")):
             rec = "get_layer_violations"
+        elif "rename" in task and any(k in task for k in ("scip", "compiler", "preview")):
+            rec = "preview_rename"
+        elif any(k in task for k in ("framework routes", "api routes", "route declarations")):
+            rec = "get_framework_routes"
+        elif "overlay" in task and any(k in task for k in ("fork", "branch")):
+            rec = "overlay_fork"
         elif any(k in task for k in ("workspace", "monorepo", "packages in")):
             rec = "list_workspaces"
         elif any(k in task for k in ("scip",)):

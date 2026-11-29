@@ -73,3 +73,19 @@ class LiveIndexTests(unittest.TestCase):
         )["active"])
         self.assertEqual(self.action("search_text", query="from_buffer", overlay_session="editor")["matches"][0]["file"], "new.py")
         self.assertFalse((self.root / "new.py").exists())
+
+    def test_fork_is_independent_and_copies_version_tombstones(self):
+        self.action("overlay_update", overlay_session="editor", file_path="one.py", version=3,
+                    text="def before_fork(): pass")
+        self.action("overlay_clear", overlay_session="editor", file_path="new.py", version=5)
+        self.assertEqual(self.action("overlay_fork", overlay_session="editor", new_session="try")["buffers"], 1)
+        self.assertIn("error", self.action("overlay_fork", overlay_session="editor", new_session="try"))
+        self.action("overlay_update", overlay_session="editor", file_path="one.py", version=4,
+                    text="def after_fork(): pass")
+        self.assertEqual(self.action("get_file_outline", overlay_session="try",
+                                     file_path="one.py")["symbols"][0]["name"], "before_fork")
+        self.assertIn("error", self.action("overlay_update", overlay_session="try", file_path="new.py",
+                                           version=4, text="def stale(): pass"))
+        self.assertEqual(self.action("overlay_drop", overlay_session="try")["dropped"], 2)
+        self.assertEqual(self.action("get_file_outline", overlay_session="editor",
+                                     file_path="one.py")["symbols"][0]["name"], "after_fork")

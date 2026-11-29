@@ -419,8 +419,10 @@ def load_config(root, repo_dir=None, env=None, host=None):
                 explicit_microskills = True
     # On Antigravity, envfacts makes zero model calls and strictly cuts repeated shell failures,
     # so default it on unless the user explicitly configured microskills.
-    if host == "antigravity" and not explicit_microskills:
-        cfg.microskills = "envfacts"
+    if not explicit_microskills:
+        profile = env.get("TE_MICROSKILLS_DEFAULT") or ("envfacts" if host == "antigravity" else "")
+        if profile:
+            cfg.set("microskills", profile, source="integration default")
     for var in _ENV_THRESHOLDS:
         if env.get(var):
             try:

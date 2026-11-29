@@ -346,26 +346,93 @@ def _structural_names(node: ast.AST) -> list[str]:
     return [getattr(node, "name", "")]
 
 
+_TS_STRUCTURES = {
+    "call": {"call_expression", "method_invocation", "invocation_expression", "function_call_expression",
+             "member_call_expression", "scoped_call_expression", "call"},
+    "function": {"function_declaration", "generator_function_declaration", "function_definition",
+                 "function_item", "method_declaration", "method_definition", "local_function_statement",
+                 "method", "singleton_method"},
+    "class": {"class_declaration", "class_definition", "class_specifier", "class"},
+    "import": {"import_statement", "import_declaration", "use_declaration", "using_directive",
+               "import_directive", "preproc_include"},
+    "assignment": {"assignment_expression", "assignment_statement", "augmented_assignment_expression"},
+    "raise": {"throw_statement", "throw_expression", "raise_statement"},
+    "try": {"try_statement", "try_expression", "try_block"},
+    "with": {"with_statement"},
+}
+
+
+def _tree_sitter_structures(ctx: Any, rel: str, parser: Any, kind: str):
+    from runtime import index_mcp
+
+    text = ctx.text(rel)
+    if text is None:
+        return
+    source = text.encode("utf-8")
+    try:
+        tree = parser.parse(source)
+    except (ValueError, RuntimeError):
+        return
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.is_missing or node.is_error:
+            continue
+        stack.extend(reversed(node.named_children))
+        if node.type not in _TS_STRUCTURES[kind]:
+            continue
+        field_names = {"call": ("function", "name", "method"), "assignment": ("left",),
+                       "import": ("source", "argument", "path")}.get(kind, ("name",))
+        fields = [child for field in field_names if (child := node.child_by_field_name(field)) is not None]
+        names = [index_mcp._ts_text(field, source).strip("'\"") for field in fields]
+        if kind == "call" and node.type == "method_invocation" and names:
+            receiver = node.child_by_field_name("object")
+            if receiver is not None:
+                names.insert(0, f"{index_mcp._ts_text(receiver, source)}.{names[0]}")
+        yield node.start_point[0] + 1, node.end_point[0] + 1, names
+
+
 def find_structural_matches(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    from runtime.index_mcp import _TS_LANG_BY_EXT, _ts_parser
+
     kind = str(args.get("kind") or "call")
     if kind not in _STRUCTURES:
         return {"error": f"kind must be one of: {', '.join(_STRUCTURES)}."}
     name = str(args.get("name") or "")
+    language = str(args.get("language") or "").lower()
+    languages = {"python", *_TS_LANG_BY_EXT.values()}
+    if language and language not in languages:
+        return {"error": f"Unsupported language. Choose from: {', '.join(sorted(languages))}."}
+    if language and language != "python" and _ts_parser(language) is None:
+        return {"error": f"The tree-sitter parser for {language} is unavailable."}
     limit = max(1, min(500, int(args.get("limit") or 50)))
     matches = []
     for rel in sorted(ctx.files):
-        if not rel.endswith(".py") or (tree := _python_tree(ctx, rel)) is None:
+        suffix = Path(rel).suffix.lower()
+        parser_language = "python" if suffix == ".py" else _TS_LANG_BY_EXT.get(suffix)
+        if not parser_language or (language and parser_language != language):
             continue
-        nodes = sorted((node for node in ast.walk(tree) if isinstance(node, _STRUCTURES[kind])),
-                       key=lambda node: (node.lineno, node.col_offset))
-        for node in nodes:
-            names = _structural_names(node)
-            if name and not any(name in (n, n.rsplit(".", 1)[-1]) for n in names):
+        if parser_language == "python":
+            if (tree := _python_tree(ctx, rel)) is None:
+                continue
+            nodes = sorted((node for node in ast.walk(tree) if isinstance(node, _STRUCTURES[kind])),
+                           key=lambda node: (node.lineno, node.col_offset))
+            positions = ((node.lineno, node.end_lineno, _structural_names(node)) for node in nodes)
+            provenance = "python-ast"
+        else:
+            parser = _ts_parser(parser_language)
+            if parser is None:
+                continue
+            positions = _tree_sitter_structures(ctx, rel, parser, kind)
+            provenance = f"tree-sitter:{parser_language}"
+        for line, end_line, names in positions:
+            if name and not any(name in (n, n.replace("::", ".").replace("->", ".").rsplit(".", 1)[-1])
+                                for n in names):
                 continue
             if len(matches) == limit:
                 return {"repo": ctx.slug, "kind": kind, "matches": matches, "truncated": True}
-            matches.append({"file": rel, "line": node.lineno, "end_line": node.end_lineno,
-                            "names": [n for n in names if n], "provenance": "python-ast"})
+            matches.append({"file": rel, "line": line, "end_line": end_line,
+                            "names": [n for n in names if n], "provenance": provenance})
     return {"repo": ctx.slug, "kind": kind, "matches": matches, "truncated": False}
 
 

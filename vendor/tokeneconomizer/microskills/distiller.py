@@ -171,6 +171,9 @@ BAD_USAGE_RE = re.compile(r"(?m)^usage:|unrecognized arguments?|no such option|"
                           r"unknown (?:option|flag|command)|invalid option|unexpected argument|"
                           r"error: argument", re.I)
 _EXIT_RE = re.compile(r"(?i)\bexit(?:ed with)?(?: code| status)?[:=\s]+(\d+)")
+_CHECK_EXIT = re.compile(r"\AExit code: (-?\d+)\s*(?:\n|$)")
+_LOCAL_CHECKS = ("cargo test", "go test ./...", "npm test", "pnpm test", "bun test",
+                 "pytest", "python -m pytest", "python -m unittest discover", "dotnet test")
 _FAILED_OUT_RE = re.compile(r"Traceback \(most recent call last\)|^\w*Error\b", re.M)
 _ERROR_LINE_RE = re.compile(r"(?i)\b(?:error|failed|failure|fatal|exception|traceback|cannot|"
                             r"not found|denied|refused|panic)\b")
@@ -222,7 +225,13 @@ def build_generic_digest(repo, transcript_path, iid, resolved=None):
     roots = sorted({r for r in (start, repository_top(start)) if r}, key=len, reverse=True)
     out_blob = "\n".join(o for _, o in cmds)
     failed, seen = [], set()
+    checks = {}
     for c, o in cmds:
+        command = c.strip()
+        status = _CHECK_EXIT.match(o)
+        if command in _LOCAL_CHECKS and status:
+            # Keep the latest observed result when a check is rerun in this session.
+            checks[command] = int(status[1]) == 0
         if not _command_failed(o):
             continue
         row = (_templates([_relative(c, roots)], cap=1) or [""])[0], error_signature(o, roots)
@@ -234,6 +243,7 @@ def build_generic_digest(repo, transcript_path, iid, resolved=None):
         "resolved": bool(resolved) if resolved is not None else None,
         "edited_files": sorted(edited_files(calls)),
         "n_cmds": len(cmds),
+        "verified_checks": checks,
         "cmd_templates": _templates(_relative(c, roots) for c, _ in cmds),
         "check_commands": _templates(_relative(c, roots) for c, _ in cmds
                                      if CHECK_RE.search(c))[:6],
@@ -353,6 +363,15 @@ class DetectorV3Scope(Detector):
     def _fired(self, dg):
         return self._lookup(self.fired, dg)
 
+    def verdict(self, dg):
+        command = self.raw.get("verified_check")
+        if not isinstance(command, str) or command not in _LOCAL_CHECKS:
+            return super().verdict(dg)
+        passed = dg.get("verified_checks", {}).get(command)
+        if passed is None:
+            return None, False, False
+        return ("confirm" if passed else "contradict"), passed, True
+
 
 # ---- authored extractor: raw-event predicate -> named feature --------------
 class Extractor:
@@ -386,7 +405,7 @@ class Fact:
         self.high      = bool(spec.get("high_stakes", False))
         self.detector  = Detector(spec.get("detector", {}))
         self.spec      = spec
-        self.life      = Lifecycle(self.id, self.high)   # the validated state machine
+        self.life      = Lifecycle(self.id, self.high, drift="verified_check" not in self.detector.raw)
 
     @property
     def state(self):
@@ -649,7 +668,12 @@ class Distiller(Forgetting):
 
     # ---- proposer tick (the only paid step) --------------------------------
     def _maybe_propose(self):
-        if self.runner is None or not self.window:
+        if not self.window:
+            return
+        if self.runner is None:
+            if self.generic:
+                self._propose_local_checks()
+            self.last_propose = self.now
             return
         cov = [self._coverage(c) for c in self.raw_window[-WINDOW:]]
         abstaining = cov and (sum(cov) / len(cov)) < ABSTAIN_GATE
@@ -677,6 +701,17 @@ class Distiller(Forgetting):
         for spec in facts[:MAX_CANDS]:
             self._admit(spec)
         self.last_propose = self.now
+
+    def _propose_local_checks(self):
+        for command in _LOCAL_CHECKS:
+            fact_id = "verification:" + command
+            if fact_id in self.facts or fact_id in self.forgotten:
+                continue
+            evidence = sorted({dg["iid"] for dg in self.window
+                               if dg["iid"] and dg.get("verified_checks", {}).get(command) is True})
+            if len(evidence) >= MIN_CITE:
+                self._admit({"id": fact_id, "claim": f"Repository verification has used `{command}` successfully.",
+                             "detector": {"verified_check": command}, "cite": evidence})
 
     def _admit_extractor(self, spec):
         if spec["name"] in self.extractors or len(self.extractors) >= MAX_EXTRACTORS:
@@ -725,7 +760,7 @@ class Distiller(Forgetting):
     def _ground(self, spec):
         """#window cites whose confirm regex fires under the CURRENT features."""
         by_iid = {d["iid"]: d for d in self.window}
-        hits = 0
+        hits = set()
         cites = spec.get("cite")
         for iid in (cites if isinstance(cites, list) else []):
             if not isinstance(iid, str):
@@ -736,8 +771,8 @@ class Distiller(Forgetting):
             det = DetectorV3Scope(spec.get("detector", {}), dg.get("features", {}))
             v, _, _ = det.verdict(dg)
             if v == "confirm":
-                hits += 1
-        return hits
+                hits.add(iid)
+        return len(hits)
 
     def _build_fact(self, spec):
         """Fresh Fact replayed over the window -> enters with real lifecycle state."""

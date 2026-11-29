@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from runtime.index_bridge import workspace_index_summary
-from runtime.config import ensure_vendor_paths
+from runtime.config import ensure_vendor_paths, load_config, microskills_env
 
 _LINE_MAX_CHARS = 180
 
@@ -30,10 +30,15 @@ def _load_microskills(cwd: str, host: str, env: dict[str, str] | None = None) ->
     try:
         ensure_vendor_paths()
         from tokeneconomizer.plugin import paths as te_paths  # type: ignore
+        from tokeneconomizer.plugin.config import load_config as load_vendor_config  # type: ignore
 
-        e = env if env is not None else os.environ
+        e = microskills_env(load_config(env), dict(os.environ if env is None else env))
         repo = te_paths.repo_identity(cwd, e)
-        inj_path = Path(te_paths.repo_state_dir(repo, host, e)) / "injection.json"
+        state = Path(te_paths.repo_state_dir(repo, host, e))
+        config = load_vendor_config(te_paths.state_root(e), repo_dir=str(state.parent), env=e, host=host)
+        if not config.enabled or config.microskills == "off":
+            return []
+        inj_path = state / "injection.json"
         if not inj_path.is_file():
             return []
         data = json.loads(inj_path.read_text(encoding="utf-8"))

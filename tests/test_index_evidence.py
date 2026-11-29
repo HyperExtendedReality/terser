@@ -1,9 +1,11 @@
 """Regression coverage for typed edges and exact SCIP selection."""
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from runtime import index_mcp
 
@@ -100,6 +102,76 @@ class EvidenceTests(unittest.TestCase):
         cross = self.action("find_cross_repo_references", symbol="alpha.py::run", repos=[consumer])
         self.assertEqual(cross["matches"], [{"repo": consumer, "file": "entry.py", "line": 2,
                                             "kind": "reference", "provenance": "scip"}])
+
+    def test_rename_preview_stages_utf16_occurrences_and_rejects_stale_source(self):
+        root = self.root / "producer"
+        definition = "def run():\n    return 1\n"
+        reference = "from alpha import run\n'🚀'; run()\n"
+        (root / "alpha.py").write_bytes(definition.encode())
+        (root / "service.py").write_bytes(reference.encode())
+        identity = b"scip-python python producer 1 alpha/run()."
+        legacy = _field(1, bytes([0, 4, 7])) + _field(2, identity) + b"\x18\x01"
+        typed = _field(8, bytes([8, 1, 16, 6, 24, 9])) + _field(2, identity)
+        imported = b""
+        for rel, body, occurrence in (("alpha.py", definition, legacy), ("service.py", reference, typed)):
+            imported += _field(2, _field(1, rel.encode()) + _field(2, occurrence)
+                               + _field(5, body.encode()) + b"\x30\x02")
+        (root / "index.scip").write_bytes(imported)
+        self.assertEqual(self.action("import_scip")["imported"], 2)
+        preview = self.action("preview_rename", symbol="run", new_name="execute", stage_session="rename")
+        self.assertEqual(preview["files"][1]["edits"], [
+            {"line": 2, "start_column": 5, "end_column": 8, "text": "execute"},
+        ])
+        self.assertEqual(self.action("search_text", query="execute", overlay_session="rename")["matches"][0]["file"],
+                         "alpha.py")
+        self.assertEqual((root / "service.py").read_bytes(), reference.encode())
+        (root / "service.py").write_bytes((reference + "# changed\n").encode())
+        self.assertIn("error", self.action("preview_rename", symbol="run", new_name="execute"))
+
+    def test_framework_routes_report_source_and_manifest_evidence(self):
+        repo = self._index("web", {
+            "api.py": "from fastapi import APIRouter as Router\nrouter = Router(prefix='/v1')\n"
+                      "@router.get('/users')\ndef users(): pass\n",
+            "site/package.json": '{"dependencies":{"next":"1"}}',
+            "site/src/app/(shop)/items/[id]/page.tsx": "export default function Page() {}",
+            "plain/src/app/page.tsx": "export default function Page() {}",
+        })
+        routes = self.action("get_framework_routes", repo=repo)["routes"]
+        self.assertEqual([(r["framework"], r["path"], r["line"]) for r in routes],
+                         [("fastapi", "/users", 3), ("next", "/items/[id]", 1)])
+        self.assertEqual(routes[1]["manifest"], "site/package.json")
+
+    def test_rename_verifies_git_snapshot_when_scip_omits_source(self):
+        root = self.root / "producer"
+        (root / "alpha.py").write_bytes(b"def run():\n    return 1\n")
+        for argv in (["init", "-q"], ["add", "alpha.py"],
+                     ["-c", "user.email=fixture@example.com", "-c", "user.name=Fixture",
+                      "commit", "-qm", "fixture"]):
+            subprocess.run(["git", "-C", str(root), *argv], check=True, capture_output=True)
+        identity = b"scip-python python producer 1 alpha/run()."
+        occurrence = _field(1, bytes([0, 4, 7])) + _field(2, identity) + b"\x18\x01"
+        (root / "index.scip").write_bytes(_field(2, _field(1, b"alpha.py") + _field(2, occurrence)))
+        self.assertEqual(self.action("import_scip", source_ref="HEAD", position_encoding="utf-8")["imported"], 1)
+        self.assertEqual(self.action("preview_rename", symbol="run", new_name="work")["old_name"], "run")
+        (root / "alpha.py").write_bytes(b"def run():\n    return 3\n")
+        self.assertIn("error", self.action("preview_rename", symbol="run", new_name="work"))
+
+    def test_structural_query_reads_named_callee_from_tree_sitter(self):
+        repo = self._index("script", {"index.ts": "api.fetch();\n// api.fetch()\n"})
+        callee = Mock(start_byte=0, end_byte=9)
+        call = Mock(type="call_expression", is_missing=False, is_error=False, named_children=[],
+                    start_point=(0, 0), end_point=(0, 11))
+        call.child_by_field_name.side_effect = {"function": callee, "name": None, "method": None}.__getitem__
+        comment = Mock(type="comment", is_missing=False, is_error=False, named_children=[])
+        root = Mock(type="program", is_missing=False, is_error=False, named_children=[call, comment])
+        parser = Mock()
+        parser.parse.return_value.root_node = root
+        with patch.object(index_mcp, "_ts_parser", return_value=parser):
+            result = self.action("find_structural_matches", repo=repo, language="typescript", name="fetch")
+        self.assertEqual(result["matches"], [
+            {"file": "index.ts", "line": 1, "end_line": 1, "names": ["api.fetch"],
+             "provenance": "tree-sitter:typescript"},
+        ])
 
 
 if __name__ == "__main__":

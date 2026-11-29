@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import keyword
 import math
 import re
 import sqlite3
@@ -40,11 +41,12 @@ from pathlib import Path
 from typing import Any
 
 from runtime import index_graph
+from runtime.index_frameworks import get_framework_routes
 
 ANALYSIS_ACTIONS = frozenset({
     "get_hotspots", "get_symbol_history", "get_untested_symbols", "get_class_hierarchy",
     "find_implementations", "find_similar_symbols", "get_symbol_diff", "get_pr_risk_profile",
-    "get_layer_violations", "list_workspaces", "import_scip",
+    "get_layer_violations", "list_workspaces", "import_scip", "preview_rename", "get_framework_routes",
 }) | index_graph.ACTIONS.keys()
 
 _CALLABLE_KINDS = frozenset({
@@ -732,20 +734,23 @@ def _scip_descriptors(symbol: str) -> list[str]:
             for p in parts if not p.startswith("(")]
 
 
-def parse_scip(data: bytes) -> list[tuple[str, str, str, int, int]]:
-    """(symbol, simple name, relative path, 1-based line, is_definition) occurrences."""
-    rows = []
+def _scip_rows(data: bytes):
     for field, wire, val in _fields(data):
         if field != 2 or wire != 2:
             continue
-        rel, occs = "", []
+        rel, occs, digest, encoding = "", [], None, 0
         for f2, w2, v2 in _fields(val):
             if f2 == 1 and w2 == 2:
                 rel = v2.decode("utf-8", "replace").replace("\\", "/")
             elif f2 == 2 and w2 == 2:
                 occs.append(v2)
+            elif f2 == 5 and w2 == 2 and v2:
+                digest = hashlib.sha256(v2).hexdigest()
+            elif f2 == 6 and w2 == 0:
+                encoding = v2
         for occ in occs:
             rng: list[int] = []
+            typed = None
             sym, roles = "", 0
             for f3, w3, v3 in _fields(occ):
                 if f3 == 1 and w3 in (0, 2):
@@ -754,11 +759,25 @@ def parse_scip(data: bytes) -> list[tuple[str, str, str, int, int]]:
                     sym = v3.decode("utf-8", "replace")
                 elif f3 == 3 and w3 == 0:
                     roles = v3
+                elif f3 in (8, 9) and w3 == 2:
+                    positions = {number: value for number, wire, value in _fields(v3) if wire == 0}
+                    typed = [positions.get(i, 0) for i in range(1, f3 - 4)]
+            if typed is not None:
+                rng = typed
             name = scip_symbol_name(sym)
-            if (rel and not rel.startswith("/") and ":" not in rel and ".." not in rel.split("/")
-                    and sym and name and len(rng) in (3, 4) and all(v < 2**31 for v in rng)):
-                rows.append((sym, name, rel, int(rng[0]) + 1, 1 if roles & 1 else 0))
-    return rows
+            if rel and ":" not in rel and not {"", ".", ".."}.intersection(rel.split("/")) and sym and name:
+                if len(rng) not in (3, 4) or not all(v < 2**31 for v in rng):
+                    yield sym, name, rel, None, roles, digest, encoding, None, None
+                    continue
+                line, start, *end = rng
+                end_line, stop = (line, end[0]) if len(end) == 1 else end
+                yield sym, name, rel, line + 1, roles, digest, encoding, start, stop if end_line == line else None
+
+
+def parse_scip(data: bytes) -> list[tuple[str, str, str, int, int]]:
+    """(symbol, simple name, relative path, 1-based line, is_definition) occurrences."""
+    return [(sid, name, rel, line, roles & 1)
+            for sid, name, rel, line, roles, *_ in _scip_rows(data) if line is not None]
 
 
 def _scip_db(ctx: Any) -> Path:
@@ -773,8 +792,22 @@ def import_scip(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         path = ctx.root / path
     if not path.is_file():
         return {"error": f"SCIP file not found: {path} (generate one with scip-python, scip-typescript, rust-analyzer scip, ...)."}
+    source_ref = args.get("source_ref")
+    commit = None
+    if source_ref is not None:
+        if not isinstance(source_ref, str) or not source_ref.strip() or "\x00" in source_ref:
+            return {"error": "Provide the Git revision used to generate SCIP."}
+        commit = (_git(ctx.root, ["rev-parse", "--verify", "--end-of-options", f"{source_ref}^{{commit}}"]) or "").strip()
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+            return {"error": "source_ref does not resolve to a Git commit in this checkout."}
+    fallback = args.get("position_encoding")
+    encodings = {"utf-8": 1, "utf-16": 2, "utf-32": 3}
+    if fallback is not None and (not isinstance(fallback, str) or fallback not in encodings):
+        return {"error": "position_encoding must be utf-8, utf-16, or utf-32."}
     try:
-        rows = parse_scip(path.read_bytes())
+        occurrences = list(_scip_rows(path.read_bytes()))
+        rows = [(sid, name, rel, line, roles & 1)
+                for sid, name, rel, line, roles, *_ in occurrences if line is not None]
     except (OSError, ValueError, IndexError) as exc:
         return {"error": f"Could not decode SCIP index: {exc}"}
     dbp = _scip_db(ctx)
@@ -785,9 +818,112 @@ def import_scip(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             conn.execute("CREATE INDEX IF NOT EXISTS scip_occ_identity ON scip_occ(symbol, is_def)")
             conn.execute("DELETE FROM scip_occ")
             conn.executemany("INSERT INTO scip_occ VALUES (?, ?, ?, ?, ?)", rows)
+            conn.execute("""CREATE TABLE IF NOT EXISTS scip_rename (
+                symbol TEXT, file TEXT, line INTEGER, roles INTEGER, digest TEXT,
+                encoding INTEGER, start INTEGER, stop INTEGER)""")
+            conn.execute("CREATE INDEX IF NOT EXISTS scip_rename_identity ON scip_rename(symbol)")
+            conn.execute("DELETE FROM scip_rename")
+            conn.executemany("INSERT INTO scip_rename VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                             ((sid, rel, line, roles, digest, encoding or encodings.get(fallback, 0), start, stop)
+                              for sid, _, rel, line, roles, digest, encoding, start, stop in occurrences))
+            conn.execute("CREATE TABLE IF NOT EXISTS scip_rename_source (commit_id TEXT)")
+            conn.execute("DELETE FROM scip_rename_source")
+            if commit:
+                conn.execute("INSERT INTO scip_rename_source VALUES (?)", (commit,))
     except sqlite3.Error as exc:
         return {"error": f"Could not store SCIP data: {exc}"}
     return {"imported": len(rows), "symbols": len({r[0] for r in rows}), "files": len({r[2] for r in rows}), "source": str(path)}
+
+
+def preview_rename(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    """Plan exact identifier replacements from an imported compiler index."""
+    from runtime import index_live, index_mcp, user_filters
+
+    ref, replacement = args.get("symbol"), args.get("new_name")
+    if not isinstance(ref, str) or not ref.strip():
+        return {"error": "Provide a SCIP symbol or an unambiguous indexed symbol."}
+    if not isinstance(replacement, str) or not replacement.isidentifier():
+        return {"error": "Provide a plain identifier as new_name."}
+    resolved = scip_reference_result(ctx, ref, args)
+    if not resolved or "error" in resolved:
+        return resolved or {"error": "No SCIP match. Import a compiler index first."}
+    sid, name = resolved["scip_symbol"], resolved["symbol"]
+    if replacement == name:
+        return {"error": "The new name matches the current name."}
+    try:
+        with closing(sqlite3.connect(str(_scip_db(ctx)), timeout=3.0)) as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute("""SELECT DISTINCT file, line, roles, digest, encoding, start, stop
+                FROM scip_rename WHERE symbol = ? ORDER BY file, line, start, stop LIMIT 501""", (sid,)).fetchall()
+            source = conn.execute("SELECT commit_id FROM scip_rename_source").fetchone()
+    except sqlite3.Error:
+        return {"error": "Reimport SCIP to capture rename ranges."}
+    if len(rows) > 500 or not any(row[2] & 1 for row in rows):
+        return {"error": "Rename requires a workspace definition and at most 500 SCIP occurrences."}
+    overlays = index_live.overlay_texts(ctx.slug, args, ctx.env)
+    if overlays:
+        return {"error": "Save the overlay and regenerate SCIP before previewing a rename."}
+    files = {}
+    indexed = set(ctx.files)
+    commit = source[0] if source else None
+    encodings = {1: ("utf-8", 1), 2: ("utf-16-le", 2), 3: ("utf-32-le", 4)}
+    for rel, line, roles, digest, encoding, start, stop in rows:
+        if rel not in indexed or user_filters.ignored_by(str(ctx.root / rel), str(ctx.root), env=ctx.env):
+            return {"error": f"An occurrence in {rel} is outside the active index scope."}
+        if rel.endswith(".py") and (keyword.iskeyword(replacement) or replacement == "__debug__"):
+            return {"error": f"{replacement!r} is reserved in Python."}
+        if (line is None or start is None or stop is None or stop <= start or not (digest or commit)
+                or encoding not in encodings or roles & 16 or index_live.buffer_path(ctx.root, rel) != rel):
+            return {"error": f"SCIP lacks a verifiable identifier range for {rel}."}
+        if rel not in files:
+            try:
+                raw = index_mcp._read_indexable_file(ctx.root / rel)
+                lines = raw.decode("utf-8").split("\n")
+            except (OSError, ValueError):
+                return {"error": f"Cannot read UTF-8 source for {rel}."}
+            matches_git = False
+            if commit:
+                blob = (_git(ctx.root, ["rev-parse", "--verify", f"{commit}:./{rel}"]) or "").strip()
+                algorithm = "sha1" if len(commit) == 40 else "sha256"
+                content = hashlib.new(algorithm, f"blob {len(raw)}\0".encode("ascii"))
+                content.update(raw)
+                matches_git = blob == content.hexdigest()
+            files[rel] = (hashlib.sha256(raw).hexdigest(), lines, {}, matches_git)
+        revision, lines, edits, matches_git = files[rel]
+        if (digest != revision if digest else not matches_git) or line > len(lines):
+            return {"error": f"SCIP source differs from {rel}. Regenerate and reimport SCIP."}
+        codec, width = encodings[encoding]
+        encoded = lines[line - 1].removesuffix("\r").encode(codec)
+        try:
+            if stop * width > len(encoded) or encoded[start * width:stop * width].decode(codec) != name:
+                return {"error": f"SCIP range in {rel}:{line} does not match {name!r}."}
+            left = len(encoded[:start * width].decode(codec))
+        except UnicodeError:
+            return {"error": f"SCIP range splits a character in {rel}:{line}."}
+        right = left + len(name)
+        edits[(line, left, right)] = {"line": line, "start_column": left, "end_column": right, "text": replacement}
+    result, candidates = [], {}
+    stage = args.get("stage_session")
+    for rel, (revision, lines, edits, _) in files.items():
+        previous = (0, 0)
+        for line, start, stop in sorted(edits):
+            if (line, start) < previous:
+                return {"error": f"Overlapping SCIP ranges in {rel}:{line}."}
+            previous = (line, stop)
+        ordered = sorted(edits, reverse=True)
+        result.append({"file": rel, "sha256": revision, "edits": [edits[key] for key in ordered]})
+        if stage is not None:
+            for line, left, right in ordered:
+                source = lines[line - 1]
+                lines[line - 1] = source[:left] + replacement + source[right:]
+            candidates[rel] = "\n".join(lines)
+    response = {"repo": ctx.slug, "source": "scip", "scip_symbol": sid, "old_name": name,
+                "new_name": replacement, "files": result}
+    if stage is not None:
+        if error := index_live.stage_overlay(ctx.slug, stage, candidates, ctx.env):
+            return {"error": error}
+        response["overlay_session"] = stage
+    return response
 
 
 def _scip_occurrences(ctx: Any, column: str, value: str) -> list[tuple[str, str, int, int]]:
@@ -872,7 +1008,8 @@ _HANDLERS = {
     "find_implementations": find_implementations, "find_similar_symbols": find_similar_symbols,
     "get_symbol_diff": get_symbol_diff, "get_pr_risk_profile": get_pr_risk_profile,
     "get_layer_violations": get_layer_violations, "list_workspaces": list_workspaces,
-    "import_scip": import_scip,
+    "import_scip": import_scip, "preview_rename": preview_rename,
+    "get_framework_routes": get_framework_routes,
     **index_graph.ACTIONS,
 }
 
