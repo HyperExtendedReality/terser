@@ -71,18 +71,19 @@ def load_calls(fp):
     except OSError:
         return []
     uses, order, res = {}, [], {}
-    for line in open(fp, encoding="utf-8", errors="replace"):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            d = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(d, dict):
-            continue
-        m = d.get("message")
-        if not isinstance(m, dict) or d.get("type", "assistant") not in CONVERSATION:
+    with open(fp, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            m = d.get("message")
+            if not isinstance(m, dict) or d.get("type", "assistant") not in CONVERSATION:
             continue
         c = m.get("content")
         if not isinstance(c, list):
@@ -923,7 +924,8 @@ class Distiller(Forgetting):
         self = cls(repo, runner, model, external_facts=external_facts, vocab=vocab)
         if not os.path.exists(p):
             return self
-        d = json.load(open(p, encoding="utf-8"))
+        with open(p, encoding="utf-8") as fh:
+            d = json.load(fh)
         self.now = d.get("now", 0)
         self.opt_tokens = d.get("opt_tokens", 0.0)
         self.last_propose = d.get("last_propose", -1)

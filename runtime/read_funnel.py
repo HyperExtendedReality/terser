@@ -1136,6 +1136,7 @@ def seed_after_write(
     file_path: str,
     *,
     written: str | None = None,
+    host: str = "unknown",
     env: dict[str, str] | None = None,
 ) -> None:
     """Seed the writing session's read cache after a full-file Write so immediate verification re-reads hit T0.
@@ -1174,7 +1175,7 @@ def seed_after_write(
     if isinstance(written, str) and not _same_text(written, actual_text):
         # Something (a formatter, another hook) changed the file after the write. Cache the
         # content the model actually wrote so the next read returns an exact diff to disk.
-        record_funnel_event("write_seed", "mismatch", env=env)
+        record_funnel_event("write_seed", "mismatch", host=host, env=env)
         if len(written.encode("utf-8")) > _MAX_SNAPSHOT_BYTES:
             store["reads"].pop(key, None)
             _save_store(session_id, store, now, env)
@@ -1310,6 +1311,7 @@ def seed_after_edit(
     new_text: str | None = None,
     replace_all: bool = False,
     edits: list[EditSpec] | None = None,
+    host: str = "unknown",
     env: dict[str, str] | None = None,
 ) -> None:
     """Update the editing session's cached sha/snapshot after a successful Edit / MultiEdit.
@@ -1356,7 +1358,7 @@ def seed_after_edit(
         else:
             # Disk differs from what the model expects (formatter, external write, or an edit
             # the cache can't model). Keep the model's view so the next read is an exact diff.
-            record_funnel_event("edit_seed", "mismatch", env=env)
+            record_funnel_event("edit_seed", "mismatch", host=host, env=env)
             if expected is not None and full_covered and len(expected[0].encode("utf-8")) <= _MAX_SNAPSHOT_BYTES:
                 prev["sha"] = hashlib.sha256(expected[0].encode("utf-8")).hexdigest()
                 prev["snapshot"] = expected[0]

@@ -76,7 +76,8 @@ def load_trajectory(path):
     envelopes carrying `tool_use` blocks, and anything else is read as Copilot events."""
     if not os.path.exists(path):
         return []
-    lines = [l.strip() for l in open(path, encoding="utf-8", errors="replace") if l.strip()]
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = [l.strip() for l in fh if l.strip()]
     if _is_codex_exec(lines):
         return codex_exec_calls(lines)
     # Copilot can also say "tool_use" in metadata (for example a model's finish reason).
@@ -97,7 +98,8 @@ def call_cwds(path):
     calls = load_trajectory(path)
     if not calls or not os.path.exists(path):
         return [None] * len(calls)
-    lines = [l.strip() for l in open(path, encoding="utf-8", errors="replace") if l.strip()]
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = [l.strip() for l in fh if l.strip()]
     if _is_codex_exec(lines):
         return [None] * len(calls)
     cwds = [c[4] for c in claude_calls(lines)]

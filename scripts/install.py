@@ -320,7 +320,7 @@ def _check_antigravity(root: Path) -> tuple[int, float]:
                                    input=json.dumps(payload), cwd=work, env=probe_env, text=True,
                                    encoding="utf-8", capture_output=True, timeout=10)
             elapsed = (time.perf_counter() - t0) * 1000
-            if reply.returncode or (state / "errors.log").is_file():
+            if reply.returncode or (state / "errors.jsonl").is_file() or (state / "errors.log").is_file():
                 raise ValueError(f"Antigravity {event} hook failed (exit {reply.returncode})")
             if reply.stdout.strip() and not isinstance(json.loads(reply.stdout), dict):
                 raise ValueError(f"Antigravity {event} returned an invalid hook response")

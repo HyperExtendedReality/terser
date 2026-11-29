@@ -159,7 +159,13 @@ def serve(
                     continue  # Client gone before the ack: it runs cold, so we must not run.
                 _install_context(req)
                 host = req.get("host") if isinstance(req.get("host"), str) else None
-                out = run_hook(str(req.get("event") or ""), parse_payload(body), host)
+                try:
+                    out = run_hook(str(req.get("event") or ""), parse_payload(body), host)
+                except Exception as exc:
+                    from runtime.error_log import log_error
+
+                    log_error("hook_worker", exc, event=str(req.get("event") or ""), host=host or "")
+                    out = ""
                 try:
                     conn.settimeout(10.0)
                     conn.sendall(out.encode("utf-8", errors="replace"))

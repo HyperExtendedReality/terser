@@ -3184,149 +3184,16 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
 # 6-Tool Counter Front Door MCP Schema
 # ---------------------------------------------------------------------------
 
-_MCP_TOOLS = [
-    {
-        "name": "menu",
-        "description": "List Terser index actions and arg shapes.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"query": {"type": "string"}},
-        },
-    },
-    {
-        "name": "route",
-        "description": "Recommend best index action for a task.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"task": {"type": "string"}, "repo": {"type": "string"}},
-            "required": ["task"],
-        },
-    },
-    {
-        "name": "order",
-        "description": "Run any Terser index action (see `menu`).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string"},
-                "args": {"type": "object"},
-                "allow_state_change": {"type": "boolean"},
-            },
-            "required": ["action"],
-        },
-    },
-    {
-        "name": "index_folder",
-        "description": "Index a local repo folder.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"path": {"type": "string"}},
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "search_symbols",
-        "description": "Search indexed symbols by name (repo optional if cwd or sole repo is indexed).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "repo": {"type": "string"},
-                "query": {"type": "string"},
-                "limit": {"type": "integer"},
-            },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "get_symbol_source",
-        "description": "Fetch exact symbol source, optionally restricted to inclusive file lines.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "repo": {"type": "string"},
-                "symbol_id": {"type": "string"},
-                "start_line": {"type": "integer", "minimum": 1},
-                "end_line": {"type": "integer", "minimum": 1},
-            },
-            "required": ["symbol_id"],
-        },
-    },
-]
-
-_HUD_APP_URI = "ui://terser/hud.html"
-_HUD_APP_MIME = "text/html;profile=mcp-app"
-_HUD_APP_META = {"ui": {"prefersBorder": False}}
-
-_HUD_CONFIG_BOOL_KEYS = frozenset({
-    "enabled", "shadow", "read_cache", "delta_diff", "outline_first", "form_repair",
-    "bash_compress", "cmd_delta", "fts_sandbox", "loop_guard", "mcp_refetch_guard",
-    "repo_map", "index_auto_reindex",
-    "subagent_model_routing", "subagent_auto_spawn", "subagent_verify",
-})
-_HUD_CONFIG_STR_KEYS = frozenset({
-    "subagent_cheap_model",
-    "subagent_cheap_effort",
-    "subagent_cheap_model_antigravity",
-    "subagent_cheap_effort_antigravity",
-    "toolprune",
-    "code_discipline",
-})
-_HUD_CONFIG_FLOAT_KEYS = frozenset({
-    "price_input_per_mtok", "price_output_per_mtok", "cache_write_mult", "cache_read_mult",
-})
-
-_ANTIGRAVITY_APP_TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "terser_hud",
-        "title": "Terser HUD",
-        "description": "Open the live Terser HUD (token savings, API usage, costs, context fill, quality grade, router & engine controls).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "view": {"type": "string", "description": "Initial view: 'hud' or 'details'."},
-                "cwd": {"type": "string"},
-                "session_id": {"type": "string"},
-            },
-        },
-        "_meta": {
-            "ui": {"resourceUri": _HUD_APP_URI, "visibility": ["model", "app"]},
-            "com.google.antigravity/ui": {
-                "entrypoints": [
-                    {"type": "aux_pane", "title": "Terser HUD"},
-                    {"type": "global", "title": "Terser Dashboard"},
-                ]
-            },
-        },
-    },
-    {
-        "name": "terser_hud_snapshot",
-        "title": "Refresh Terser HUD",
-        "description": "Fetch a fresh Terser HUD telemetry snapshot for the UI.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "cwd": {"type": "string"},
-                "session_id": {"type": "string"},
-            },
-        },
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-    {
-        "name": "terser_hud_set_config",
-        "title": "Update Terser HUD Setting",
-        "description": "Update an allowlisted Terser setting from the HUD UI and return a fresh snapshot.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "updates": {"type": "object"},
-                "cwd": {"type": "string"},
-                "session_id": {"type": "string"},
-            },
-            "required": ["updates"],
-        },
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-]
+from runtime.index_schemas import (
+    _ANTIGRAVITY_APP_TOOLS,
+    _HUD_APP_META,
+    _HUD_APP_MIME,
+    _HUD_APP_URI,
+    _HUD_CONFIG_BOOL_KEYS,
+    _HUD_CONFIG_FLOAT_KEYS,
+    _HUD_CONFIG_STR_KEYS,
+    _MCP_TOOLS,
+)
 
 
 def _mcp_apps_enabled() -> bool:
@@ -3962,10 +3829,14 @@ def _serve_stdio() -> int:
             try:
                 resp = _handle_request(req)
             except Exception as exc:
+                from runtime.error_log import log_error
                 from runtime.tool_diagnostics import record_failure
 
-                record_failure(os.environ.get("TERSER_CLIENT_ID", "mcp"), os.environ.get("TERSER_SESSION_ID", ""),
-                               "terser-index", "mcp_internal_error")
+                client_id = os.environ.get("TERSER_CLIENT_ID", "mcp")
+                sess_id = os.environ.get("TERSER_SESSION_ID", "")
+                method_name = str(req.get("method") or "") if isinstance(req, dict) else ""
+                record_failure(client_id, sess_id, "terser-index", "mcp_internal_error")
+                log_error("index_mcp", exc, event=method_name, host=client_id, session_id=sess_id)
                 print(f"{SERVER_NAME} request failed ({type(exc).__name__})", file=sys.stderr)
                 resp = _rpc_error(req["id"], -32603, "Internal index error") if isinstance(req, dict) and "id" in req else None
         if resp is not None:
@@ -3981,11 +3852,13 @@ def main(argv: list[str] | None = None) -> int:
         _SCHEMA_COMPAT_MINIMAL = True
         args = [a for a in args if a != "--schema-compat=minimal"]
     if len(args) == 3 and args[0] == "index-dirty":
+        from runtime.error_log import log_error
         from runtime.tool_diagnostics import record_failure
 
         try:
             completed = index_live.run_worker(args[1], args[2])
-        except (OSError, ValueError, sqlite3.Error):
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            log_error("index_mcp.index_dirty", exc, event="index-dirty")
             completed = False
         if not completed:
             record_failure("index", "", "index-dirty", "index_write_error")
@@ -4004,11 +3877,13 @@ def main(argv: list[str] | None = None) -> int:
         root = Path(os.path.expanduser(args[1])).resolve()
         cap = int(args[2]) if len(args) >= 3 and args[2].isdigit() else 5000
         if root.is_dir():
+            from runtime.error_log import log_error
             from runtime.tool_diagnostics import record_failure
 
             try:
                 completed = index_live.run_auto_index(root, cap)
-            except (OSError, ValueError, sqlite3.Error):
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                log_error("index_mcp.auto_index", exc, event="auto-index")
                 completed = False
             if not completed:
                 record_failure("index", "", "auto-index", "index_write_error")

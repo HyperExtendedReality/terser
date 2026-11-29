@@ -11,6 +11,8 @@ Commands:
   statusline    One-line status for Claude Code's statusLine setting (reads stdin JSON)
   hud --json    Session savings, context usage, and model catalog for the active host
   failures [N] Recent local tool failure records, with command text and output omitted
+  logs [--tail N] [--component X] [--json]  Show recent internal Terser errors from errors.jsonl
+  gc [--dry-run] [--max-mb N] [--max-days N] [--no-vacuum] [--force] [--json]  Clean stale workers, caches, and oversized indexes
   mcp-proxy -- <cmd>  Wrap a stdio MCP server and compress what it returns
   security-report  Secret-leak and config audit for this workspace
   dashboard     Generate/refresh local analytics dashboard
@@ -175,6 +177,20 @@ def _cmd_status(host: str, cwd: str, sub: list[str] | None = None) -> int:
                 parts.append(f"{tier} {mismatch} disk mismatch(es) caught")
         if parts:
             print("  Funnel retries: " + ", ".join(parts) + "  (retried / short answers served)")
+    ws_path = state_home() / "worker-stats.json"
+    if ws_path.is_file():
+        try:
+            ws_data = json.loads(ws_path.read_text(encoding="utf-8"))
+            if isinstance(ws_data, dict):
+                hits = int(ws_data.get("worker_hit") or 0)
+                fb = int(ws_data.get("worker_fallback") or 0)
+                lost = int(ws_data.get("worker_lost") or 0)
+                total_w = hits + fb + lost
+                if total_w > 0:
+                    rate = (hits / total_w) * 100.0
+                    print(f"  Warm worker   : {hits}/{total_w} hits ({rate:.0f}%), {fb} cold fallback(s), {lost} lost")
+        except (OSError, ValueError):
+            pass
     return 0
 
 
@@ -420,6 +436,18 @@ def _cmd_doctor(host: str, cwd: str) -> int:
         print(f"  [{tag}] Sandbox SQLite  : {st_lbl} ({sb_db})")
     idx = index_bridge.workspace_index_summary(cwd)
     print(f"  [INFO] CWD code index  : {idx['repo'] if idx else 'not indexed'}")
+    from runtime import error_log, tool_diagnostics
+
+    err_sum = error_log.error_summary(since_s=86400.0)
+    if err_sum["total"] == 0:
+        print("  [PASS] Recent errors   : 0 internal errors in last 24h")
+    else:
+        top = ", ".join(f"{k}={v}" for k, v in list(err_sum["by_component"].items())[:3])
+        print(f"  [WARN] Recent errors   : {err_sum['total']} internal error(s) in last 24h ({top}; run `terse logs`)")
+    recent_fail = tool_diagnostics.recent_failures(limit=10)
+    mcp_fails = [f for f in recent_fail if f.get("kind") in ("mcp_internal_error", "index_write_error")]
+    if mcp_fails:
+        print(f"  [WARN] MCP/Index fails : {len(mcp_fails)} recent failure(s) in tool-failures.jsonl")
     return 0 if ok else 1
 
 
@@ -531,6 +559,75 @@ def main(argv: list[str] | None = None) -> int:
 
         limit = min(100, max(1, int(sub[0]))) if sub and sub[0].isdigit() else 20
         print(json.dumps(recent_failures(limit), indent=2))
+        return 0
+    if cmd == "logs":
+        from runtime import error_log
+
+        limit = 20
+        comp: str | None = None
+        as_json = "--json" in sub
+        i = 0
+        while i < len(sub):
+            if sub[i] in ("--tail", "-n") and i + 1 < len(sub) and sub[i + 1].isdigit():
+                limit = min(200, max(1, int(sub[i + 1])))
+                i += 2
+            elif sub[i] == "--component" and i + 1 < len(sub):
+                comp = sub[i + 1]
+                i += 2
+            elif sub[i].isdigit():
+                limit = min(200, max(1, int(sub[i])))
+                i += 1
+            else:
+                i += 1
+        rows = error_log.recent_errors(limit=limit, component=comp)
+        if as_json:
+            print(json.dumps(rows, indent=2))
+        elif not rows:
+            print("No internal Terser errors logged.")
+        else:
+            import time as _time
+
+            for r in rows:
+                ts = _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(float(r.get("ts") or 0)))
+                print(f"[{ts}] {r.get('component', '?')} ({r.get('exc_type', 'Error')}): {r.get('message', '')}")
+        return 0
+    if cmd == "gc":
+        from runtime import gc as _gc
+
+        dry_run = "--dry-run" in sub
+        no_vacuum = "--no-vacuum" in sub
+        force = "--force" in sub
+        as_json = "--json" in sub
+        max_mb = 250
+        max_days = 14
+        i = 0
+        while i < len(sub):
+            if sub[i] == "--max-mb" and i + 1 < len(sub) and sub[i + 1].isdigit():
+                max_mb = max(1, int(sub[i + 1]))
+                i += 2
+            elif sub[i] == "--max-days" and i + 1 < len(sub) and sub[i + 1].isdigit():
+                max_days = max(1, int(sub[i + 1]))
+                i += 2
+            else:
+                i += 1
+        res = _gc.run_gc(
+            dry_run=dry_run,
+            max_index_age_days=max_days,
+            max_index_total_mb=max_mb,
+            vacuum=not no_vacuum,
+            force_index_evict=force,
+            cwd=cwd,
+        )
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            prefix = "[dry-run] " if dry_run else ""
+            mb = res["reclaimed_bytes"] / (1024 * 1024)
+            print(
+                f"{prefix}Terser GC: removed {res['removed_files']} file(s), "
+                f"vacuumed {res['vacuumed_dbs']} DB(s), evicted {res['evicted_indexes']} index(es), "
+                f"reclaimed {mb:.2f} MB"
+            )
         return 0
     if cmd == "statusline":
         from runtime import statusline

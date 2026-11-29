@@ -269,7 +269,7 @@ def _probe_hook(python_exe: str, host: str, event: str, payload: dict[str, Any])
                 input=json.dumps(dict(payload, cwd=work)), capture_output=True, encoding="utf-8", timeout=10,
                 cwd=work, env={**os.environ, "TERSER_HOME": str(state), "TERSER_PYTHON_WORKER": "0"},
             )
-            if res.returncode or (state / "errors.log").is_file():
+            if res.returncode or (state / "errors.jsonl").is_file() or (state / "errors.log").is_file():
                 return False, f"hook failed (exit {res.returncode})"
             output = res.stdout.strip()
             reply = json.loads(output) if output else {}

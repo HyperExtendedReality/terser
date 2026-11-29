@@ -293,7 +293,10 @@ class _Proxy:
         for raw in child.stdout:
             try:
                 line = self._rewrite(raw)
-            except Exception:
+            except Exception as exc:
+                from runtime.error_log import log_error
+
+                log_error("mcp_proxy", exc, event="rewrite")
                 line = raw
             self._emit(line)
         return child.wait()

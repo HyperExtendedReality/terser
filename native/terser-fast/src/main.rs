@@ -3,10 +3,15 @@
 mod codex_exec;
 mod compress;
 mod config;
+mod contextignore;
 mod difflib;
+mod error_log;
 mod gates;
 mod loop_guard;
 mod read_funnel;
+mod redaction;
+mod shell_safety;
+mod verifier;
 mod worker;
 
 use crate::config::{
@@ -231,13 +236,27 @@ fn delegate_to_python(args: &Args, raw_stdin: &[u8], cfg: &Config) -> i32 {
         let key = worker::worker_key(&script);
         match worker::call(&key, args.host.as_deref(), &args.event, raw_stdin) {
             worker::Outcome::Handled(out) => {
+                error_log::record_dispatch_stat("worker_hit");
                 let mut stdout = io::stdout().lock();
                 let _ = stdout.write_all(&out);
                 let _ = stdout.flush();
                 return 0;
             }
-            worker::Outcome::Lost => return 0, // Fail-open, exactly like a hook timeout
-            worker::Outcome::Unavailable => worker::spawn(&key, &py, &prefix_args, &script),
+            worker::Outcome::Lost => {
+                error_log::record_dispatch_stat("worker_lost");
+                error_log::log_error(
+                    "terser_fast.worker",
+                    &args.event,
+                    args.host.as_deref().unwrap_or(""),
+                    "WorkerReplyLost",
+                    "Warm hook worker accepted request but reply was lost or timed out",
+                );
+                return 0; // Fail-open, exactly like a hook timeout
+            }
+            worker::Outcome::Unavailable => {
+                error_log::record_dispatch_stat("worker_fallback");
+                worker::spawn(&key, &py, &prefix_args, &script);
+            }
         }
     }
     let mut cmd = Command::new(&py);
@@ -414,15 +433,23 @@ fn handle_pre_tool_use(host: &str, payload: &Map<String, Value>, cfg: &Config) -
         let args = tc.get("args").and_then(|v| v.as_object()).unwrap_or(&empty);
 
         if matches!(tool_name, "read_file" | "view_file") {
-            if gates::contextignore_present(&gates::workspace(payload)) {
-                return DispatchResult::Delegate;
-            }
             let fp = args
                 .get("Path")
                 .or_else(|| args.get("AbsolutePath"))
                 .or_else(|| args.get("path"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            if !cfg.shadow {
+                let ws = gates::workspace(payload);
+                if gates::contextignore_present(&ws) {
+                    if let Some(pat) = contextignore::ignored_by(fp, &ws) {
+                        return DispatchResult::Done(Some(json!({
+                            "decision": "deny",
+                            "reason": contextignore::deny_reason(fp, &pat),
+                        })));
+                    }
+                }
+            }
             return match read_funnel::check_read(
                 &sid,
                 fp,
@@ -472,6 +499,18 @@ fn handle_pre_tool_use(host: &str, payload: &Map<String, Value>, cfg: &Config) -
             return DispatchResult::Delegate;
         }
         if tool_name == "run_command" {
+            let cmd = args
+                .get("CommandLine")
+                .or_else(|| args.get("command"))
+                .or_else(|| args.get("cmd"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if cmd.is_empty()
+                || (!cfg.form_repair && !cmd.contains("&&") && !shell_safety::is_whitelisted(cmd))
+            {
+                return DispatchResult::Done(None);
+            }
             return DispatchResult::Delegate;
         }
 
@@ -564,14 +603,25 @@ fn handle_pre_tool_use(host: &str, payload: &Map<String, Value>, cfg: &Config) -
         .unwrap_or(&empty);
 
     if tool_name == "Read" {
-        if gates::contextignore_present(&gates::workspace(payload)) {
-            return DispatchResult::Delegate;
-        }
         let fp = tool_input
             .get("file_path")
             .or_else(|| tool_input.get("path"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        if !cfg.shadow {
+            let ws = gates::workspace(payload);
+            if gates::contextignore_present(&ws) {
+                if let Some(pat) = contextignore::ignored_by(fp, &ws) {
+                    return DispatchResult::Done(Some(json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": contextignore::deny_reason(fp, &pat),
+                        }
+                    })));
+                }
+            }
+        }
         let offset = parse_int_val(tool_input.get("offset"));
         let limit = parse_int_val(tool_input.get("limit"));
         let end_line = match (offset, limit) {
@@ -850,6 +900,7 @@ fn handle_post_tool_use(
                         }
                         if comp.len() < (stdout_s.len() * 95) / 100
                             && stdout_s.len().saturating_sub(comp.len()) >= 40
+                            && verifier::verify_compression(stdout_s, &comp, rc).ok
                         {
                             if !delta_used && comp_len_before_delta < stdout_s.len() {
                                 record_savings(
@@ -870,6 +921,7 @@ fn handle_post_tool_use(
                         });
                         if comp_err.len() < (stderr_s.len() * 95) / 100
                             && stderr_s.len().saturating_sub(comp_err.len()) >= 40
+                            && verifier::verify_compression(stderr_s, &comp_err, rc).ok
                         {
                             record_savings(
                                 "output_compress",
@@ -1419,7 +1471,7 @@ fn archived_hint(aid: &str) -> String {
 }
 
 fn archive_raw_sidecar(raw: &str) -> Option<(String, String)> {
-    let safe = redact_basic_secrets(raw);
+    let safe = redaction::redact(raw);
     let id = sha256_str(&safe)[..12].to_string();
     let dir = state_home().join("raw-archives");
     fs::create_dir_all(&dir).ok()?;

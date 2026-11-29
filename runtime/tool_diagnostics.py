@@ -11,19 +11,36 @@ from runtime.config import state_home
 
 _HEREDOC = re.compile(r"here[- ]?doc(?:ument)?|terminator.{0,40}here[- ]?string|here[- ]?string.{0,40}terminator", re.I)
 _SHELL_TOOLS = {"bash", "shell", "exec_command", "run_command", "powershell", "pwsh"}
-_EXIT_CODE = re.compile(r"(?mi)^\s*(?:Process exited with code\s+|Exit code:\s*|exit status\s+)(-?\d+)\b")
+_EXIT_CODE = re.compile(
+    r"(?mi)(?:^\s*(?:Process exited with code|Command exited with(?: non-zero)? (?:code|status)|Exit code:?|exit status)\s+|"
+    r"\b(?:returned non-zero exit status|exited with code|exit code:?)\s+)(-?\d+)\b"
+)
 
 
 def shell_exit_code(response: Any) -> int | None:
     if isinstance(response, dict):
-        for key in ("exit_code", "returncode", "exitCode"):
+        for key in ("exit_code", "returncode", "exitCode", "exitStatus", "status"):
             value = response.get(key)
             if type(value) is int:
                 return value
             if isinstance(value, str) and re.fullmatch(r"-?\d{1,10}", value):
                 return int(value)
-    elif isinstance(response, str) and (match := _EXIT_CODE.search(response[:512])):
-        return int(match[1])
+        for nested in ("metadata", "result", "error"):
+            sub = response.get(nested)
+            if sub is not None:
+                code = shell_exit_code(sub)
+                if code is not None:
+                    return code
+        for text_key in ("stderr", "stdout", "message"):
+            val = response.get(text_key)
+            if isinstance(val, str):
+                code = shell_exit_code(val)
+                if code is not None:
+                    return code
+    elif isinstance(response, str):
+        for chunk in (response[:512], response[-512:] if len(response) > 512 else ""):
+            if chunk and (match := _EXIT_CODE.search(chunk)):
+                return int(match[1])
     return None
 
 

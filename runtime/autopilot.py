@@ -59,6 +59,15 @@ def quick_health(env: dict[str, str] | None = None) -> list[str]:
         probe = home / ".write-probe"
         probe.write_text("ok", encoding="utf-8")
         probe.unlink()
+        err_log = home / "errors.jsonl"
+        if err_log.is_file():
+            st = err_log.stat()
+            if st.st_size > 0 and (os.path.getmtime(err_log) >= __import__("time").time() - 3600):
+                from runtime.error_log import error_summary
+
+                summary = error_summary(since_s=3600.0, env=env)
+                if summary["total"] >= 3:
+                    problems.append(f"{summary['total']} internal errors in the last hour (run `terse logs`)")
     except OSError:
         problems.append("state directory is not writable")
     return problems
