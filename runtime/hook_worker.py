@@ -85,15 +85,34 @@ def _parse_request(data: bytes | None, token: str) -> tuple[dict[str, Any], byte
     return req, body
 
 
+def _valid_env_pair(k: str, v: str) -> bool:
+    if not k or "=" in k or "\x00" in k or "\x00" in v:
+        return False
+    return True
+
+
 def _install_context(req: dict[str, Any]) -> None:
-    env = {str(k): str(v) for k, v in req["env"].items()}
+    is_win = os.name == "nt"
+    env: dict[str, str] = {}
+    for raw_k, raw_v in req["env"].items():
+        k, v = str(raw_k), str(raw_v)
+        if not _valid_env_pair(k, v):
+            continue
+        env[k.upper() if is_win else k] = v
     cur = os.environ
     for k in list(cur.keys()):
-        if k not in env:
-            del cur[k]
+        cmp_k = k.upper() if is_win else k
+        if cmp_k not in env:
+            try:
+                del cur[k]
+            except (KeyError, OSError, ValueError):
+                pass
     for k, v in env.items():
         if cur.get(k) != v:
-            cur[k] = v
+            try:
+                cur[k] = v
+            except (OSError, ValueError):
+                pass
     cwd = str(req.get("cwd") or "")
     if cwd:
         try:

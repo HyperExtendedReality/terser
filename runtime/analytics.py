@@ -130,6 +130,12 @@ class SessionStats:
     tool_seq: list = field(default_factory=list)
     # Decision statements from user prompts and assistant text (see runtime/activity.py).
     decisions: list = field(default_factory=list)
+    # Token-mix attribution & per-turn tool-call counts for N-centric billed-cost analysis.
+    thinking_tokens: int = 0
+    tool_use_tokens: int = 0
+    tool_result_tokens: int = 0
+    text_tokens: int = 0
+    turn_tool_counts: list[int] = field(default_factory=list)
 
     def _reruns(self) -> list[bool]:
         """For each quick byte-identical re-run, whether the earlier run's output went through Terser."""
@@ -163,6 +169,11 @@ class SessionStats:
     @property
     def total_calls(self) -> int:
         return sum(self.tool_calls.values())
+
+    @property
+    def serial_single_tool_turns(self) -> int:
+        """Count consecutive single-tool turns that could likely have been batched."""
+        return sum(1 for a, b in zip(self.turn_tool_counts, self.turn_tool_counts[1:]) if a == 1 and b == 1)
 
 
 def _ts(value: Any) -> float:
@@ -248,10 +259,20 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                     usage_by_id[msg_id] = entry
                 else:
                     usage_no_id.append(entry)
+            turn_tools = 0
             for block in content if isinstance(content, list) else []:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    _activity.collect_decisions(str(block.get("text") or ""), st.decisions, source="assistant")
-                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "thinking":
+                    st.thinking_tokens += len(str(block.get("thinking") or block.get("text") or "")) // 4
+                    continue
+                if btype == "text":
+                    t_txt = str(block.get("text") or "")
+                    st.text_tokens += len(t_txt) // 4
+                    _activity.collect_decisions(t_txt, st.decisions, source="assistant")
+                    continue
+                if btype != "tool_use":
                     continue
                 name = str(block.get("name") or "")
                 tool_id = _private_key(str(block.get("id") or ""), resume)
@@ -259,7 +280,9 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                     continue
                 tool_names[tool_id] = name
                 st.tool_calls[name] += 1
+                turn_tools += 1
                 inp = block.get("input") or {}
+                st.tool_use_tokens += len(json.dumps(inp, ensure_ascii=False)) // 4
                 st.tool_seq.append((name, _activity.input_summary(inp)))
                 if not isinstance(inp, dict):
                     continue
@@ -276,6 +299,8 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                     st.shell_cmds.append(_private_key(cmd[:300], resume))
                     run_idx[tool_id] = len(st.shell_runs)
                     st.shell_runs.append([ts, _private_key(cmd, resume), False])
+            if turn_tools > 0:
+                st.turn_tool_counts.append(turn_tools)
         elif rec.get("type") == "user":
             if isinstance(content, str):
                 if not content.startswith("<"):
@@ -292,6 +317,7 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                     continue
                 body = block.get("content")
                 text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
+                st.tool_result_tokens += len(text) // 4
                 if len(text) > _BIG_RESULT_CHARS:
                     st.big_results += 1
                 tool_id = _private_key(str(block.get("tool_use_id") or ""), resume)
@@ -1443,6 +1469,128 @@ def holdout_report(sessions: list[SessionStats], *, rate: float = 0.10, env: dic
         }
 
     return {"control": _agg(buckets["control"]), "treatment": _agg(buckets["treatment"])}
+
+
+def billed_cost_breakdown(st: SessionStats, price: dict[str, float]) -> dict[str, Any]:
+    """Attribute billed cost across fresh input, cache read/write, output, and per-turn marginal cost."""
+    m = 1_000_000.0
+    p_in = float(price.get("input", 0.0))
+    p_cr = float(price.get("cache_read", p_in * 0.1))
+    p_cw = float(price.get("cache_write", p_in * 1.25))
+    p_cw1h = float(price.get("cache_write_1h", p_in * 2.0))
+    p_out = float(price.get("output", p_in * 5.0))
+    cw_5m = max(0, st.cache_write - st.cache_write_1h)
+    fresh_usd = st.input_tokens * p_in / m
+    cr_usd = st.cache_read * p_cr / m
+    cw_usd = (cw_5m * p_cw + st.cache_write_1h * p_cw1h) / m
+    out_usd = st.output_tokens * p_out / m
+    total_usd = fresh_usd + cr_usd + cw_usd + out_usd
+    turns = max(1, st.turns)
+    return {
+        "turns": st.turns,
+        "fresh_input_usd": round(fresh_usd, 6),
+        "cache_read_usd": round(cr_usd, 6),
+        "cache_write_usd": round(cw_usd, 6),
+        "output_usd": round(out_usd, 6),
+        "total_usd": round(total_usd, 6),
+        "marginal_turn_cost_usd": round(total_usd / turns, 6),
+        "token_mix": {
+            "thinking": st.thinking_tokens,
+            "tool_use": st.tool_use_tokens,
+            "tool_result": st.tool_result_tokens,
+            "text": st.text_tokens,
+        },
+    }
+
+
+def turn_efficiency_report(st: SessionStats) -> dict[str, Any]:
+    """Summarize turn-count (N) discipline and flag serial-turn / redundant-rerun anti-patterns."""
+    turns = st.turns
+    calls = st.total_calls
+    serial = st.serial_single_tool_turns
+    reruns = st.quick_reruns
+    coaching: list[str] = []
+    if serial >= 3:
+        coaching.append(
+            f"{serial} consecutive single-tool turns detected; batch independent searches, reads, and edits in one turn to cut N."
+        )
+    if reruns >= 2:
+        coaching.append(
+            f"{reruns} quick identical command re-runs detected; verify once with the narrowest test first, then full suite once."
+        )
+    return {
+        "turns": turns,
+        "total_calls": calls,
+        "calls_per_turn": round(calls / max(1, turns), 2),
+        "serial_single_tool_turns": serial,
+        "quick_reruns": reruns,
+        "coaching": coaching,
+    }
+
+
+def bootstrap_holdout_verify(
+    treatment_costs: list[float],
+    control_costs: list[float],
+    *,
+    treatment_resolved: int | None = None,
+    control_resolved: int | None = None,
+    cost_gate: float = 0.95,
+    max_resolved_drop: int = 2,
+    resamples: int = 10_000,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Stdlib-only percentile bootstrap CI verifier for holdout billed-cost ratio & resolution parity."""
+    import random
+
+    t_vals = [float(x) for x in treatment_costs if x is not None]
+    c_vals = [float(x) for x in control_costs if x is not None]
+    if not t_vals or not c_vals:
+        return {
+            "passed": False,
+            "reason": "insufficient_samples",
+            "n_treatment": len(t_vals),
+            "n_control": len(c_vals),
+        }
+    t_mean = sum(t_vals) / len(t_vals)
+    c_mean = sum(c_vals) / len(c_vals)
+    if c_mean <= 0.0:
+        return {
+            "passed": False,
+            "reason": "zero_control_cost",
+            "n_treatment": len(t_vals),
+            "n_control": len(c_vals),
+        }
+    ratio = t_mean / c_mean
+    rng = random.Random(seed)
+    n_t, n_c = len(t_vals), len(c_vals)
+    ratios: list[float] = []
+    for _ in range(max(100, resamples)):
+        tm = sum(t_vals[rng.randrange(n_t)] for _ in range(n_t)) / n_t
+        cm = sum(c_vals[rng.randrange(n_c)] for _ in range(n_c)) / n_c
+        if cm > 0.0:
+            ratios.append(tm / cm)
+    ratios.sort()
+    lo_idx = max(0, int(0.025 * len(ratios)))
+    hi_idx = min(len(ratios) - 1, int(0.975 * len(ratios)))
+    ci_low = ratios[lo_idx] if ratios else ratio
+    ci_high = ratios[hi_idx] if ratios else ratio
+    cost_pass = ratio <= cost_gate
+    resolved_pass = True
+    if treatment_resolved is not None and control_resolved is not None:
+        resolved_pass = treatment_resolved >= (control_resolved - max_resolved_drop)
+    return {
+        "passed": bool(cost_pass and resolved_pass),
+        "n_treatment": n_t,
+        "n_control": n_c,
+        "treatment_mean_cost": round(t_mean, 6),
+        "control_mean_cost": round(c_mean, 6),
+        "ratio": round(ratio, 4),
+        "ci_low": round(ci_low, 4),
+        "ci_high": round(ci_high, 4),
+        "cost_gate": cost_gate,
+        "cost_pass": cost_pass,
+        "resolved_pass": resolved_pass,
+    }
 
 
 def find_deterministic_candidates(sessions: list[SessionStats], *, min_count: int = 3) -> list[dict[str, Any]]:

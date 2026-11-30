@@ -124,7 +124,14 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     "find_structural_matches": {"args": '{"repo": "<name>", "kind": "call", "name": "<callee>", "language": "<optional parser name>"}', "desc": "Find structural nodes using Python AST or installed tree-sitter grammars"},
     "find_cross_repo_references": {"args": '{"repo": "<name>", "symbol": "<id>", "repos": ["<other>"]}', "desc": "Find references to the same global SCIP identity in other indexed repositories"},
     "winnow_symbols": {"args": '{"repo": "<name>", "query": "<terms>", "is_test": false, "limit": 20}', "desc": "Multi-axis ranked symbols (text match, fan-in, churn, fan-out, test filter)"},
+    # Cross-session Repo Atlas & Co-Change Graph (runtime/repo_atlas.py)
+    "repo_atlas": {"args": '{"path": "<optional folder>", "force": false}', "desc": "L0 cached module DAG, file/symbol counts, inter-module import edges, and entrypoints"},
+    "module_surface": {"args": '{"module": "<dir>", "path": "<optional folder>", "limit": 40}', "desc": "L1 public API surface plus inbound/outbound cross-module import edges"},
+    "hot_neighbors": {"args": '{"files": ["path/a.py"], "path": "<optional folder>", "limit": 8}', "desc": "Top-K co-changed and cross-session co-accessed neighbor files"},
+    "record_project_fact": {"args": '{"key": "<name>", "value": "<fact>", "kind": "invariant|command|gotcha"}', "desc": "Persist a concise project invariant/command/gotcha across sessions"},
 }
+
+_ATLAS_ACTIONS = frozenset({"repo_atlas", "module_surface", "hot_neighbors", "record_project_fact"})
 
 _CODE_MODE_ACTIONS = frozenset({
     "run_script", "code_search", "code_edit", "code_query", "code_search_batch", "code_outline", "run_checks",
@@ -2883,6 +2890,36 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
         from runtime import hud
 
         return hud.snapshot(session_id=str(args.get("session_id") or ""), cwd=str(args.get("cwd") or os.getcwd()))
+    if action in _ATLAS_ACTIONS:
+        from runtime import repo_atlas
+
+        root = str(args.get("path") or args.get("folder") or args.get("cwd") or os.getcwd())
+        if action == "repo_atlas":
+            return repo_atlas.build_repo_atlas(root, force=bool(args.get("force", False)))
+        if action == "module_surface":
+            return repo_atlas.build_module_surface(
+                root,
+                str(args.get("module") or ""),
+                max_symbols=max(1, min(int(args.get("limit") or 40), 100)),
+            )
+        if action == "hot_neighbors":
+            files = args.get("files") if isinstance(args.get("files"), list) else []
+            if not files and args.get("file"):
+                files = [str(args.get("file"))]
+            neighbors = repo_atlas.query_hot_neighbors(
+                root,
+                [str(f) for f in files],
+                limit=max(1, min(int(args.get("limit") or 8), 30)),
+            )
+            return {"repo": Path(root).resolve().name, "targets": [str(f) for f in files], "neighbors": neighbors}
+        if action == "record_project_fact":
+            ok = repo_atlas.record_project_fact(
+                root,
+                str(args.get("key") or ""),
+                str(args.get("value") or ""),
+                kind=str(args.get("kind") or "invariant"),
+            )
+            return {"ok": ok, "key": str(args.get("key") or "")}
     if action in _GRAPH_ACTIONS:
         return _graph_action(action, args, env=env)
     if action in _CODE_MODE_ACTIONS:
@@ -3441,6 +3478,14 @@ def format_mcp_response(action: str, payload: dict[str, Any], *, revision: bool 
 
         return wire_format.encode_wire(action, payload, fmt=mode)
 
+    if action in _ATLAS_ACTIONS and action != "record_project_fact":
+        from runtime import repo_atlas
+
+        return repo_atlas.format_graph_dsl(action, payload)
+    if action == "get_code_graph" and isinstance(payload.get("edges"), list):
+        from runtime import repo_atlas
+
+        return repo_atlas.format_graph_dsl(action, payload)
     graph_text = format_graph_response(action, payload)
     if graph_text is not None:
         return graph_text

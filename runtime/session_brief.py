@@ -275,6 +275,18 @@ def build_session_brief(
             sections.append("Repo facts:\n" + "\n".join(facts))
             notice_parts.append(f"{len(facts)} repo fact(s)")
 
+    # 1b. Structured Project Fact Sheet (static — KV-cache warm)
+    if workspace and host != "codex" and cfg.get("project_factsheet", True):
+        try:
+            from runtime import repo_atlas
+
+            pf_lines = repo_atlas.build_project_factsheet(workspace, max_chars=min(320, max_chars // 4))
+            if pf_lines:
+                sections.append("Project:\n" + "\n".join(pf_lines))
+                notice_parts.append("project factsheet")
+        except Exception:
+            pass
+
     # 2. Compact 1-line AST index status — OR byte-stable PageRank Repo Map if unindexed (static)
     idx = workspace_index_summary(workspace, env)
     if idx:
@@ -286,6 +298,17 @@ def build_session_brief(
         if host != "codex":
             sections.append(f"{index_status} — {hint}.")
             notice_parts.append(f"code index ready ({idx['symbols']} symbols)")
+        if workspace and host != "codex" and cfg.get("repo_atlas", True):
+            try:
+                from runtime import repo_atlas
+
+                atlas = repo_atlas.build_repo_atlas(workspace)
+                atlas_lines = repo_atlas.format_atlas_l0(atlas, max_chars=min(360, max_chars // 4))
+                if atlas_lines:
+                    sections.append("Repo atlas:\n" + "\n".join(atlas_lines))
+                    notice_parts.append("L0 repo atlas")
+            except Exception:
+                pass
     elif cfg.get("repo_map", True):
         try:
             from runtime import repo_map
@@ -381,7 +404,16 @@ def build_session_brief(
         available = append_context(remembered, "Workspace memory (historical data):\n", available, "workspace memory")
         pins = _load_workspace_pins(workspace)
         if pins:
-            append_context([f"- {p}" for p in pins], "Pinned rules:\n", available, "pinned rules")
+            available = append_context([f"- {p}" for p in pins], "Pinned rules:\n", available, "pinned rules")
+        if workspace and cfg.get("session_git_delta", True):
+            try:
+                from runtime import repo_atlas
+
+                delta_lines = repo_atlas.session_git_delta(workspace, record=True, max_chars=min(240, max(0, available)))
+                if delta_lines:
+                    available = append_context(delta_lines, "", available, "session delta")
+            except Exception:
+                pass
         if continuity:
             sections.append(continuity)
             notice_parts.append("continuity restored")

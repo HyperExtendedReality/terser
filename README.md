@@ -163,7 +163,7 @@ Use `terse benchmark-workflow --help` to compare two Antigravity runs with verif
 
 ### Native hooks and faster local I/O
 
-- **Rust dispatch & dual binaries.** `terser-fast` (GUI-subsystem on Windows for zero console flashes) handles eligible read-funnel, output-compression, loop-guard, Antigravity `PreInvocation`, `PreToolUse` (`run_command` wrapping and subagent/swarm complexity routing), `PostToolUse` (`exit_plan_mode`), and lifecycle events. `terser-exec` (console-subsystem on Windows) runs wrapped shell commands synchronously with full stdout, stderr, and exit-code fidelity, and accelerates multi-language repo scanning (`scan-index`) inside `index_mcp.py`. Native JSON and NDJSON folding covers supported payloads up to 64 KB, including nested envelopes. Fast no-op gates skip Python where possible, and a warm Python worker handles delegated cases. Codex’s fast paths preserve the original tool result and return hook metadata.
+- **Rust dispatch & dual binaries.** `terser-fast` (GUI-subsystem on Windows for zero console flashes) handles eligible read-funnel, output-compression, loop-guard, Antigravity `PreInvocation`, `PreToolUse` (`run_command` wrapping and subagent/swarm complexity routing), `PostToolUse` (`exit_plan_mode`), and lifecycle events. `terser-exec` (console-subsystem on Windows) runs wrapped shell commands synchronously with full stdout, stderr, and exit-code fidelity, and accelerates multi-language repo scanning (`scan-index`) inside `index_mcp.py`. Native JSON and NDJSON folding covers supported payloads up to 512 KB (up to 512 NDJSON rows), including nested envelopes, with UTF-8 safe byte-slice redaction. Fast no-op gates skip Python where possible, and a warm Python worker handles delegated cases. Codex’s fast paths preserve the original tool result and return hook metadata.
 - **Zero-command Antigravity 2.0 automation.** Plain-language Terser and archived-output requests (`intent_hint`) trigger automatically on any turn, `task_index_hint` resolves backticked, `snake_case`, and `CamelCase` identifiers to exact `file:line` index anchors before grep, and generated rules (`AGENTS.md`/`GEMINI.md`) route archive queries directly to MCP `order(action="search_sandbox", ...)`.
 - **Lower index overhead.** Windows batches file metadata checks and prefetches cold-index reads. Incremental refreshes preserve concurrent edit updates and reuse unchanged rows.
 - **Bounded Codex runner.** `terse exec --sid <id> -- <cmd...>` preserves stderr and exit status. Native capture pairs with Python verification for archive-backed deltas. Recover the underlying stdout with `terse expand <id> --raw`.
@@ -173,7 +173,7 @@ Use `terse benchmark-workflow --help` to compare two Antigravity runs with verif
 <summary><strong>Other integrations and workflow controls</strong></summary>
 
 - **Any stdio MCP server.** Wrap it with `terse mcp-proxy -- <cmd...>`. Structure-aware schema stripping preserves user property names, `--lazy-tools` shortens descriptions with on-demand help, and `--no-desc` keeps descriptions intact.
-- **Multi-host rules & profiles.** Generate synchronized rules (`AGENTS.md`, `GEMINI.md`, Cursor, Windsurf, Cline, Copilot, Kiro) from unified `standard`/`lean` profiles with `python scripts/build_rules.py`.
+- **Multi-host rules, Gemini CLI manifest & guard enforcement.** Generate synchronized rules (`AGENTS.md`, `GEMINI.md`, Cursor, Windsurf, Cline, Copilot, Kiro) from unified `standard`/`lean` profiles with `python scripts/build_rules.py` (including verify-once discipline, single-pass edit/mental-check rules, ephemeral output caps, and exact contract guards enforced against `FAILURE_MODES.md`), plus first-class Gemini CLI support via `gemini-extension.json`.
 - **Custom output filters.** Define `[[filter]]` rules and command exclusions in `command-filters.toml`. Test the rules with `terse filters test "<cmd>"`.
 - **Context exclusions.** Use gitignore-style `.contextignore` rules for context reads and indexing.
 - **YouTube transcripts.** `terse youtube` uses local `yt-dlp` to extract captions, then compacts and indexes them for retrieval.
@@ -202,7 +202,7 @@ Use `scripts/terse` on macOS or Linux, `scripts\terse.cmd` on Windows, or `pytho
 | `terse status` · `terse savings` · `terse grade` | Health, per-layer savings, and session quality |
 | `terse hud --json` · `terse dashboard` | HUD snapshot or local HTML dashboard |
 | `terse audit [--days N]` · `terse audit --deterministic-candidates` | Token-waste audit and recurring commands to offload to scripts |
-| `terse discover --replay` · `terse holdout` | Transcript replay and deterministic 10% holdout A/B report |
+| `terse discover --replay` · `terse holdout [--verify]` · `terse audit --turns` | Transcript replay, deterministic 10% holdout A/B with bootstrap CI verification (`--verify`), and turn-count ($N$) billed-cost & serial-turn coaching (`--turns`) |
 | `terse audit-config` · `terse security-report` | Workspace configuration, cache-prefix, and secret-exposure audit |
 | `terse doctor` · `terse failures [N]` · `terse probe` | Install health, recorded tool failures, and environment probe |
 | `terse index <action> [args]` | Invoke Counter MCP index actions from shell or subagents |

@@ -85,12 +85,12 @@ fn redact_line(line: &str) -> String {
 
         // 2. Authorization / Proxy-Authorization header
         if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
-            let rem = &line[i..];
-            let matched_hdr = if rem.len() >= 19
-                && rem[..19].eq_ignore_ascii_case("proxy-authorization")
+            let rem_bytes = &bytes[i..];
+            let matched_hdr = if rem_bytes.len() >= 19
+                && rem_bytes[..19].eq_ignore_ascii_case(b"proxy-authorization")
             {
                 Some(19)
-            } else if rem.len() >= 13 && rem[..13].eq_ignore_ascii_case("authorization") {
+            } else if rem_bytes.len() >= 13 && rem_bytes[..13].eq_ignore_ascii_case(b"authorization") {
                 Some(13)
             } else {
                 None
@@ -105,10 +105,10 @@ fn redact_line(line: &str) -> String {
                     while j < n && matches!(bytes[j], b' ' | b'\t') {
                         j += 1;
                     }
-                    let scheme_rem = &line[j..];
-                    for scheme in ["bearer ", "basic ", "token "] {
-                        if scheme_rem.len() >= scheme.len()
-                            && scheme_rem[..scheme.len()].eq_ignore_ascii_case(scheme)
+                    let scheme_bytes = &bytes[j..];
+                    for scheme in [b"bearer ".as_slice(), b"basic ".as_slice(), b"token ".as_slice()] {
+                        if scheme_bytes.len() >= scheme.len()
+                            && scheme_bytes[..scheme.len()].eq_ignore_ascii_case(scheme)
                         {
                             j += scheme.len();
                             while j < n && matches!(bytes[j], b' ' | b'\t') {

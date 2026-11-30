@@ -1,0 +1,6 @@
+{
+  "name": "terser",
+  "version": "1.2.0",
+  "description": "Unified token-efficiency suite for Gemini CLI, Antigravity 2.0, Claude Code, and Codex.",
+  "contextFileName": "rules/GEMINI.md"
+}

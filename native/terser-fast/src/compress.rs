@@ -813,7 +813,7 @@ pub fn compress_output(text: &str, command: &str) -> String {
     compress_output_with_ws(text, command, None)
 }
 
-/// Lossless native JSON/NDJSON minification & columnar folding for payloads <= 64 KB.
+/// Lossless native JSON/NDJSON minification & columnar folding for payloads <= 512 KB.
 /// Factors `_const` (identical across all rows), `_seq` (arithmetic integer step),
 /// and `_prefix` (common string prefix >= 10 chars across all rows).
 /// Returns `None` when not valid JSON or when savings are negligible.
@@ -821,7 +821,7 @@ pub fn crush_json_lossless(text: &str) -> Option<String> {
     use serde_json::{Map, Value};
 
     let stripped = text.trim();
-    if stripped.len() < 500 || stripped.len() > 65536 {
+    if stripped.len() < 500 || stripped.len() > 524_288 {
         return None;
     }
     if has_reserved_number_key(stripped) {
@@ -840,7 +840,7 @@ pub fn crush_json_lossless(text: &str) -> Option<String> {
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
             {
-                if rows.len() == 80 || !line.starts_with('{') || !line.ends_with('}') {
+                if rows.len() == 512 || !line.starts_with('{') || !line.ends_with('}') {
                     return None;
                 }
                 rows.push(serde_json::from_str::<Value>(line).ok()?);

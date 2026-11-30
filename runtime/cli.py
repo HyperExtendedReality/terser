@@ -699,6 +699,27 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
         sessions = analytics.recent_sessions(eff_host, days)
         rep = analytics.holdout_report(sessions, rate=rate)
+        if "--verify" in sub:
+            price = analytics.pricing(eff_host)
+            t_costs, c_costs = [], []
+            for s in sessions:
+                grp = analytics.holdout_assign(s.session_id or s.path, rate=rate)
+                cost = analytics.session_cost(s, price)
+                (t_costs if grp == "treatment" else c_costs).append(cost)
+            ver = analytics.bootstrap_holdout_verify(t_costs, c_costs)
+            rep["verification"] = ver
+            if "--json" in sub:
+                print(json.dumps(rep, indent=2))
+            else:
+                status = "PASS" if ver.get("passed") else "FAIL"
+                if "ratio" in ver:
+                    print(
+                        f"Holdout Verify [{status}]: ratio={ver['ratio']:.3f}x "
+                        f"(95% CI [{ver['ci_low']:.3f}, {ver['ci_high']:.3f}], gate<={ver['cost_gate']})"
+                    )
+                else:
+                    print(f"Holdout Verify [{status}]: {ver.get('reason', 'unknown')}")
+            return 0 if ver.get("passed") else 1
         if "--json" in sub:
             print(json.dumps(rep, indent=2))
         else:
@@ -715,7 +736,32 @@ def main(argv: list[str] | None = None) -> int:
         days = _days_arg(sub, 30.0 if cmd == "dashboard" else 7.0)
         price_in, reread = _price_args(sub)
         if cmd == "audit":
-            if "--deterministic-candidates" in sub:
+            if "--turns" in sub:
+                sessions = analytics.recent_sessions(eff_host, days, limit=5)
+                price = analytics.pricing(eff_host, price_in)
+                rows = [
+                    {
+                        "session_id": s.session_id or s.path,
+                        "efficiency": analytics.turn_efficiency_report(s),
+                        "cost": analytics.billed_cost_breakdown(s, price),
+                    }
+                    for s in sessions
+                ]
+                if "--json" in sub:
+                    print(json.dumps(rows, indent=2))
+                elif not rows:
+                    print("No recent sessions found.")
+                else:
+                    for r in rows:
+                        ef, co = r["efficiency"], r["cost"]
+                        print(
+                            f"- {r['session_id'][:24]}: N={ef['turns']} turns, "
+                            f"{ef['calls_per_turn']} calls/turn, serial={ef['serial_single_tool_turns']}, "
+                            f"cost=${co['total_usd']:.4f} (${co['marginal_turn_cost_usd']:.4f}/turn)"
+                        )
+                        for hint in ef["coaching"]:
+                            print(f"  tip: {hint}")
+            elif "--deterministic-candidates" in sub:
                 sessions = analytics.recent_sessions(eff_host, days)
                 cands = analytics.find_deterministic_candidates(sessions)
                 print(json.dumps(cands, indent=2) if "--json" in sub else (
