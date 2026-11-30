@@ -92,6 +92,8 @@ class HudFeedTest(unittest.TestCase):
         self.assertEqual(sess["saved_tok"], 80)
         self.assertEqual(sess["model"], "claude-opus-5-5")
         self.assertGreater(sess["cost_usd"], 0)
+        self.assertAlmostEqual(sess["saved_usd"], 80 * 4 / 1_000_000)
+        self.assertAlmostEqual(hud.snapshot(str(transcript))["session"]["saved_usd"], sess["saved_usd"])
         self.assertIn("letter", sess["grade"])
         self.assertAlmostEqual(sess["cache_hit"], 900 / 1000, places=3)
 
@@ -162,10 +164,26 @@ class HudFeedTest(unittest.TestCase):
         self.assertEqual(session["session_id"], "original-id")
         self.assertEqual(session["saved_tok"], 20)
 
+    def test_claude_session_id_discovers_transcript_and_preserves_small_costs(self) -> None:
+        folder = self.home / "projects" / "workspace"
+        folder.mkdir(parents=True)
+        path = folder / "active.jsonl"
+        path.write_text(json.dumps({"type": "assistant", "sessionId": "active", "message": {
+            "model": "claude-opus-5-5", "usage": {"input_tokens": 2},
+        }}), encoding="utf-8")
+        self._savings([{"session_id": "active", "raw_tok": 4, "saved_tok": 1}])
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.home)}):
+            for _ in range(2):
+                session = hud.snapshot(session_id="active", host="claude")["session"]
+                self.assertAlmostEqual(session["saved_usd"], 0.000004)
+                self.assertAlmostEqual(session["cost_usd"], 0.000008)
+
     def test_antigravity_transcript_auto_discovery_and_parsing(self) -> None:
         now = time.time()
         self._savings([
             {"ts": now - 5, "cat": "read_outline", "raw_tok": 2000, "saved_tok": 1600},
+            {"ts": now - 4, "cat": "read_outline", "session_id": "conv-1234", "raw_tok": 20, "saved_tok": 8},
+            {"ts": now - 3, "cat": "read_outline", "session_id": "different", "raw_tok": 20, "saved_tok": 10},
         ])
         brain = self.home / "brain"
         logs = brain / "conv-1234" / ".system_generated" / "logs"
@@ -189,6 +207,9 @@ class HudFeedTest(unittest.TestCase):
         self.assertIsNotNone(sess)
         self.assertEqual(sess["session_id"], "conv-1234")
         self.assertEqual(sess["model"], "gemini-4-neon-medium")
+        self.assertEqual(sess["saved_tok"], 8)
+        self.assertAlmostEqual(sess["saved_usd"], 0.000024)
+        self.assertAlmostEqual(sess["cost_usd"], 0.0435)
         self.assertEqual(sess["ctx_window"], 1_000_000)
         self.assertAlmostEqual(sess["ctx_fill"], 0.05, places=3)
         self.assertAlmostEqual(sess["cache_hit"], 0.8, places=3)

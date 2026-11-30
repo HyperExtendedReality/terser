@@ -87,7 +87,7 @@ def _read_stdin_json() -> dict[str, Any]:
 def _detect_host(payload: dict[str, Any], env: dict[str, str], hint: str | None) -> str:
     if hint in ("antigravity", "claude", "codex"):
         return hint
-    if payload.get("conversationId") or "toolCall" in payload or "workspacePaths" in payload:
+    if payload.get("conversationId") or payload.get("conversation_id") or "toolCall" in payload or "workspacePaths" in payload:
         return "antigravity"
     tp = str(payload.get("transcript_path") or "").replace("\\", "/")
     if "turn_id" in payload or "/.codex/" in tp or tp.rsplit("/", 1)[-1].startswith("rollout-"):
@@ -105,9 +105,9 @@ def _sanitize_sid_part(raw: str) -> str:
 
 def _session_id(payload: dict[str, Any], host: str) -> str:
     if host == "antigravity":
-        base = str(payload.get("conversationId") or "").strip()
+        base = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
     else:
-        base = str(payload.get("session_id") or "").strip()
+        base = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
     agent = ""
     for key in ("agent_id", "subagent_id", "agentId"):
         v = payload.get(key)

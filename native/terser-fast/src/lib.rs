@@ -73,6 +73,7 @@ fn detect_host(payload: &Map<String, Value>, hint: Option<&str>) -> String {
         .get("conversationId")
         .and_then(|v| v.as_str())
         .is_some()
+        || payload.contains_key("conversation_id")
         || payload.contains_key("toolCall")
         || payload.contains_key("workspacePaths")
     {
@@ -111,16 +112,17 @@ fn sanitize_sid_part(raw: &str) -> String {
 }
 
 fn session_id(payload: &Map<String, Value>, host: &str) -> String {
-    let key = if host == "antigravity" {
-        "conversationId"
+    let keys = if host == "antigravity" {
+        ["conversationId", "conversation_id"]
     } else {
-        "session_id"
+        ["session_id", "sessionId"]
     };
-    let base = payload
-        .get(key)
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
+    let base = keys
+        .iter()
+        .filter_map(|key| payload.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+        .unwrap_or("");
     let agent = ["agent_id", "subagent_id", "agentId"]
         .iter()
         .find_map(|k| {

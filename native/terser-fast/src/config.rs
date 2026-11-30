@@ -464,7 +464,7 @@ pub fn record_funnel_event(tier: &str, event: &str, host: &str) {
     let tier: String = tier.chars().take(32).collect();
     let event: String = event.chars().take(16).collect();
     let mut entry = json!({"ts": ts, "host": host, "tier": tier, "ev": event});
-    add_telemetry_session(&mut entry);
+    add_telemetry_session(&mut entry, host);
     if let Ok(line) = serde_json::to_string(&entry) {
         if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&log) {
             let _ = writeln!(fh, "{line}");
@@ -480,13 +480,23 @@ pub fn set_savings_session(session: String) {
     SAVINGS_SESSION.with(|sid| *sid.borrow_mut() = session);
 }
 
-fn add_telemetry_session(entry: &mut Value) {
-    SAVINGS_SESSION.with(|sid| {
-        let sid = sid.borrow();
-        if !sid.is_empty() {
-            entry["session_id"] = json!(sid.chars().take(96).collect::<String>());
-        }
-    });
+fn add_telemetry_session(entry: &mut Value, host: &str) {
+    let host_keys: &[&str] = match host {
+        "antigravity" => &["ANTIGRAVITY_CONVERSATION_ID"],
+        "claude" => &["CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"],
+        "codex" => &["CODEX_THREAD_ID"],
+        _ => &[],
+    };
+    let current = SAVINGS_SESSION.with(|sid| sid.borrow().clone());
+    let env_ids = std::iter::once(&"TERSER_SESSION_ID")
+        .chain(host_keys)
+        .filter_map(|key| env::var(key).ok());
+    if let Some(sid) = std::iter::once(current)
+        .chain(env_ids)
+        .find(|sid| !sid.trim().is_empty())
+    {
+        entry["session_id"] = json!(sid.trim().chars().take(96).collect::<String>());
+    }
 }
 
 pub fn record_savings(
@@ -516,7 +526,7 @@ pub fn record_savings(
         "saved_tok": (saved_chars / 4).max(1),
         "detail": trunc_detail,
     });
-    add_telemetry_session(&mut entry);
+    add_telemetry_session(&mut entry, host);
     if let Ok(line) = serde_json::to_string(&entry) {
         if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&log) {
             let _ = writeln!(fh, "{line}");

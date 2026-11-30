@@ -721,7 +721,8 @@ def hud_session_cost(st: SessionStats, cfg: dict[str, Any], fallback: dict[str, 
     from runtime.model_catalog import api_rates
 
     if not st.request_usage:
-        return session_cost(st, fallback) if fallback is not None else None
+        has_usage = st.input_tokens or st.output_tokens or st.cache_read or st.cache_write
+        return session_cost(st, fallback) if fallback is not None and has_usage else None
     total = 0.0
     for model, ts, inp, cr, cw, cw1h, out in st.request_usage:
         if not (inp or cr or cw or out):

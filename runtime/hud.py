@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ if str(_THIS.parents[1]) not in sys.path:
     sys.path.insert(0, str(_THIS.parents[1]))
 
 from runtime import __version__  # noqa: E402
-from runtime.config import load_config, load_funnel_summary, state_home  # noqa: E402
+from runtime.config import load_config, load_funnel_summary, state_home, telemetry_session_id  # noqa: E402
 
 
 def _safe_id(session_id: str) -> str:
@@ -58,7 +59,6 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
 
     cfg = load_config()
     price = analytics.pricing(cfg)
-    reread = analytics.DEFAULT_REREAD_TURNS
     effective_host = (host or os.environ.get("TERSER_CLIENT_ID") or "").strip().lower()
     if not effective_host:
         if transcript:
@@ -68,8 +68,17 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             effective_host = ("antigravity" if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") else
                               "codex" if os.environ.get("CODEX_THREAD_ID") else "claude")
 
+    if not transcript:
+        session_id = session_id or telemetry_session_id(host=effective_host)
+
+    if not transcript and effective_host == "claude" and re.fullmatch(r"[a-zA-Z0-9_.-]{1,96}", session_id):
+        for _, root, _ in analytics._transcript_roots("claude", dict(os.environ)):
+            found = next(root.glob(f"*/{session_id}.jsonl"), None)
+            if found is not None:
+                transcript = str(found)
+                break
+
     if not transcript and effective_host == "antigravity":
-        session_id = session_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
         found = None
         if session_id:
             custom = os.environ.get("ANTIGRAVITY_BRAIN_DIR")
@@ -90,7 +99,6 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             transcript = str(found)
 
     if not transcript and effective_host == "codex":
-        session_id = session_id or os.environ.get("CODEX_THREAD_ID", "")
         paths: list[Path] = []
         if re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", session_id):
             for _, root, _ in analytics._transcript_roots("codex", dict(os.environ)):
@@ -118,7 +126,6 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             "output_per_mtok": price["price_output_per_mtok"],
             "cache_write_mult": price["cache_write_mult"],
             "cache_read_mult": price["cache_read_mult"],
-            "reread_turns": reread,
         },
         "lifetime": {
             "saved_tok": l_saved,
@@ -149,7 +156,7 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             session_id = tp.stem
     sess: dict[str, Any] = {}
     started = _started_at(session_id) if session_id else None
-    session_price = None
+    session_price = price if cfg.get("price_input_per_mtok") is not None else None
     if transcript and Path(transcript).is_file():
         try:
             tp = Path(transcript)
@@ -170,7 +177,13 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             if live:
                 window = live.get("max_context_tokens") or window
             fill = live["context_fill"] if live else autopilot.context_fill(transcript, effective_host)
-            exact = model_catalog.api_rates(st.model, context_tokens=st.peak_context)
+            # The savings ledger does not carry per-event model usage. Use the
+            # latest matching request as the reference rate for avoided input.
+            latest = max((r for r in st.request_usage if r[0] == st.model),
+                         key=lambda r: r[1], default=None)
+            on = datetime.fromtimestamp(latest[1], timezone.utc).date() if latest and latest[1] else None
+            prompt_size = sum(latest[2:5]) if latest else st.peak_context
+            exact = model_catalog.api_rates(st.model, on=on, context_tokens=prompt_size)
             if exact or cfg.get("price_input_per_mtok") is not None:
                 session_price = analytics.pricing(cfg, model=st.model, base=exact)
                 out["price"].update(input_per_mtok=session_price["price_input_per_mtok"],
@@ -186,7 +199,7 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
                 output_tok=st.output_tokens,
                 cache_read_tok=st.cache_read,
                 cache_write_tok=st.cache_write,
-                cost_usd=round(cost, 4) if cost is not None else None,
+                cost_usd=cost,
                 cost_basis="standard API estimate" if cost is not None else None,
                 ctx_fill=round(fill, 4) if fill is not None else None,
                 ctx_window=window,
@@ -228,7 +241,8 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             session_id=session_id,
             started_at=started,
             saved_tok=s_saved,
-            saved_usd=round(analytics.saved_cost(s_saved, session_price, reread), 4) if session_price is not None else None,
+            saved_usd=(s_saved * session_price["price_input_per_mtok"] / 1_000_000
+                       if session_price is not None else None),
             events=s_events,
             by_cat=_cats(s_cats),
         )

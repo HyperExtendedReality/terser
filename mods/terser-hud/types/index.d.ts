@@ -41,7 +41,6 @@ export type Hud = {
     output_per_mtok: number
     cache_write_mult: number
     cache_read_mult: number
-    reread_turns: number
   }
   lifetime?: { saved_tok: number; saved_usd: number | null; events: number; by_cat: Cat[] }
   features?: Record<string, string | boolean | number | null>

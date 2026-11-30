@@ -1925,9 +1925,9 @@ def dispatch(
     if low in ("preinvocation", "userpromptsubmit"):
         return handle_pre_invocation(host, payload, cfg, env)
     if low in ("pretooluse", "posttooluse", "posttoolusefailure"):
-        from runtime.config import savings_session
+        from runtime.config import savings_session, telemetry_session_id
 
-        token = savings_session.set(_session_id(payload, host))
+        token = savings_session.set(_session_id(payload, host) or telemetry_session_id(env, host=host))
         try:
             if low == "pretooluse":
                 return handle_pre_tool_use(host, payload, cfg, env)

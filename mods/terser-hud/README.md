@@ -15,5 +15,7 @@ The **details pane** keeps the main session metrics visible as you switch sectio
 The context meter turns amber at 70% and red at 85%.
 
 Data comes from `terse hud --json` (`runtime/hud.py` in the Terser plugin). The mod finds Terser at
-`C:/Dev/Game Dev/plugins/terser`; set `TERSER_ROOT` to point elsewhere and `TERSER_PYTHON` to pick the interpreter.
-Costs use published model-specific API rates. Set `price_input_per_mtok` and `price_output_per_mtok` in Terser's config for a custom rate.
+`C:/Dev/Plugins/terser`; set `TERSER_ROOT` to point elsewhere and `TERSER_PYTHON` to pick the interpreter.
+Estimated API cost uses the transcript's model and token usage. The savings estimate values the
+session's avoided tokens at its model's input rate. Set `price_input_per_mtok` and
+`price_output_per_mtok` in Terser's config for custom rates.

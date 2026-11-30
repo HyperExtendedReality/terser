@@ -4,7 +4,7 @@ import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 import type { Cat, Hud } from '../types'
 
 const PANE = 'terser-hud'
-const DEFAULT_ROOT = 'C:/Dev/Game Dev/plugins/terser'
+const DEFAULT_ROOT = 'C:/Dev/Plugins/terser'
 
 const hud = atom({ plugin: 'terser-hud', key: 'hud' } as const, null, { shape: 'hud-1' })
 const fetchError = atom({ plugin: 'terser-hud', key: 'fetchError' } as const, null)
@@ -23,7 +23,8 @@ const tok = (n: number | undefined | null): string => {
   return String(v)
 }
 const usd = (n: number | undefined | null): string => {
-  return n == null ? '—' : `$${n.toFixed(n > 0 && n < 0.01 ? 4 : 2)}`
+  if (n == null) return '—'
+  return n > 0 && n < 0.0001 ? '<$0.0001' : `$${n.toFixed(n > 0 && n < 0.01 ? 4 : 2)}`
 }
 const pct = (f: number | undefined | null): string => (f == null ? '–' : `${Math.round(f * 100)}%`)
 const meter = (f: number, width = 10, on = '▰', off = '▱'): string => {
@@ -60,7 +61,7 @@ const FEATURE_LABEL: Record<string, string> = {
   toolprune: 'Tool prune',
   code_discipline: 'Code discipline',
 }
-const savingsMeta = (value: number | null | undefined) => value == null ? '' : ` · ≈ ${usd(value)}`
+const savingsMeta = (value: number | null | undefined) => value == null ? '' : ` · ${usd(value)} at input rate`
 const mode = (data: Hud | null, err: string | null) =>
   err ? (data ? 'Stale snapshot' : 'Unavailable')
     : !data ? 'Connecting' : data.enabled === false ? 'Disabled' : data.shadow ? 'Shadow mode' : 'Live telemetry'
@@ -108,10 +109,12 @@ async function refresh($: EngineInterface): Promise<void> {
   if (refreshing) return refreshing
   refreshing = (async () => {
     try {
-      const { transcriptPath } = await $.session.info()
+      const info = await $.session.info()
+      const { transcriptPath } = info
       const cwd = await $.session.cwd()
       const args = ['--host', 'claude', 'hud', '--json', '--cwd', cwd]
       if (transcriptPath) args.push('--transcript', transcriptPath)
+      else if ('sessionId' in info && typeof info.sessionId === 'string') args.push('--session', info.sessionId)
       const ran = await runCli($, args)
       if (!ran.ok) {
         await update($, fetchError, () => ran.error.slice(0, 240))
@@ -353,7 +356,7 @@ export const register: Register = on => {
         {s?.error && <Text color="warning" wrap="wrap">Session telemetry is limited. {s.error}</Text>}
 
         <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={1} marginBottom={1}>
-          {tile(retained ? 'Retained savings' : 'Session savings', saved == null ? '—' : tok(saved), `Tokens${savingsMeta(s?.saved_usd)}`, 'success')}
+          {tile(retained ? 'Retained savings' : 'Session savings', saved == null ? '—' : tok(saved), `Estimated tokens${savingsMeta(s?.saved_usd)}`, 'success')}
           {tile('Context used', pct(s?.ctx_fill), contextMeta || (s?.ctx_fill == null ? 'Awaiting context' : ''), ctxColor(s?.ctx_fill))}
           {tile('Est. API cost', usd(s?.cost_usd), s?.turns == null ? 'Awaiting usage' : `${tok(promptTok)} in · ${tok(s.output_tok)} out`)}
           {tile('Session quality', grade?.letter ?? '—', grade ? `${grade.score} / 100` : 'Awaiting turns', gradeColor(grade?.letter))}
@@ -453,7 +456,7 @@ export const register: Register = on => {
               <Box flexDirection="column">
                 {row('Input / output', `$${pr.input_per_mtok} / $${pr.output_per_mtok} per 1M tokens`)}
                 {row('Cache write / read', `×${pr.cache_write_mult} / ×${pr.cache_read_mult}`)}
-                <Text color="subtle" wrap="wrap">Savings value includes {pr.reread_turns} cached re-reads.</Text>
+                <Text color="subtle" wrap="wrap">Savings use the API input rate for the session model.</Text>
               </Box>
             ))}
           </Box>

@@ -301,7 +301,7 @@
     if (v >= 1e3) return compact(v / 1e3, 1, 'k');
     return String(Math.round(v));
   };
-  const usd = (n) => n == null ? '—' : '$' + Number(n).toFixed(n > 0 && n < .01 ? 4 : 2);
+  const usd = (n) => n == null ? '—' : n > 0 && n < .0001 ? '<$0.0001' : '$' + Number(n).toFixed(n > 0 && n < .01 ? 4 : 2);
   const pct = (n) => n == null ? '—' : Math.round(n * 100) + '%';
   const barWidth = (n) => Math.max(0, Math.min(100, n * 100));
   const ctxTone = (n) => n == null ? '' : n >= .85 ? 'err' : n >= .7 ? 'warn' : 'ok';
@@ -373,6 +373,9 @@
     } else if (msg.method === 'ui/notifications/tool-result') {
       const data = extractSnapshot(msg.params);
       if (data) {
+        const id = data.session?.session_id;
+        if (snapshotScope.session_id && id !== snapshotScope.session_id) return;
+        if (id && !snapshotScope.session_id) snapshotScope = { ...snapshotScope, session_id: id };
         try { ingestSnapshot(data); } catch (error) {
           state.feedError = error.message;
           render();
@@ -470,7 +473,7 @@
 
     setText('savings-label', sessionSavings ? 'Session savings' : 'Retained savings');
     setText('bar-saved', saved == null ? '—' : tok(saved));
-    setText('savings-meta', s.saved_usd == null ? 'Tokens kept out' : 'Tokens · ≈ ' + usd(s.saved_usd));
+    setText('savings-meta', s.saved_usd == null ? 'Estimated tokens kept out' : 'Estimated tokens · ' + usd(s.saved_usd) + ' at input rate');
     setText('bar-ctx-pct', pct(fill));
     byId('bar-ctx-pct').className = 'hero-number context-number ' + ctxTone(fill);
     byId('bar-ctx-fill').className = ctxTone(fill);
@@ -608,7 +611,7 @@
     }
     const multipliers = pr.cache_write_mult != null && pr.cache_read_mult != null
       ? `Cache write ×${pr.cache_write_mult} · cache read ×${pr.cache_read_mult}. ` : '';
-    setText('price-meta', multipliers + (pr.reread_turns == null ? '' : `Savings value includes ${pr.reread_turns} cached re-reads.`));
+    setText('price-meta', multipliers + 'Savings use the API input rate for the session model.');
   }
 
   function renderState() {
