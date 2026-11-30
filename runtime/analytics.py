@@ -224,6 +224,8 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
     run_idx = state.setdefault("run_idx", {})
     usage_by_id = state.setdefault("usage_by_id", {})
     usage_no_id = state.setdefault("usage_no_id", [])
+    turn_tools_by_id = state.setdefault("turn_tools_by_id", {})
+    turn_tools_no_id = state.setdefault("turn_tools_no_id", [])
     for rec in _iter_jsonl(path) if records is None else records:
         ts = _ts(rec.get("timestamp"))
         if ts:
@@ -300,7 +302,11 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                     run_idx[tool_id] = len(st.shell_runs)
                     st.shell_runs.append([ts, _private_key(cmd, resume), False])
             if turn_tools > 0:
-                st.turn_tool_counts.append(turn_tools)
+                t_msg_id = _private_key(str(msg.get("id") or ""), resume)
+                if t_msg_id:
+                    turn_tools_by_id[t_msg_id] = turn_tools_by_id.get(t_msg_id, 0) + turn_tools
+                else:
+                    turn_tools_no_id.append(turn_tools)
         elif rec.get("type") == "user":
             if isinstance(content, str):
                 if not content.startswith("<"):
@@ -329,6 +335,7 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                     tool = tool_names.get(tool_id, "tool")
                     st.errors.append(f"{tool}: {_short(text, 120)}")
     st.request_usage = [*usage_no_id, *usage_by_id.values()]
+    st.turn_tool_counts = [*turn_tools_no_id, *(c for c in turn_tools_by_id.values() if c > 0)]
     st.turns = st.input_tokens = st.cache_read = st.cache_write = st.cache_write_1h = st.output_tokens = st.peak_context = 0
     for _, _, inp, cr, cw, cw1h, out in st.request_usage:
         st.turns += 1
@@ -912,6 +919,9 @@ def coach(host: str, days: float = 7.0, env: dict[str, str] | None = None) -> st
     big = sum(s.big_results for s in sessions)
     if big:
         tips.append(f"{big} tool result(s) exceeded {_BIG_RESULT_CHARS // 1000}K chars. Prefer `execute_filtered` with an intent, or pipe through head/grep.")
+    serial = sum(s.serial_single_tool_turns for s in sessions)
+    if serial >= 3:
+        tips.append(f"{serial} consecutive single-tool turn(s) detected. Batch independent searches, reads, and edits in one turn to cut round-trips (N).")
     peak = [s for s in sessions if s.host == "claude" and s.peak_context > 0.85 * context_window(s)]
     if peak:
         tips.append(f"{len(peak)} session(s) ran near the context limit. Start fresh sessions per task, or delegate broad searches to subagents.")

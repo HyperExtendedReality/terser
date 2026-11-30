@@ -106,6 +106,36 @@ def test_turn_efficiency_and_billed_cost_breakdown(tmp_path: Path) -> None:
     assert bd["token_mix"]["thinking"] == 100
 
 
+def test_streaming_msg_id_merges_turn_tool_counts(tmp_path: Path) -> None:
+    transcript = tmp_path / "stream.jsonl"
+    # Two streaming chunks for the same message.id with 1 tool_use each => 1 batched turn of 2 calls, 0 serial turns.
+    records = [
+        {
+            "type": "assistant",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {
+                "id": "m-stream",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+                "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.py"}}],
+            },
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {
+                "id": "m-stream",
+                "usage": {"input_tokens": 10, "output_tokens": 10},
+                "content": [{"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "b.py"}}],
+            },
+        },
+    ]
+    transcript.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    st = analytics.parse_claude_transcript(transcript)
+    assert st.turns == 1
+    assert st.turn_tool_counts == [2]
+    assert st.serial_single_tool_turns == 0
+
+
 def test_bootstrap_holdout_verify_gates() -> None:
     good = analytics.bootstrap_holdout_verify(
         [0.75, 0.80, 0.78, 0.82, 0.79],
