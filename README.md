@@ -125,11 +125,13 @@ Use `order` from `terser-index` (or `terse index <action>` from shell/subagents)
 | `run_script` | Run Python, Node, Bash, or PowerShell. Bash heredocs are passed as LF script files. Python includes local search, structured reads, and staged edits through `t`. |
 | `search_text` | Indexed literal search. Use `regex`, `glob`, or `live` for a live ripgrep search with bounded, line-numbered results when ripgrep is available. Recent or unverifiable files are read directly. |
 | `search_symbols`, `get_symbol_source`, `winnow_symbols`, `assemble_task_context` | Navigate a persistent repo index, prune low-signal symbols, and return source ranges or a token-budgeted selection. Supports optional `#MUNCH/1` and `GCX1` wire formats. |
-| `code_search`, `code_query`, `code_edit` | Combine patterns, extract values from structured files, or stage an all-or-nothing batch edit. |
+| `code_search`, `code_query`, `code_edit` | Combine patterns, extract values from structured files, or stage an all-or-nothing batch edit. `code_query` returns bounded pages for wildcard selections. Pass the reported `offset` to continue. |
 | `search_sandbox`, `expand_sandbox` | Search archived output or fetch a specific line range. Accepts `archive_id: "--last"` for the most recent archive. |
 | `execute_batch`, `fetch_and_index` | Run bounded local commands or fetch and index a URL. Batch failures preserve results from successful commands. |
 
 For compiler-precise references, import a SCIP index. Architecture and history actions include `get_hotspots`, `get_blast_radius`, `get_pr_risk_profile`, and `get_layer_violations`. Set per-repository indexing and analysis options in `<repo>/.terser/config.toml`. See the [index action guide](skills/terser-index/SKILL.md).
+
+Use `menu(query="...")` for ranked action lookup or pass the exact action name for its arguments. Use `menu(offset=0)` to browse eight actions at a time.
 
 `preview_rename` uses a global SCIP symbol and verifies source bytes and identifier ranges before returning edits. For indexes without embedded text, pass the exact compiler-input Git revision as `source_ref` to `import_scip`. Supply `position_encoding` at import only when the indexer omits it and you know which encoding it used. Supply `stage_session` to inspect the proposed text in an overlay. The preview covers occurrences supplied by the compiler index. Build and language-specific conflict checks are separate.
 
@@ -172,8 +174,25 @@ Use `terse benchmark-workflow --help` to compare two Antigravity runs with verif
 <details>
 <summary><strong>Other integrations and workflow controls</strong></summary>
 
-- **Any stdio MCP server.** Wrap it with `terse mcp-proxy -- <cmd...>`. Structure-aware schema stripping preserves user property names, `--lazy-tools` shortens descriptions with on-demand help, and `--no-desc` keeps descriptions intact.
-- **Multi-host rules, Gemini CLI manifest & guard enforcement.** Generate synchronized rules (`AGENTS.md`, `GEMINI.md`, Cursor, Windsurf, Cline, Copilot, Kiro) from unified `standard`/`lean` profiles with `python scripts/build_rules.py` (including verify-once discipline, single-pass edit/mental-check rules, ephemeral output caps, and exact contract guards enforced against `FAILURE_MODES.md`), plus first-class Gemini CLI support via `gemini-extension.json`.
+- **Any stdio MCP server.** Wrap it with `terse mcp-proxy -- <cmd...>`. Use `--eager-tools` to expose individual tools with compact schemas that preserve validation literals and references. `--lazy-tools` shortens descriptions with on-demand help, and `--no-desc` keeps descriptions intact.
+
+### Deferred MCP tool discovery
+
+Deferred discovery is automatic for servers launched with `terse mcp-proxy -- <command> [args...]`. Existing `--defer-tools` configurations still work. The proxy advertises two stable tools. It reads the upstream catalog on the first search, caches it for the connection, and refreshes after a `tools/list_changed` notification.
+
+1. Call `terser_tool_search` with `{"query":"inventory item"}`. It returns a short list of matches, or the complete declaration for a unique match. Call with `{"tool":"readItems"}` for the exact declaration.
+2. Call `terser_tool_call` with `{"tool":"readItems","arguments":{"id":7},"select":"/items/0/id"}`. The optional JSON Pointer selects a value locally from a JSON result. Errors, mixed content, and unresolved pointers fall back to the usual result handling. Omit `select` to request the complete result through the usual output pipeline.
+
+Client approvals in deferred mode apply to the two wrapper tools. Use `--eager-tools`, `--lazy-tools`, or `--no-desc` for hosts that need individual tool approvals, MCP Apps, or always-visible tool names. The wrapper forwards calls to the upstream server with its existing permissions.
+
+| Provider integration | Where the savings apply |
+| --- | --- |
+| Claude | Claude's Messages API supports native tool search and programmatic tool calls that keep intermediate results in the execution container. The stdio proxy provides discovery and local JSON selection to MCP clients independently of those API settings. [Tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) · [Programmatic tool calling](https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling) |
+| Gemini | Interactions API clients can use native deferred schemas and preserve a stable tool and instruction prefix for implicit caching. For uploaded PDFs, spreadsheets, audio, and video, use Gemini's Files API slicing when the client owns the request. [Tool retrieval](https://aistudio.google.com/docs/tool-retrieval) · [Context caching](https://aistudio.google.com/docs/caching) · [File slicing](https://blog.google/innovation-and-ai/technology/developers-tools/file-slicing-controls/) |
+| Codex SDK | Reuse or resume the SDK thread and send the next task. The proxy works through the Codex client's stdio MCP configuration. Inspect `turn.completed` usage in a streamed run to measure a specific workflow. [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) |
+| Cloudflare | Cloudflare's search and execute pattern inspired the fixed tool surface. Terser's wrapper forwards named calls and evaluates JSON pointers locally. [Code Mode](https://blog.cloudflare.com/code-mode-mcp/) |
+
+- **Multi-host rules and Gemini CLI extension.** Generate synchronized rules (`AGENTS.md`, `GEMINI.md`, Cursor, Windsurf, Cline, Copilot, Kiro) with `python scripts/build_rules.py`. The Gemini CLI extension loads `rules/GEMINI.md` and registers the six-tool index over stdio. [Gemini CLI extensions](https://geminicli.com/docs/extensions/reference/)
 - **Custom output filters.** Define `[[filter]]` rules and command exclusions in `command-filters.toml`. Test the rules with `terse filters test "<cmd>"`.
 - **Context exclusions.** Use gitignore-style `.contextignore` rules for context reads and indexing.
 - **YouTube transcripts.** `terse youtube` uses local `yt-dlp` to extract captions, then compacts and indexes them for retrieval.
@@ -212,7 +231,7 @@ Use `scripts/terse` on macOS or Linux, `scripts\terse.cmd` on Windows, or `pytho
 | `terse exec --sid <id> -- <cmd...>` | Run a bounded command with archive-backed deltas |
 | `terse benchmark` · `terse --host codex benchmark` | Reproduce savings or measure Codex hooks |
 | `terse benchmark-workflow --help` | Compare Antigravity workflow runs with verified outcomes |
-| `terse memory add/search/edit/delete/export/repair` | Manage sanitized memory for the current workspace. Pass a single subcommand at a time. |
+| `terse memory add/search/show/timeline/edit/delete/export/repair` | Manage sanitized memory for the current workspace. Search returns compact previews. Use `timeline <id>` for nearby records and `show <id> [id ...]` for full text and evidence. Use `search --full` for full search results. |
 | `terse dashboard --memory` | Generate the local workspace memory viewer |
 | `terse config show` · `terse microskills` · `terse toolprune` | Inspect settings, learned environment facts, and tool pruning |
 

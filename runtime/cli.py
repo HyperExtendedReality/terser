@@ -13,7 +13,7 @@ Commands:
   failures [N] Recent local tool failure records, with command text and output omitted
   logs [--tail N] [--component X] [--json]  Show recent internal Terser errors from errors.jsonl
   gc [--dry-run] [--max-mb N] [--max-days N] [--no-vacuum] [--force] [--json]  Clean stale workers, caches, and oversized indexes
-  mcp-proxy -- <cmd>  Wrap a stdio MCP server and compress what it returns
+  mcp-proxy [--eager-tools] -- <cmd>  Wrap stdio MCP with on-demand schemas by default
   security-report  Secret-leak and config audit for this workspace
   dashboard     Generate/refresh local analytics dashboard
   memory        Capture, query, edit, delete, or export workspace memory

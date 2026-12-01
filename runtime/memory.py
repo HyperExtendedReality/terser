@@ -301,6 +301,45 @@ class MemoryStore:
             ranked = heapq.nlargest(limit, matches(), key=lambda match: match[0])
             return [_public(row) for _, row in ranked]
 
+    @staticmethod
+    def preview(record: dict[str, Any]) -> dict[str, Any]:
+        text = " ".join(record["text"].split())
+        return {"id": record["id"], "kind": record["kind"], "created_at": record["created_at"],
+                "preview": text if len(text) <= 160 else text[:157] + "..."}
+
+    def details(self, ids: list[str]) -> list[dict[str, Any]]:
+        ids = list(dict.fromkeys(ids))
+        if not 1 <= len(ids) <= 20:
+            raise ValueError("Provide 1–20 distinct memory IDs")
+        with self._connect() as db:
+            if db is None:
+                return []
+            placeholders = ",".join("?" for _ in ids)
+            records = {row["id"]: _public(row) for row in db.execute(
+                f"SELECT * FROM memories WHERE id IN ({placeholders})", ids
+            )}
+        return [records[memory_id] for memory_id in ids if memory_id in records]
+
+    def timeline(self, anchor: str, *, before: int = 3, after: int = 3) -> list[dict[str, Any]]:
+        if not 0 <= before <= 10 or not 0 <= after <= 10:
+            raise ValueError("Timeline bounds must be between 0 and 10")
+        with self._connect() as db:
+            if db is None:
+                return []
+            row = db.execute("SELECT * FROM memories WHERE id=?", (anchor,)).fetchone()
+            if row is None:
+                return []
+            key = (row["created_at"], anchor)
+            earlier = db.execute(
+                "SELECT * FROM memories WHERE (created_at,id)<(?,?) ORDER BY created_at DESC,id DESC LIMIT ?",
+                (*key, before),
+            ).fetchall()
+            later = db.execute(
+                "SELECT * FROM memories WHERE (created_at,id)>(?,?) ORDER BY created_at,id LIMIT ?",
+                (*key, after),
+            ).fetchall()
+            return [self.preview(_public(item)) for item in [*reversed(earlier), row, *later]]
+
     def edit(self, memory_id: str, text: str, *, evidence: str | None = None) -> dict[str, Any] | None:
         text = _clean(text, _TEXT_LIMIT)
         if not text:

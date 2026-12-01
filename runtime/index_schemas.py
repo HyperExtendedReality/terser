@@ -10,10 +10,10 @@ from typing import Any
 _MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "menu",
-        "description": "List Terser index actions and arg shapes.",
+        "description": "Find Terser index actions and args by task keywords or exact action name.",
         "inputSchema": {
             "type": "object",
-            "properties": {"query": {"type": "string"}},
+            "properties": {"query": {"type": "string"}, "offset": {"type": "integer"}},
         },
     },
     {

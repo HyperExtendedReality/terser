@@ -26,6 +26,8 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,7 @@ _MAX_CODE_CHARS = 64 * 1024
 _FILTER_MIN_BYTES = 5120
 _SERVE_MAX_CHARS = 12000
 _FAIL_MAX_CHARS = 20000
+_QUERY_MAX_CHARS = 8000
 _MARK = "[terser-code-mode]"
 _EDITED_RE = re.compile(r"^\[terser-code-mode\] edited: (.+)$", re.M)
 _READ_RE = re.compile(r"^\[terser-code-mode\] read_bytes=(\d+)\s*$", re.M)
@@ -462,56 +465,52 @@ def code_edit(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dic
     return result
 
 
-def _walk(node: Any, parts: list[str]) -> list[tuple[str, Any]]:
+def _walk(node: Any, parts: list[str]) -> Iterator[tuple[str, Any]]:
     if not parts:
-        return [("", node)]
+        yield "", node
+        return
     head, rest = parts[0], parts[1:]
-    out: list[tuple[str, Any]] = []
     m = re.fullmatch(r"([^\[\]]*)((?:\[\d+\]|\[\*\])*)", head)
     key, idxs = (m.group(1), re.findall(r"\[(\d+|\*)\]", m.group(2))) if m else (head, [])
-    cur: list[tuple[str, Any]] = [(key, node)]
-    if key:
-        nxt = []
-        for label, n in cur:
-            if key == "*" and isinstance(n, dict):
-                nxt.extend((k, v) for k, v in n.items())
-            elif key == "*" and isinstance(n, list):
-                nxt.extend((str(i), v) for i, v in enumerate(n))
-            elif isinstance(n, dict) and key in n:
-                nxt.append((key, n[key]))
-        cur = nxt
-    for ix in idxs:
-        nxt = []
-        for label, n in cur:
-            if not isinstance(n, list):
-                continue
-            if ix == "*":
-                nxt.extend((f"{label}[{i}]", v) for i, v in enumerate(n))
-            elif int(ix) < len(n):
-                nxt.append((f"{label}[{ix}]", n[int(ix)]))
-        cur = nxt
-    for label, n in cur:
-        for sub_label, val in _walk(n, rest):
-            out.append((label + ("." + sub_label if sub_label else ""), val))
-    return out
+
+    def indexed(label: str, value: Any, depth: int) -> Iterator[tuple[str, Any]]:
+        if depth == len(idxs):
+            for suffix, match in _walk(value, rest):
+                yield label + ("." + suffix if suffix else ""), match
+        elif isinstance(value, list):
+            subscript = idxs[depth]
+            if subscript == "*":
+                for i, child in enumerate(value):
+                    yield from indexed(f"{label}[{i}]", child, depth + 1)
+            elif int(subscript) < len(value):
+                yield from indexed(f"{label}[{subscript}]", value[int(subscript)], depth + 1)
+
+    if not key:
+        yield from indexed("", node, 0)
+    elif key == "*" and isinstance(node, dict):
+        for name, value in node.items():
+            yield from indexed(name, value, 0)
+    elif key == "*" and isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from indexed(str(i), value, 0)
+    elif isinstance(node, dict) and key in node:
+        yield from indexed(key, node[key], 0)
 
 
-def _outline(node: Any, depth: int, max_depth: int, prefix: str = "") -> list[str]:
-    lines: list[str] = []
+def _outline(node: Any, depth: int, max_depth: int, prefix: str = "") -> Iterator[str]:
     if isinstance(node, dict):
-        for k, v in list(node.items())[:60]:
+        for k, v in islice(node.items(), 60):
             kind = type(v).__name__
             extra = f" ({len(v)})" if isinstance(v, (list, dict)) else ""
-            lines.append(f"{prefix}{k}: {kind}{extra}")
+            yield f"{prefix}{k}: {kind}{extra}"
             if depth < max_depth and isinstance(v, (dict, list)):
-                lines.extend(_outline(v, depth + 1, max_depth, prefix + "  "))
+                yield from _outline(v, depth + 1, max_depth, prefix + "  ")
         if len(node) > 60:
-            lines.append(f"{prefix}... {len(node) - 60} more keys")
+            yield f"{prefix}... {len(node) - 60} more keys"
     elif isinstance(node, list) and node:
-        lines.append(f"{prefix}[{len(node)} x {type(node[0]).__name__}]")
+        yield f"{prefix}[{len(node)} x {type(node[0]).__name__}]"
         if depth < max_depth and isinstance(node[0], (dict, list)):
-            lines.extend(_outline(node[0], depth + 1, max_depth, prefix + "  "))
-    return lines
+            yield from _outline(node[0], depth + 1, max_depth, prefix + "  ")
 
 
 def code_query(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -541,20 +540,49 @@ def code_query(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
     except Exception as exc:
         return {"error": f"Could not parse {path}: {exc}"}
     if args.get("outline") or not args.get("select"):
-        depth = max(0, min(4, int(args.get("depth") or 1)))
-        lines = _outline(data, 0, depth)
+        requested_depth = args.get("depth")
+        depth = max(0, min(4, int(requested_depth if requested_depth is not None else 1)))
+        lines = []
+        remaining = _QUERY_MAX_CHARS
+        for line in _outline(data, 0, depth):
+            if len(line) + 1 > remaining:
+                lines.append("Outline exceeds the output budget. Use a smaller depth or select a path.")
+                break
+            lines.append(line)
+            remaining -= len(line) + 1
         return {"code_query": f"{t._rel(p)} ({fmt}) outline:\n" + "\n".join(lines or [f"{type(data).__name__}"])}
     select = str(args["select"]).strip().lstrip("$.")
-    matches = _walk(data, [s for s in re.split(r"\.(?![^\[]*\])", select) if s]) if select else [("", data)]
-    limit = max(1, min(500, int(args.get("limit") or 100)))
+    if len(select) > 512:
+        return {"error": "Use a selector of at most 512 characters."}
+    parts = [s for s in re.split(r"\.(?![^\[]*\])", select) if s]
+    limit, offset = args.get("limit", 100), args.get("offset", 0)
+    if type(limit) is not int or type(offset) is not int or not 1 <= limit <= 500 or not 0 <= offset <= sys.maxsize:
+        return {"error": "Use limit=1–500 and a non-negative integer offset."}
+    budget = _QUERY_MAX_CHARS
     rows = []
-    for label, val in matches[:limit]:
+    more = False
+    for label, val in islice(_walk(data, parts), offset, None):
+        if len(rows) == limit:
+            more = True
+            break
         shown = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, separators=(",", ":"), default=str)
         if len(shown) > 2000:
             shown = shown[:2000] + f"...[+{len(shown) - 2000} chars]"
-        rows.append(f"{label or select}\t{shown}")
-    more = f"\n... {len(matches) - limit} more" if len(matches) > limit else ""
-    return {"code_query": (f"{len(matches)} value(s) for `{select}` in {t._rel(p)}:\n" + "\n".join(rows) + more) if rows else f"No values for `{select}` in {t._rel(p)}."}
+        label = label or select
+        visible_label = label if len(label) <= 512 else label[:509] + "..."
+        row = f"{visible_label}\t{shown}"
+        if len(row) + 1 > budget:
+            more = True
+            break
+        rows.append(row)
+        budget -= len(row) + 1
+    if not rows:
+        return {"code_query": f"No values for `{select}` in {t._rel(p)} at offset {offset}."}
+    next_offset = offset + len(rows) if more else None
+    text = f"{len(rows)} value(s) for `{select}` in {t._rel(p)}:\n" + "\n".join(rows)
+    if next_offset is not None:
+        text += f"\nMore matches. Continue with offset={next_offset}."
+    return {"code_query": text, "next_offset": next_offset}
 
 
 def dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any] | None:

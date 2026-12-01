@@ -51,6 +51,19 @@ class WorkspaceMemoryTests(unittest.TestCase):
         self.assertTrue(reopened.delete(record["id"]))
         self.assertEqual(reopened.export(), [evidence_match])
 
+    def test_progressive_recall_is_scoped_and_bounded(self):
+        first = self.memory.capture("renderer " + "x" * 300, evidence="local fixture")
+        second = self.memory.capture("renderer regression")
+        preview = self.memory.preview(first)
+        self.assertEqual(len(preview["preview"]), 160)
+        self.assertNotIn("evidence", preview)
+        self.assertEqual([item["id"] for item in self.memory.timeline(second["id"])],
+                         [first["id"], second["id"]])
+        self.assertEqual(self.memory.details([second["id"], first["id"], second["id"]]), [second, first])
+        other = MemoryStore(str(self.other), self.env)
+        self.assertEqual(other.details([first["id"]]), [])
+        self.assertEqual(other.timeline(first["id"]), [])
+
     def test_episode_retries_respect_edits_and_deletion(self):
         text = "Investigate the renderer. password=private-example-value"
         args = dict(session_id="session-one", evidence="session event log")

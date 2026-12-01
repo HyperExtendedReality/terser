@@ -102,7 +102,7 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     "code_outline": {"args": '{"paths": ["src/main.py"], "slices": [{"path": "src/main.py", "start_line": 4, "end_line": 10}]}', "desc": "Get declaration outlines and exact source from inclusive line ranges in one call"},
     "run_checks": {"args": '{"profiles": [{"name": "tests", "argv": ["python", "-m", "unittest"], "timeout": 60}]}', "desc": "Run independent named checks concurrently and return their exit status and diagnostics"},
     "code_edit": {"args": '{"edits": [{"path": "a.py", "old": "x", "new": "y"}, {"glob": "*.py", "pattern": "re", "repl": "r"}, {"symbol_id": "<id>", "source": "<code>"}], "apply": true, "verify": [{"name": "tests", "argv": ["python", "-m", "unittest"]}]}', "desc": "Stage batch exact, regex, or symbol edits, then show a diff or apply and run optional verification checks"},
-    "code_query": {"args": '{"path": "package.json", "select": "dependencies.*"} | {"path": "pyproject.toml", "outline": true}', "desc": "Select values from JSON/JSONL/TOML/CSV/INI by dotted path, or outline the keys"},
+    "code_query": {"args": '{"path": "package.json", "select": "dependencies.*", "offset": 0, "limit": 20} | {"path": "pyproject.toml", "outline": true}', "desc": "Select and page values from JSON/JSONL/TOML/CSV/INI by dotted path, or outline the keys"},
     "fetch_and_index": {"args": '{"url": "https://...", "query": "<terms>"}', "desc": "Fetch a web page, archive it in sandbox.db, return its outline plus the sections matching query"},
     # Repository analysis (runtime/index_analysis.py); any graph/analysis action accepts path_prefix
     "get_hotspots": {"args": '{"repo": "<name>", "days": 90, "limit": 20}', "desc": "Files ranked by git churn x size"},
@@ -3615,6 +3615,8 @@ def format_mcp_response(action: str, payload: dict[str, Any], *, revision: bool 
         for k, v in actions.items():
             if isinstance(v, dict):
                 lines.append(f"  {k} {v.get('args', '{}')} — {v.get('desc', '')}")
+        if payload.get("more"):
+            lines.append(f"{payload['more']} more matches. Narrow `query` or use `offset`.")
         return "\n".join(lines)
 
     if action == "execute_batch" and "batch" in payload:
@@ -3671,7 +3673,7 @@ def _coerce_arg(value: Any, kind: str) -> Any:
 
 def _coerce_order_args(args: dict[str, Any]) -> dict[str, Any]:
     out = dict(args)
-    for key in ("limit", "token_budget", "start_line", "end_line", "depth"):
+    for key in ("limit", "token_budget", "start_line", "end_line", "depth", "offset"):
         if key in out:
             out[key] = _coerce_arg(out[key], "integer")
     for key in ("symbol_ids", "argv"):
@@ -3682,9 +3684,18 @@ def _coerce_order_args(args: dict[str, Any]) -> dict[str, Any]:
 
 def _handle_tool_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     if name == "menu":
-        q = str(arguments.get("query") or "").lower()
-        items = {k: v for k, v in _ACTIONS_MENU.items() if not q or q in k.lower() or q in v["desc"].lower()}
-        return "menu", {"actions": items}
+        q = str(arguments.get("query") or "").strip().lower()
+        if q in _ACTIONS_MENU:
+            return "menu", {"actions": {q: _ACTIONS_MENU[q]}}
+        if not q and "offset" not in arguments:
+            return "menu", {"actions": _ACTIONS_MENU}
+        from runtime.mcp_deferred import ranked_names
+
+        names = ranked_names({k: v["desc"] for k, v in _ACTIONS_MENU.items()}, q)
+        offset = _coerce_arg(arguments.get("offset"), "integer")
+        offset = max(0, offset) if type(offset) is int else 0
+        page = names[offset:offset + 8]
+        return "menu", {"actions": {k: _ACTIONS_MENU[k] for k in page}, "more": max(0, len(names) - offset - len(page))}
     if name == "route":
         task = str(arguments.get("task") or "").lower()
         if task in _ACTIONS_MENU:
@@ -3794,6 +3805,8 @@ def _handle_tool_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[s
         if not isinstance(args, dict):
             raise ValueError("order.args must be an object")
         args = _coerce_order_args(args)
+        if act == "menu":
+            return _handle_tool_call("menu", args)
         if act not in _ACTIONS_MENU and act not in ("menu",):
             import difflib
 

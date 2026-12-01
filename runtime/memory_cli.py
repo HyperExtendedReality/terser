@@ -17,6 +17,13 @@ def run_memory_cli(workspace: str, arguments: list[str]) -> int:
     search.add_argument("query", nargs="?", default="")
     search.add_argument("--limit", type=int, default=8)
     search.add_argument("--kind")
+    search.add_argument("--full", action="store_true", help="Include full text and evidence")
+    show = actions.add_parser("show", help="Fetch details for selected memory IDs")
+    show.add_argument("ids", nargs="+")
+    timeline = actions.add_parser("timeline", help="Preview nearby memories in creation order")
+    timeline.add_argument("anchor")
+    timeline.add_argument("--before", type=int, default=3)
+    timeline.add_argument("--after", type=int, default=3)
 
     add = actions.add_parser("add", help="Record a verified fact or note")
     add.add_argument("text")
@@ -41,6 +48,14 @@ def run_memory_cli(workspace: str, arguments: list[str]) -> int:
         store = MemoryStore(workspace)
         if args.action == "search":
             result = store.recall(args.query, limit=args.limit, kind=args.kind)
+            if not args.full:
+                result = [store.preview(record) for record in result]
+        elif args.action == "show":
+            records = store.details(args.ids)
+            found = {record["id"] for record in records}
+            result = {"records": records, "missing": list(dict.fromkeys(i for i in args.ids if i not in found))}
+        elif args.action == "timeline":
+            result = store.timeline(args.anchor, before=args.before, after=args.after)
         elif args.action == "add":
             result = store.capture(args.text, kind=args.kind, evidence=args.evidence)
         elif args.action == "edit":

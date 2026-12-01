@@ -2,5 +2,15 @@
   "name": "terser",
   "version": "1.2.0",
   "description": "Unified token-efficiency suite for Gemini CLI, Antigravity 2.0, Claude Code, and Codex.",
-  "contextFileName": "rules/GEMINI.md"
+  "contextFileName": "rules/GEMINI.md",
+  "mcpServers": {
+    "terser-index": {
+      "command": "node",
+      "args": ["${extensionPath}${/}scripts${/}gemini-mcp.cjs"],
+      "env": {
+        "TERSER_CLIENT_ID": "gemini",
+        "TERSER_TOOL_SURFACE": "counter"
+      }
+    }
+  }
 }
