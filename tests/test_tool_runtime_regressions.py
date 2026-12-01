@@ -252,3 +252,80 @@ class ToolRuntimeRegressions(unittest.TestCase):
         self.assertEqual(sqlite_store.journal_mode((3, 51, 2)), "DELETE")
         for version in ((3, 51, 3), (3, 50, 7), (3, 44, 6)):
             self.assertEqual(sqlite_store.journal_mode(version), "WAL")
+
+    def test_post_tool_use_caps_oversized_grep_bash_and_webfetch_under_20k(self) -> None:
+        from runtime import unified_hook
+
+        cfg = {"bash_compress": True, "enhanced_compression": True, "archive_large_outputs": True}
+
+        # 1. Grep with <= 120 very long lines (40 * 800 = 32K chars) must be archived and capped < 20K.
+        long_grep = "\n".join(f"bundle.min.js:{i}: " + ("x" * 780) for i in range(1, 41))
+        self.assertGreater(len(long_grep), 20_000)
+        grep_res = unified_hook.handle_post_tool_use(
+            "claude",
+            {
+                "session_id": "cap-test-1",
+                "tool_name": "Grep",
+                "tool_input": {"pattern": "xxx"},
+                "tool_response": long_grep,
+            },
+            cfg,
+            self.env,
+        )
+        grep_out = (grep_res.get("hookSpecificOutput") or {}).get("updatedToolOutput") or ""
+        self.assertTrue(grep_out)
+        self.assertLess(len(grep_out), 13_000)
+
+        # 2. Bash with 15K stdout + 15K stderr (combined 30K) must keep total < 20K.
+        big_stdout = "\n".join(f"stdout line {i:04d} " + ("a" * 60) for i in range(200))
+        big_stderr = "\n".join(f"stderr line {i:04d} " + ("b" * 60) for i in range(200))
+        bash_res = unified_hook.handle_post_tool_use(
+            "claude",
+            {
+                "session_id": "cap-test-2",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": {"stdout": big_stdout, "stderr": big_stderr},
+            },
+            cfg,
+            self.env,
+        )
+        upd = (bash_res.get("hookSpecificOutput") or {}).get("updatedToolOutput") or {}
+        self.assertIsInstance(upd, dict)
+        self.assertLess(len(upd.get("stdout", "")) + len(upd.get("stderr", "")), 20_000)
+
+        # 3. Bash with string tool_response (25K chars) must also be compressed < 20K.
+        str_bash_res = unified_hook.handle_post_tool_use(
+            "claude",
+            {
+                "session_id": "cap-test-3",
+                "tool_name": "Bash",
+                "tool_input": {"command": "python run.py"},
+                "tool_response": "\n".join(f"log row {i:04d} " + ("z" * 70) for i in range(320)),
+            },
+            cfg,
+            self.env,
+        )
+        str_upd = (str_bash_res.get("hookSpecificOutput") or {}).get("updatedToolOutput") or ""
+        self.assertTrue(str_upd)
+        self.assertLess(len(str_upd), 20_000)
+
+        # 4. WebFetch error response with 30K HTML must be capped < 20K.
+        big_html = "<html><body>" + ("<div>error detail line</div>\n" * 1100) + "</body></html>"
+        self.assertGreater(len(big_html), 20_000)
+        web_res = unified_hook.handle_post_tool_use(
+            "claude",
+            {
+                "session_id": "cap-test-4",
+                "tool_name": "WebFetch",
+                "tool_input": {"url": "https://example.com/err"},
+                "tool_response": big_html,
+                "error": "HTTP 500",
+            },
+            cfg,
+            self.env,
+            is_failure_event=True,
+        )
+        web_upd = (web_res.get("hookSpecificOutput") or {}).get("updatedToolOutput") or ""
+        self.assertTrue(web_upd)
+        self.assertLess(len(web_upd), 20_000)

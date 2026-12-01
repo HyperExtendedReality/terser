@@ -1587,40 +1587,67 @@ def handle_post_tool_use(
         and tool_name in _SHELL_TOOL_NAMES
         and cfg.get("bash_compress", True)
         and not cfg.get("shadow")
-        and isinstance(tool_resp, dict)
+        and isinstance(tool_resp, (dict, str))
     ):
         cmd = str(tool_input.get("command") or tool_input.get("cmd") or "")
         ws_post = _workspace(payload, env)
         enhanced = bool(cfg.get("enhanced_compression", True))
-        updated_resp: dict[str, Any] | None = None
+        rc_post = 1 if is_err else 0
 
-        stdout = tool_resp.get("stdout")
-        if isinstance(stdout, str) and len(stdout) > 300:
-            comp, stats = output_compressor.compress_output(
-                stdout, command=cmd, enhanced=enhanced,
-                host=host, workspace=ws_post, env=env,
-            )
-            if cfg.get("cmd_delta", True) and not stats.get("excluded"):
-                comp, delta_used = cmd_delta.apply_command_delta(
-                    sid, cmd, comp, returncode=1 if is_err else 0, host=host, env=env,
+        if isinstance(tool_resp, str):
+            if len(tool_resp) > 300:
+                comp, stats = output_compressor.compress_output(
+                    tool_resp, command=cmd, returncode=rc_post, enhanced=enhanced,
+                    host=host, workspace=ws_post, env=env,
                 )
-                if delta_used:
-                    stats["served_chars"] = len(comp)
-            if stats["served_chars"] < int(stats["raw_chars"] * 0.85):
-                updated_resp = dict(tool_resp, stdout=comp)
+                if cfg.get("cmd_delta", True) and not stats.get("excluded"):
+                    comp, delta_used = cmd_delta.apply_command_delta(
+                        sid, cmd, comp, returncode=rc_post, host=host, env=env,
+                    )
+                    if delta_used:
+                        stats["served_chars"] = len(comp)
+                if (
+                    stats["served_chars"] < int(stats["raw_chars"] * 0.85)
+                    or (stats["raw_chars"] > 16384 and stats["served_chars"] < stats["raw_chars"])
+                ):
+                    hso["hookEventName"] = "PostToolUse"
+                    hso["updatedToolOutput"] = comp
+        else:
+            updated_resp: dict[str, Any] | None = None
 
-        stderr = tool_resp.get("stderr")
-        if isinstance(stderr, str) and len(stderr) > 300:
-            comp_err, err_stats = output_compressor.compress_output(
-                stderr, command=cmd, returncode=1 if is_err else 0, enhanced=enhanced,
-                host=host, workspace=ws_post, env=env,
-            )
-            if err_stats["served_chars"] < int(err_stats["raw_chars"] * 0.85):
-                updated_resp = dict(updated_resp if updated_resp is not None else tool_resp, stderr=comp_err)
+            stdout = tool_resp.get("stdout")
+            if isinstance(stdout, str) and len(stdout) > 300:
+                comp, stats = output_compressor.compress_output(
+                    stdout, command=cmd, returncode=rc_post, enhanced=enhanced,
+                    host=host, workspace=ws_post, env=env,
+                )
+                if cfg.get("cmd_delta", True) and not stats.get("excluded"):
+                    comp, delta_used = cmd_delta.apply_command_delta(
+                        sid, cmd, comp, returncode=rc_post, host=host, env=env,
+                    )
+                    if delta_used:
+                        stats["served_chars"] = len(comp)
+                if (
+                    stats["served_chars"] < int(stats["raw_chars"] * 0.85)
+                    or (stats["raw_chars"] > 16384 and stats["served_chars"] < stats["raw_chars"])
+                ):
+                    updated_resp = dict(tool_resp, stdout=comp)
 
-        if updated_resp is not None:
-            hso["hookEventName"] = "PostToolUse"
-            hso["updatedToolOutput"] = updated_resp
+            stderr = tool_resp.get("stderr")
+            if isinstance(stderr, str) and len(stderr) > 300:
+                comp_err, err_stats = output_compressor.compress_output(
+                    stderr, command=cmd, returncode=rc_post, max_chars=6000, enhanced=enhanced,
+                    host=host, workspace=ws_post, env=env,
+                )
+                if (
+                    err_stats["served_chars"] < int(err_stats["raw_chars"] * 0.85)
+                    or (err_stats["raw_chars"] > 16384 and err_stats["served_chars"] < err_stats["raw_chars"])
+                ):
+                    updated_resp = dict(updated_resp if updated_resp is not None else tool_resp, stderr=comp_err)
+
+            if updated_resp is not None:
+                hso["hookEventName"] = "PostToolUse"
+                hso["updatedToolOutput"] = updated_resp
 
     # Codex consumes the original result. Bookkeeping has no output rewrite.
     if host == "codex" and tool_name.startswith("mcp__"):
@@ -1690,7 +1717,15 @@ def handle_post_tool_use(
                 )
                 if archived:
                     served_web = archived
-            if len(served_web) < int(len(raw_web) * 0.85):
+            if len(served_web) > 16384:
+                served_web, _ = output_compressor.compress_output(
+                    served_web, command="WebFetch", returncode=1 if is_err else 0,
+                    max_chars=12000, enhanced=True, host=host, env=env,
+                )
+            if (
+                len(served_web) < int(len(raw_web) * 0.85)
+                or (len(raw_web) > 16384 and len(served_web) < len(raw_web))
+            ):
                 if served_web is comp_web:
                     record_savings("web_compact", len(raw_web), len(comp_web), host=host, detail="WebFetch", env=env)
                 hso["hookEventName"] = "PostToolUse"
@@ -1728,12 +1763,30 @@ def handle_post_tool_use(
         else:
             grouped = output_compressor.compact_file_list(raw_text.splitlines())
         lines = grouped.splitlines()
-        if len(raw_text) > 8192 and len(lines) > 120:
+        if (len(raw_text) > 8192 and len(lines) > 120) or len(grouped) > 12000:
             aid = output_compressor._archive_full_output(raw_text, command=tool_name, env=env)
             from runtime import context_sandbox
 
             ptr = f" ({context_sandbox.retrieval_hint(aid, env=env)})" if aid else ""
-            capped = "\n".join(lines[:60]) + f"\n... [{len(lines) - 60} more {tool_name} lines omitted{ptr}]"
+            kept: list[str] = []
+            used_chars = 0
+            truncated_lines = False
+            for ln in lines[:60]:
+                if len(ln) > 400:
+                    ln = ln[:400] + "..."
+                    truncated_lines = True
+                if used_chars + len(ln) + 1 > 12000 and kept:
+                    break
+                kept.append(ln)
+                used_chars += len(ln) + 1
+            omitted_n = len(lines) - len(kept)
+            if omitted_n > 0:
+                suffix = f"\n... [{omitted_n} more {tool_name} lines omitted{ptr}]"
+            elif truncated_lines:
+                suffix = f"\n... [{tool_name} long lines truncated{ptr}]"
+            else:
+                suffix = f"\n... [{tool_name} truncated to 12K chars{ptr}]"
+            capped = "\n".join(kept) + suffix
             hso["hookEventName"] = "PostToolUse"
             hso["updatedToolOutput"] = capped
         elif raw_text and len(grouped) < int(len(raw_text) * 0.85):

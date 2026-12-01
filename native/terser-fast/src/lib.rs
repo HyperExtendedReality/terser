@@ -889,6 +889,11 @@ fn handle_post_tool_use(
             return DispatchResult::Delegate;
         }
         if is_shell_tool(tool_name) && cfg.bash_compress {
+            if let Some(s) = tool_resp.and_then(|v| v.as_str()) {
+                if s.len() > 300 {
+                    return DispatchResult::Delegate;
+                }
+            }
             if let Some(obj) = tool_resp.and_then(|v| v.as_object()) {
                 let stdout_s = obj.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
                 let stderr_s = obj.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
@@ -902,7 +907,10 @@ fn handle_post_tool_use(
                             return Err(());
                         }
                         if let Some(crushed) = compress::crush_json_lossless(s) {
-                            return Ok(Some(crushed));
+                            if crushed.len() <= 16384 {
+                                return Ok(Some(crushed));
+                            }
+                            return Err(());
                         }
                         // Formats outside the exact native folding subset use Python SmartCrusher.
                         return Err(());
@@ -918,6 +926,11 @@ fn handle_post_tool_use(
                 let Ok(stderr_json) = try_native_json(stderr_s) else {
                     return DispatchResult::Delegate;
                 };
+                let eff_stdout_len = stdout_json.as_deref().map_or(stdout_s.len(), str::len);
+                let eff_stderr_len = stderr_json.as_deref().map_or(stderr_s.len(), str::len);
+                if eff_stdout_len + eff_stderr_len > 16384 {
+                    return DispatchResult::Delegate;
+                }
                 if stdout_s.len() > 300 || stderr_s.len() > 300 {
                     let cmd = tool_input
                         .get("command")
@@ -1662,13 +1675,22 @@ fn run_exec_mode(raw_args: &[String]) -> i32 {
             } else {
                 stdout_str.to_string()
             };
-            let cap = compress::window_limit(&cmd_str, 16384);
+            let mut cap = compress::window_limit(&cmd_str, 16384);
+            if !compress::is_scoped_read(&cmd_str) {
+                if let Some(hc) = compress::host_inline_max_bytes(&host) {
+                    cap = cap.min(hc);
+                }
+            }
             if served.len() > cap {
                 if let Some((aid, _rp)) = archive_raw_sidecar(&stdout_str) {
                     served = compress::error_pinned_window(&served, cap);
                     served.push_str(&archived_hint(&aid));
                 } else {
-                    served = stdout_str.to_string();
+                    served = compress::truncate_head_tail_utf8(
+                        &served,
+                        cap,
+                        "\n... [stdout truncated] ...\n",
+                    );
                 }
             }
             let mut delta_used = false;
@@ -1700,14 +1722,32 @@ fn run_exec_mode(raw_args: &[String]) -> i32 {
             let cleaned_err = compress::dedup_compiler_notes(&cleaned_err);
             let cleaned_err = compress::apply_stream_filters(&cleaned_err, &cmd_str);
             let cleaned_err = compress::elide_workspace_paths(&cleaned_err, ws_opt);
-            let served_err = if cleaned_err.len() < (stderr_str.len() * 90) / 100 {
+            let mut served_err = if cleaned_err.len() < (stderr_str.len() * 90) / 100 {
                 cleaned_err
             } else {
-                stderr_str.into_owned()
+                stderr_str.to_string()
             };
-            if served_err.len() > 16384 {
-                let _ = io::stderr().write_all(&output.stderr);
-                return code;
+            let err_cap = compress::host_inline_max_bytes(&host).map_or(8192, |hc| hc.min(8192));
+            if served_err.len() > err_cap {
+                if let Some((aid, _rp)) = archive_raw_sidecar(&stderr_str) {
+                    served_err = compress::error_pinned_window(&served_err, err_cap);
+                    served_err.push_str(&archived_hint(&aid));
+                } else {
+                    served_err = compress::truncate_head_tail_utf8(
+                        &served_err,
+                        err_cap,
+                        "\n... [stderr truncated] ...\n",
+                    );
+                }
+            }
+            if served_err.len() < output.stderr.len() {
+                record_savings(
+                    "bash_compress",
+                    output.stderr.len(),
+                    served_err.len(),
+                    &host,
+                    prog,
+                );
             }
             let _ = io::stderr().write_all(served_err.as_bytes());
             if !served_err.ends_with('\n') {
@@ -1721,30 +1761,42 @@ fn run_exec_mode(raw_args: &[String]) -> i32 {
 
     if stdout_str.len() > 300 {
         let mut compressed = compress::compress_output_with_ws(&stdout_str, &cmd_str, ws_opt);
-        if compressed.len() < (stdout_str.len() * 85) / 100 {
-            record_savings(
-                "bash_compress",
-                stdout_str.len(),
-                compressed.len(),
-                &host,
-                prog,
-            );
-        } else {
+        if compressed.len() >= (stdout_str.len() * 85) / 100 {
             compressed = stdout_str.to_string();
         }
-        let cap = compress::window_limit(&cmd_str, 12000);
+        let mut cap = compress::window_limit(&cmd_str, 12000);
+        if !compress::is_scoped_read(&cmd_str) {
+            if let Some(hc) = compress::host_inline_max_bytes(&host) {
+                cap = cap.min(hc);
+            }
+        }
         if compressed.len() > cap {
             if let Some((aid, _rp)) = archive_raw_sidecar(&stdout_str) {
                 compressed = compress::error_pinned_window(&compressed, cap);
                 compressed.push_str(&archived_hint(&aid));
             } else {
-                compressed = stdout_str.to_string();
+                compressed = compress::truncate_head_tail_utf8(
+                    &compressed,
+                    cap,
+                    "\n... [stdout truncated] ...\n",
+                );
             }
         }
+        let mut delta_used = false;
         if use_delta {
-            let (delta_out, _applied) =
+            let (delta_out, applied) =
                 apply_native_cmd_delta(&sid, &cmd_str, &compressed, 0, &host);
             compressed = delta_out;
+            delta_used = applied;
+        }
+        if !delta_used && compressed.len() < output.stdout.len() {
+            record_savings(
+                "bash_compress",
+                output.stdout.len(),
+                compressed.len(),
+                &host,
+                prog,
+            );
         }
         let _ = io::stdout().write_all(compressed.as_bytes());
         if !compressed.ends_with('\n') {
@@ -1756,11 +1808,33 @@ fn run_exec_mode(raw_args: &[String]) -> i32 {
 
     if stderr_str.len() > 300 {
         let cleaned_err = compress::compress_output_with_ws(&stderr_str, &cmd_str, ws_opt);
-        let served_err = if cleaned_err.len() < (stderr_str.len() * 85) / 100 {
+        let mut served_err = if cleaned_err.len() < (stderr_str.len() * 85) / 100 {
             cleaned_err
         } else {
-            stderr_str.into_owned()
+            stderr_str.to_string()
         };
+        let err_cap = compress::host_inline_max_bytes(&host).map_or(6000, |hc| hc.min(6000));
+        if served_err.len() > err_cap {
+            if let Some((aid, _rp)) = archive_raw_sidecar(&stderr_str) {
+                served_err = compress::error_pinned_window(&served_err, err_cap);
+                served_err.push_str(&archived_hint(&aid));
+            } else {
+                served_err = compress::truncate_head_tail_utf8(
+                    &served_err,
+                    err_cap,
+                    "\n... [stderr truncated] ...\n",
+                );
+            }
+        }
+        if served_err.len() < output.stderr.len() {
+            record_savings(
+                "bash_compress",
+                output.stderr.len(),
+                served_err.len(),
+                &host,
+                prog,
+            );
+        }
         let _ = io::stderr().write_all(served_err.as_bytes());
         if !served_err.ends_with('\n') {
             let _ = io::stderr().write_all(b"\n");
@@ -2124,5 +2198,99 @@ mod tests {
         let scrubbed = redact_basic_secrets("ok\ntoken=sk-1234567890abcdefghij\nend\n");
         assert!(scrubbed.contains("[REDACTED LINE]"));
         assert!(!scrubbed.contains("sk-1234567890"));
+    }
+
+    #[test]
+    fn post_tool_use_delegates_oversized_combined_json_and_string_responses() {
+        let cfg = Config::default();
+
+        // 1. Combined stdout + stderr > 16384 must delegate to Python for archival/capping.
+        let mut payload = Map::new();
+        payload.insert("tool_name".into(), Value::String("Bash".into()));
+        payload.insert("tool_input".into(), json!({"command": "cargo test"}));
+        payload.insert(
+            "tool_response".into(),
+            json!({
+                "stdout": "a".repeat(10_000),
+                "stderr": "b".repeat(10_000)
+            }),
+        );
+        assert!(matches!(
+            handle_post_tool_use("claude", &payload, &cfg, false),
+            DispatchResult::Delegate
+        ));
+
+        // 2. String tool_response > 300 chars must delegate to Python.
+        let mut str_payload = Map::new();
+        str_payload.insert("tool_name".into(), Value::String("Bash".into()));
+        str_payload.insert("tool_input".into(), json!({"command": "cat big.log"}));
+        str_payload.insert("tool_response".into(), Value::String("x".repeat(25_000)));
+        assert!(matches!(
+            handle_post_tool_use("claude", &str_payload, &cfg, false),
+            DispatchResult::Delegate
+        ));
+
+        // 3. Large JSON array whose lossless fold still exceeds 16384 must delegate to Python.
+        let big_rows: Vec<Value> = (0..220)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "name": format!("item_{i:04}"),
+                    "payload": format!("unique_value_{i:04}_abcdefghijklmnopqrstuvwxyz_0123456789_extra_padding_{i}")
+                })
+            })
+            .collect();
+        let big_json = serde_json::to_string_pretty(&big_rows).unwrap();
+        assert!(big_json.len() < 65536);
+        let crushed = compress::crush_json_lossless(&big_json).expect("expected lossless fold");
+        assert!(crushed.len() > 16384);
+        let mut json_payload = Map::new();
+        json_payload.insert("tool_name".into(), Value::String("Bash".into()));
+        json_payload.insert("tool_input".into(), json!({"command": "curl api"}));
+        json_payload.insert("tool_response".into(), json!({"stdout": big_json, "stderr": ""}));
+        assert!(matches!(
+            handle_post_tool_use("claude", &json_payload, &cfg, false),
+            DispatchResult::Delegate
+        ));
+
+        // 4. Foldable 24KB JSON array that shrinks <= 16384 stays on the native Rust fast path.
+        let foldable_rows: Vec<Value> = (0..180)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "status": "ok",
+                    "service": "terser-api",
+                    "region": "us-east-1"
+                })
+            })
+            .collect();
+        let foldable_json = serde_json::to_string_pretty(&foldable_rows).unwrap();
+        assert!(foldable_json.len() > 16384 && foldable_json.len() < 65536);
+        let folded = compress::crush_json_lossless(&foldable_json).expect("expected lossless fold");
+        assert!(folded.len() <= 16384);
+        let mut fast_json_payload = Map::new();
+        fast_json_payload.insert("tool_name".into(), Value::String("Bash".into()));
+        fast_json_payload.insert("tool_input".into(), json!({"command": "curl api"}));
+        fast_json_payload.insert(
+            "tool_response".into(),
+            json!({"stdout": foldable_json, "stderr": ""}),
+        );
+        assert!(matches!(
+            handle_post_tool_use("claude", &fast_json_payload, &cfg, false),
+            DispatchResult::Done(Some(_))
+        ));
+    }
+
+    #[test]
+    fn host_inline_cap_applies_to_antigravity_windows() {
+        assert_eq!(compress::host_inline_max_bytes("antigravity"), Some(8_800));
+        let huge_err = (0..500)
+            .map(|i| format!("warning: line {i} something verbose happened in build step"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = compress::error_pinned_window(&huge_err, 6000);
+        assert!(capped.len() <= 6000);
+        let trunc = compress::truncate_head_tail_utf8(&huge_err, 6000, "\n... [stderr truncated] ...\n");
+        assert!(trunc.len() <= 6000);
     }
 }
