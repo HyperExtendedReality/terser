@@ -129,7 +129,7 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
         },
         "lifetime": {
             "saved_tok": l_saved,
-            "saved_usd": None,  # The retained ledger includes multiple models and unassigned rows.
+            "saved_usd": round(l_saved * price["price_input_per_mtok"] / 1_000_000, 6) if l_saved > 0 else 0.0,
             "events": l_events,
             "by_cat": _cats(l_cats),
         },
@@ -237,12 +237,16 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             sess["error"] = f"transcript: {exc.__class__.__name__}"
     if session_id:
         s_events, s_saved, s_cats = hud_cache.savings_totals(lifetime, groups, session_id)
+        eff_price = session_price or price
+        s_usd = s_saved * eff_price["price_input_per_mtok"] / 1_000_000
+        resend_turns = max(0, min(max(0, int(sess.get("turns") or 1) - 1), analytics.DEFAULT_REREAD_TURNS))
+        s_usd_eff = analytics.saved_cost(s_saved, eff_price, resend_turns=resend_turns)
         sess.update(
             session_id=session_id,
             started_at=started,
             saved_tok=s_saved,
-            saved_usd=(s_saved * session_price["price_input_per_mtok"] / 1_000_000
-                       if session_price is not None else None),
+            saved_usd=s_usd,
+            saved_usd_effective=s_usd_eff,
             events=s_events,
             by_cat=_cats(s_cats),
         )

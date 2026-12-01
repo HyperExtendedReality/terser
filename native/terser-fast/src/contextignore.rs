@@ -24,7 +24,7 @@ fn rel_for(path: &str, workspace: &str) -> String {
         #[cfg(windows)]
         {
             if p.len() >= prefix.len()
-                && p[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                && p.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
             {
                 return p[prefix.len()..].to_string();
             }

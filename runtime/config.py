@@ -304,6 +304,7 @@ def _maybe_rotate_savings(log: Path) -> None:
 
 
 savings_session: ContextVar[str] = ContextVar("savings_session", default="")
+savings_model: ContextVar[str] = ContextVar("savings_model", default="")
 
 
 def telemetry_session_id(env: dict[str, str] | None = None, *, host: str = "") -> str:
@@ -348,6 +349,9 @@ def record_savings(
         sid = session_id or savings_session.get() or telemetry_session_id(env, host=host)
         if sid:
             entry["session_id"] = sid[:96]
+        mdl = savings_model.get()
+        if mdl:
+            entry["model"] = mdl[:80]
         with open(log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
     except OSError:

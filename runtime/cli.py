@@ -530,14 +530,18 @@ def main(argv: list[str] | None = None) -> int:
         if not benchmark.is_file():
             print("Workflow benchmark script not found.", file=sys.stderr)
             return 1
-        return subprocess.run([sys.executable, str(benchmark), *sub], check=False).returncode
+        from runtime.config import no_window_kwargs
+
+        return subprocess.run([sys.executable, str(benchmark), *sub], check=False, **no_window_kwargs()).returncode
     if cmd == "benchmark":
         codex_bench = host == "codex" or "--codex" in sub
         bench_py = _PLUGIN_ROOT / "scripts" / ("benchmark_codex.py" if codex_bench else "benchmark.py")
         if not bench_py.is_file():
             print("Benchmark script not found.", file=sys.stderr)
             return 1
-        return int(subprocess.run([sys.executable, str(bench_py), *(arg for arg in sub if arg != "--codex")]).returncode)
+        from runtime.config import no_window_kwargs
+
+        return int(subprocess.run([sys.executable, str(bench_py), *(arg for arg in sub if arg != "--codex")], **no_window_kwargs()).returncode)
     if cmd == "audit-config":
         print(config_auditor.format_audit(config_auditor.audit_workspace(cwd)))
         return 0

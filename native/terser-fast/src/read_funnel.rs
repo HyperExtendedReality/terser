@@ -604,9 +604,16 @@ pub fn check_read(
                     "[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} \
                      Reuse the content already in context, or retry to refresh (e.g. after /compact)."
                 );
+                let dedup_raw = if start_line.is_none() && end_line.is_none() {
+                    meta.len() as usize
+                } else {
+                    fs::read(target)
+                        .map(|b| slice_bytes(&b, start_line, end_line))
+                        .unwrap_or(meta.len() as usize)
+                };
                 record_savings(
                     "read_dedup",
-                    meta.len() as usize,
+                    dedup_raw,
                     reason.len(),
                     host,
                     &basename,
@@ -706,7 +713,8 @@ pub fn check_read(
                     "[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} \
                      Reuse the content already in context, or retry to refresh (e.g. after /compact)."
                 );
-                record_savings("read_dedup", raw_bytes.len(), reason.len(), host, &basename);
+                let dedup_raw = slice_bytes(&raw_bytes, start_line, end_line);
+                record_savings("read_dedup", dedup_raw, reason.len(), host, &basename);
                 return FunnelOutcome::Deny(reason);
             }
             note_retry(&mut prev, soft_denies, host);
@@ -924,7 +932,8 @@ pub fn check_read(
             }
             None
         });
-    let merged_ivs = merge_intervals(existing_ivs.as_ref(), start_line, end_line);
+    let rec_end = host_capped_end_line(&raw_bytes, start_line, end_line, host);
+    let merged_ivs = merge_intervals(existing_ivs.as_ref(), start_line, rec_end);
     let (legacy_start, legacy_end) = if merged_ivs.len() == 1 {
         let (s, e) = merged_ivs[0];
         if s == 1 && e.is_none() {
@@ -933,7 +942,7 @@ pub fn check_read(
             (Some(s), e)
         }
     } else {
-        (start_line, end_line)
+        (start_line, rec_end)
     };
 
     let mut entry = Map::new();
@@ -1118,5 +1127,91 @@ pub fn record_mcp_response_size(
     };
     if updated {
         save_store(sid, &mut store);
+    }
+}
+
+fn slice_bytes(raw_bytes: &[u8], start_line: Option<i64>, end_line: Option<i64>) -> usize {
+    if start_line.is_none() && end_line.is_none() {
+        return raw_bytes.len();
+    }
+    let s = start_line.unwrap_or(1).max(1) as usize;
+    let e = end_line.map(|v| v.max(0) as usize);
+    let mut line_no = 1usize;
+    let mut total = 0usize;
+    for chunk in raw_bytes.split_inclusive(|&b| b == b'\n') {
+        if let Some(end) = e {
+            if line_no > end {
+                break;
+            }
+        }
+        if line_no >= s {
+            total += chunk.len();
+        }
+        line_no += 1;
+    }
+    total
+}
+
+fn host_capped_end_line(
+    raw_bytes: &[u8],
+    start_line: Option<i64>,
+    end_line: Option<i64>,
+    host: &str,
+) -> Option<i64> {
+    if host != "antigravity" {
+        return end_line;
+    }
+    const MAX_LINES: usize = 800;
+    const MAX_BYTES: usize = 44_000;
+    let total_lines = raw_bytes.iter().filter(|&&b| b == b'\n').count() + 1;
+    if raw_bytes.len() <= MAX_BYTES && total_lines <= MAX_LINES {
+        return end_line;
+    }
+    let s = start_line.unwrap_or(1).max(1) as usize;
+    let e = end_line.map(|v| v.max(0) as usize).unwrap_or(total_lines).min(total_lines);
+    if s > e {
+        return end_line;
+    }
+    let mut line_no = 1usize;
+    let mut acc_bytes = 0usize;
+    let mut acc_lines = 0usize;
+    let mut last_fit = s;
+    for chunk in raw_bytes.split_inclusive(|&b| b == b'\n') {
+        if line_no > e {
+            break;
+        }
+        if line_no >= s {
+            if acc_lines >= MAX_LINES || (acc_lines > 0 && acc_bytes + chunk.len() > MAX_BYTES) {
+                return Some(last_fit as i64);
+            }
+            acc_bytes += chunk.len();
+            acc_lines += 1;
+            last_fit = line_no;
+        }
+        line_no += 1;
+    }
+    end_line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_large_file_caps_recorded_end_line() {
+        let line = "x".repeat(1000) + "\n";
+        let big = line.repeat(100); // ~100KB, 100 lines
+        let capped = host_capped_end_line(big.as_bytes(), None, None, "antigravity");
+        assert!(capped.is_some());
+        assert!(capped.unwrap() < 50);
+        // Non-antigravity leaves end_line uncapped
+        assert_eq!(host_capped_end_line(big.as_bytes(), None, None, "claude"), None);
+    }
+
+    #[test]
+    fn slice_bytes_measures_requested_range() {
+        let data = b"line1\nline2\nline3\nline4\n";
+        assert_eq!(slice_bytes(data, Some(2), Some(3)), 12);
+        assert_eq!(slice_bytes(data, None, None), data.len());
     }
 }

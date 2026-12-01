@@ -485,3 +485,22 @@ def table(rows: Iterable[Any], cols: list[str] | None = None) -> None:
             print("\t".join(cols))
         for r in rows:
             print("\t".join(str(x) for x in (r if isinstance(r, (list, tuple)) else [r])))
+
+
+def slice_file(path: str, **kwargs: Any) -> dict[str, Any]:
+    """Slice/filter/group a large JSONL/CSV/TSV/JSON/log file locally."""
+    from runtime import code_mode
+
+    return code_mode.slice_file({"path": path, "cwd": str(ROOT), **kwargs})
+
+
+def order(action: str, **args: Any) -> Any:
+    """Invoke a Terser index/code-mode action programmatically from a script."""
+    from runtime import code_mode
+
+    res = code_mode.dispatch(action, {"cwd": str(ROOT), "repo": REPO, **args})
+    if res is not None:
+        return res
+    from runtime import index_mcp
+
+    return index_mcp.order(action=action, arguments={"cwd": str(ROOT), "repo": REPO, **args})

@@ -85,6 +85,8 @@ def _open_atlas_db(repo_root: str | Path) -> sqlite3.Connection:
 
 
 def _run_git(repo_root: str | Path, args: list[str], timeout: float = _GIT_TIMEOUT_S) -> str | None:
+    from runtime.config import no_window_kwargs
+
     try:
         proc = subprocess.run(
             [
@@ -97,6 +99,7 @@ def _run_git(repo_root: str | Path, args: list[str], timeout: float = _GIT_TIMEO
             ],
             cwd=str(repo_root),
             capture_output=True,
+            **no_window_kwargs(),
             text=True,
             encoding="utf-8",
             errors="replace",

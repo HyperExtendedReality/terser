@@ -264,10 +264,13 @@ def _probe_hook(python_exe: str, host: str, event: str, payload: dict[str, Any])
     try:
         with tempfile.TemporaryDirectory(prefix="terser-hook-doctor-") as work:
             state = Path(work) / "state"
+            from runtime.config import no_window_kwargs
+
             res = subprocess.run(
                 [python_exe, "-E", "-s", "-X", "utf8", _hook_script(PLUGIN_ROOT), "--host", host, "--event", event],
                 input=json.dumps(dict(payload, cwd=work)), capture_output=True, encoding="utf-8", timeout=10,
                 cwd=work, env={**os.environ, "TERSER_HOME": str(state), "TERSER_PYTHON_WORKER": "0"},
+                **no_window_kwargs(),
             )
             if res.returncode or (state / "errors.jsonl").is_file() or (state / "errors.log").is_file():
                 return False, f"hook failed (exit {res.returncode})"

@@ -23,8 +23,11 @@ def probe_mcp(
         {"id": 3, "method": "ping"},
     )
     wire = "".join(json.dumps(dict(request, jsonrpc="2.0")) + "\n" for request in requests)
+    from runtime.config import no_window_kwargs
+
     run = subprocess.run(command, input=wire, cwd=cwd, env={**os.environ, **env},
-                         text=True, encoding="utf-8", capture_output=True, timeout=10)
+                         text=True, encoding="utf-8", capture_output=True, timeout=10,
+                         **no_window_kwargs())
     if run.returncode:
         raise ValueError(f"MCP process exited with status {run.returncode}")
     messages = list(map(json.loads, run.stdout.splitlines()))

@@ -13,10 +13,13 @@ from .host_probe import COUNTER_TOOLS, probe_mcp
 
 
 def _app_status(codex: str, cwd: str) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+    from runtime.config import no_window_kwargs
+
     messages: queue.Queue[str | None] = queue.Queue()
     with subprocess.Popen(
         [codex, "app-server"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+        **no_window_kwargs(),
     ) as proc:
         def read_stdout() -> None:
             assert proc.stdout is not None

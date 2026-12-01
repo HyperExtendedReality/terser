@@ -375,7 +375,8 @@
       if (data) {
         const id = data.session?.session_id;
         if (snapshotScope.session_id && id !== snapshotScope.session_id) return;
-        if (id && !snapshotScope.session_id) snapshotScope = { ...snapshotScope, session_id: id };
+        const hasActivity = (data.session?.turns || 0) > 0 || (data.session?.saved_tok || 0) > 0;
+        if (id && !snapshotScope.session_id && hasActivity) snapshotScope = { ...snapshotScope, session_id: id };
         try { ingestSnapshot(data); } catch (error) {
           state.feedError = error.message;
           render();
@@ -471,9 +472,10 @@
     const fill = s.ctx_fill;
     const grade = s.grade;
 
+    const savedUsd = sessionSavings ? (s.saved_usd_effective ?? s.saved_usd) : data.lifetime?.saved_usd;
     setText('savings-label', sessionSavings ? 'Session savings' : 'Retained savings');
     setText('bar-saved', saved == null ? '—' : tok(saved));
-    setText('savings-meta', s.saved_usd == null ? 'Estimated tokens kept out' : 'Estimated tokens · ' + usd(s.saved_usd) + ' at input rate');
+    setText('savings-meta', savedUsd == null ? 'Estimated tokens kept out' : 'Estimated tokens · ' + usd(savedUsd) + ' est.');
     setText('bar-ctx-pct', pct(fill));
     byId('bar-ctx-pct').className = 'hero-number context-number ' + ctxTone(fill);
     byId('bar-ctx-fill').className = ctxTone(fill);

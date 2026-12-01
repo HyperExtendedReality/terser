@@ -172,8 +172,11 @@ def _windows_fallback_encoding() -> str:
     enc = "cp1252"
     if os.name == "nt":
         try:
+            from runtime.config import no_window_kwargs
+
             res = subprocess.run(
                 ["chcp.com"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=0.5, check=False,
+                **no_window_kwargs(),
             )
             m = re.search(r"(\d{3,5})", res.stdout or "")
             if m:
@@ -585,6 +588,113 @@ def code_query(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
     return {"code_query": text, "next_offset": next_offset}
 
 
+def slice_file(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Structured file slicing for large JSONL/CSV/TSV/JSON/log/Markdown files."""
+    if not _enabled(env):
+        return {"error": "Code Mode is off."}
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return {"error": "slice_file requires a 'path' argument."}
+    root, _ = _root_for(args, env)
+    target = Path(raw_path).expanduser()
+    if not target.is_absolute():
+        target = root / target
+    if not target.is_file():
+        return {"error": f"File not found: {raw_path}"}
+    ext = target.suffix.lower()
+    cols = args.get("cols") if isinstance(args.get("cols"), list) else None
+    where = str(args.get("where") or "").strip()
+    group_by = str(args.get("group_by") or "").strip()
+    head_n = int(args["head"]) if isinstance(args.get("head"), int) and args["head"] > 0 else None
+    tail_n = int(args["tail"]) if isinstance(args.get("tail"), int) and args["tail"] > 0 else None
+    rows_spec = str(args.get("rows") or "").strip()
+
+    def _match_where(rec: Any) -> bool:
+        if not where:
+            return True
+        if "~" in where and "=" not in where.split("~", 1)[0]:
+            k, v = where.split("~", 1)
+            val = rec.get(k.strip(), "") if isinstance(rec, dict) else str(rec)
+            return v.strip().lower() in str(val).lower()
+        if "=" in where:
+            k, v = where.split("=", 1)
+            val = rec.get(k.strip(), "") if isinstance(rec, dict) else str(rec)
+            return str(val) == v.strip()
+        return where.lower() in str(rec).lower()
+
+    def _project(rec: Any) -> Any:
+        if not cols or not isinstance(rec, dict):
+            return rec
+        return {c: rec.get(c) for c in cols}
+
+    records: list[Any] = []
+    if ext in (".csv", ".tsv"):
+        import csv
+        delim = "\t" if ext == ".tsv" else ","
+        with target.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = csv.DictReader(fh, delimiter=delim)
+            for row in reader:
+                if _match_where(row):
+                    records.append(row)
+    elif ext == ".jsonl":
+        with target.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    obj = {"line": s}
+                if _match_where(obj):
+                    records.append(obj)
+    elif ext == ".json":
+        try:
+            data = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+        except ValueError as exc:
+            return {"error": f"Invalid JSON: {exc}"}
+        items = data if isinstance(data, list) else [data]
+        records = [x for x in items if _match_where(x)]
+    else:
+        with target.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh, 1):
+                s = line.rstrip("\r\n")
+                if not where or where.lower() in s.lower():
+                    records.append(f"{idx}: {s}")
+
+    total = len(records)
+    if group_by:
+        counts: dict[str, int] = {}
+        samples: dict[str, Any] = {}
+        for rec in records:
+            key = str(rec.get(group_by, "<missing>")) if isinstance(rec, dict) else str(rec)[:80]
+            counts[key] = counts.get(key, 0) + 1
+            if key not in samples:
+                samples[key] = _project(rec)
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:30]
+        summary = [{"value": k, "count": c, "sample": samples[k]} for k, c in ranked]
+        text = json.dumps({"path": str(target.name), "total_matched": total, "group_by": group_by, "groups": summary}, ensure_ascii=False, separators=(",", ":"))
+        return {"slice_file": text[:_QUERY_MAX_CHARS]}
+
+    if rows_spec and ":" in rows_spec:
+        a_s, b_s = rows_spec.split(":", 1)
+        start_i = max(0, int(a_s) - 1) if a_s.strip().isdigit() else 0
+        end_i = int(b_s) if b_s.strip().isdigit() else total
+        sliced = records[start_i:end_i]
+    elif tail_n is not None:
+        sliced = records[-tail_n:]
+    elif head_n is not None:
+        sliced = records[:head_n]
+    else:
+        sliced = records[:50]
+
+    projected = [_project(r) for r in sliced]
+    text = json.dumps({"path": str(target.name), "total_matched": total, "returned": len(projected), "rows": projected}, ensure_ascii=False, separators=(",", ":"))
+    if len(text) > _QUERY_MAX_CHARS:
+        text = text[:_QUERY_MAX_CHARS] + "\n... [truncated; narrow with head/tail/rows/cols/where/group_by]"
+    return {"slice_file": text}
+
+
 def dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any] | None:
     if action == "run_script":
         return run_script(args, env=env)
@@ -594,6 +704,8 @@ def dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = 
         return code_edit(args, env=env)
     if action == "code_query":
         return code_query(args, env=env)
+    if action == "slice_file":
+        return slice_file(args, env=env)
     if action in {"code_search_batch", "code_outline", "run_checks"}:
         from runtime import code_workflows
 
@@ -627,7 +739,7 @@ def format_response(action: str, payload: dict[str, Any]) -> str | None:
         if payload.get("stderr"):
             parts.append("--- stderr ---\n" + str(payload["stderr"]).rstrip())
         return "\n".join(p for p in parts if p)
-    for key in ("code_search", "code_edit", "code_query", "code_search_batch", "code_outline", "run_checks"):
+    for key in ("code_search", "code_edit", "code_query", "slice_file", "code_search_batch", "code_outline", "run_checks"):
         if action == key and key in payload:
             return str(payload[key])
     return None

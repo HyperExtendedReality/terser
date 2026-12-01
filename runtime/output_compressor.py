@@ -1259,7 +1259,9 @@ def run_codex_exec(args: list[str]) -> int:
         return 2
     argv = args[1:]
     try:
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True)
+        from runtime.config import no_window_kwargs
+
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, **no_window_kwargs())
     except OSError as exc:
         print(f"{argv[0]}: {exc}", file=sys.stderr)
         return 127 if isinstance(exc, FileNotFoundError) else 126

@@ -1109,7 +1109,9 @@ fn is_volatile_duration_unit(rest: &str) -> Option<usize> {
     }
     let tail = &rest[i..];
     for unit in ["seconds", "secs", "sec", "ms", "us", "ns", "µs", "s"] {
-        if tail.len() >= unit.len() && tail[..unit.len()].eq_ignore_ascii_case(unit) {
+        if tail.len() >= unit.len()
+            && tail.as_bytes()[..unit.len()].eq_ignore_ascii_case(unit.as_bytes())
+        {
             let after = i + unit.len();
             let boundary_ok =
                 after >= rest.len() || !rest.as_bytes()[after].is_ascii_alphanumeric();
@@ -1132,7 +1134,7 @@ fn normalize_volatile_for_delta(text: &str) -> String {
         // pid=1234 / pid: 1234 / pid 1234
         if i + 4 < n
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            && text[i..i + 3].eq_ignore_ascii_case("pid")
+            && bytes[i..i + 3].eq_ignore_ascii_case(b"pid")
             && matches!(bytes[i + 3], b'=' | b':' | b' ')
         {
             let mut j = i + 4;

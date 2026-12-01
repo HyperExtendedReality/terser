@@ -103,6 +103,7 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     "run_checks": {"args": '{"profiles": [{"name": "tests", "argv": ["python", "-m", "unittest"], "timeout": 60}]}', "desc": "Run independent named checks concurrently and return their exit status and diagnostics"},
     "code_edit": {"args": '{"edits": [{"path": "a.py", "old": "x", "new": "y"}, {"glob": "*.py", "pattern": "re", "repl": "r"}, {"symbol_id": "<id>", "source": "<code>"}], "apply": true, "verify": [{"name": "tests", "argv": ["python", "-m", "unittest"]}]}', "desc": "Stage batch exact, regex, or symbol edits, then show a diff or apply and run optional verification checks"},
     "code_query": {"args": '{"path": "package.json", "select": "dependencies.*", "offset": 0, "limit": 20} | {"path": "pyproject.toml", "outline": true}', "desc": "Select and page values from JSON/JSONL/TOML/CSV/INI by dotted path, or outline the keys"},
+    "slice_file": {"args": '{"path": "errors.jsonl", "group_by": "exc_type"} | {"path": "data.csv", "rows": "1:20", "cols": ["id","status"], "where": "status=err"}', "desc": "Slice/filter/group large JSONL, CSV, TSV, JSON, log, or Markdown files locally without loading the full file"},
     "fetch_and_index": {"args": '{"url": "https://...", "query": "<terms>"}', "desc": "Fetch a web page, archive it in sandbox.db, return its outline plus the sections matching query"},
     # Repository analysis (runtime/index_analysis.py); any graph/analysis action accepts path_prefix
     "get_hotspots": {"args": '{"repo": "<name>", "days": 90, "limit": 20}', "desc": "Files ranked by git churn x size"},
@@ -134,7 +135,7 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
 _ATLAS_ACTIONS = frozenset({"repo_atlas", "module_surface", "hot_neighbors", "record_project_fact"})
 
 _CODE_MODE_ACTIONS = frozenset({
-    "run_script", "code_search", "code_edit", "code_query", "code_search_batch", "code_outline", "run_checks",
+    "run_script", "code_search", "code_edit", "code_query", "slice_file", "code_search_batch", "code_outline", "run_checks",
 })
 _ANALYSIS_ACTIONS = frozenset({
     "get_hotspots", "get_symbol_history", "get_untested_symbols", "get_class_hierarchy",
@@ -1384,6 +1385,8 @@ def _native_scan_repo(root: Path, max_files: int = 5000) -> dict[str, dict[str, 
     if not exec_bin.is_file():
         return None
     try:
+        from runtime.config import no_window_kwargs
+
         proc = subprocess.run(
             [str(exec_bin), "scan-index", str(root), "--max-files", str(max(1, max_files))],
             capture_output=True,
@@ -1391,6 +1394,7 @@ def _native_scan_repo(root: Path, max_files: int = 5000) -> dict[str, dict[str, 
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            **no_window_kwargs(),
         )
         if proc.returncode != 0 or not proc.stdout:
             return None
@@ -1862,9 +1866,12 @@ def refresh_on_read(slug: str, meta: dict[str, Any], *, env: dict[str, str] | No
         _REFRESH_COOLDOWN[slug] = (now, "undetermined")
         return "undetermined"
     try:
+        from runtime.config import no_window_kwargs
+
         proc = subprocess.run(
             ["git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
             cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=1.5, check=False,
+            **no_window_kwargs(),
         )
         if proc.returncode != 0:
             _REFRESH_COOLDOWN[slug] = (now, "undetermined")
@@ -2528,11 +2535,13 @@ def _action_check_safe(ctx: _GraphCtx, action: str, args: dict[str, Any]) -> dic
 
 def _git(root: Path, argv: list[str]) -> str | None:
     import subprocess
+    from runtime.config import no_window_kwargs
 
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), *argv],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+            **no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

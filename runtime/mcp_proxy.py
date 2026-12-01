@@ -284,10 +284,11 @@ class _Proxy:
         args = params.get("arguments", {})
         error = "Expected tool arguments to be an object."
         if isinstance(args, dict) and name == mcp_deferred.SEARCH:
-            query, exact = args.get("query", ""), args.get("tool", "")
+            query, exact, batch = args.get("query", ""), args.get("tool", ""), args.get("tools")
             limit, offset = args.get("limit", 6), args.get("offset", 0)
-            error = "Use a tool name or query, a limit from 1 to 12 and a non-negative offset."
-            if (isinstance(query, str) and len(query) <= 512 and isinstance(exact, str)
+            error = "Use a tool name, tools list, or query, a limit from 1 to 12 and a non-negative offset."
+            batch_ok = batch is None or (isinstance(batch, list) and len(batch) <= 8 and all(isinstance(t, str) for t in batch))
+            if (isinstance(query, str) and len(query) <= 512 and isinstance(exact, str) and batch_ok
                     and type(limit) is int and 1 <= limit <= 12 and type(offset) is int and offset >= 0):
                 with self.lock:
                     catalog, generation = self.catalog, self.catalog_generation
@@ -302,9 +303,14 @@ class _Proxy:
                     return None
         elif isinstance(args, dict) and name == mcp_deferred.CALL:
             tool, arguments, pointer = args.get("tool"), args.get("arguments", {}), args.get("select", "")
-            error = "Provide a tool name, arguments object, and optional JSON Pointer (e.g. /items/0/id)."
-            if (isinstance(tool, str) and tool and isinstance(arguments, dict) and isinstance(pointer, str)
-                    and len(pointer) <= 512 and (not pointer or re.fullmatch(r"/(?:[^~]|~[01])*", pointer))):
+            error = "Provide a tool name, arguments object, and optional JSON Pointer(s) (e.g. /items/*/id)."
+            _ptr_re = re.compile(r"/(?:[^~]|~[01])*")
+            ptr_ok = (
+                (isinstance(pointer, str) and len(pointer) <= 512 and (not pointer or bool(_ptr_re.fullmatch(pointer))))
+                or (isinstance(pointer, list) and 1 <= len(pointer) <= 12
+                    and all(isinstance(p, str) and len(p) <= 512 and bool(_ptr_re.fullmatch(p)) for p in pointer))
+            )
+            if isinstance(tool, str) and tool and isinstance(arguments, dict) and ptr_ok:
                 with self.lock:
                     known = self.catalog is not None and tool in self.catalog
                     if known:
@@ -450,7 +456,11 @@ class _Proxy:
         return (json.dumps(dict(msg, result=new), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
     def run(self) -> int:
-        child = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None)
+        from runtime.config import no_window_kwargs
+
+        child = subprocess.Popen(
+            self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, **no_window_kwargs()
+        )
         threading.Thread(target=self._client_to_server, args=(child,), daemon=True).start()
         assert child.stdout is not None
         for raw in child.stdout:
@@ -484,7 +494,9 @@ def main(argv: list[str] | None = None) -> int:
         print("Usage: mcp_proxy.py [--defer-tools | --eager-tools | --lazy-tools | --no-desc] -- <server command> [args...]", file=sys.stderr)
         return 2
     if os.environ.get("TERSER_DISABLE") == "1":
-        return subprocess.call(args)
+        from runtime.config import no_window_kwargs
+
+        return subprocess.call(args, **no_window_kwargs())
     return _Proxy(args, lazy_tools="--lazy-tools" in flags, keep_desc="--no-desc" in flags,
                   defer_tools=not flags or "--defer-tools" in flags).run()
 

@@ -867,7 +867,8 @@ def check_read(
                 f"[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} "
                 "Reuse the content already in context, or retry to refresh (e.g. after /compact)."
             )
-            record_savings("read_dedup", st.st_size, len(reason), host=host, detail=basename, env=env)
+            dedup_raw = _estimate_slice_bytes(target, st.st_size, start_line, end_line)
+            record_savings("read_dedup", dedup_raw, len(reason), host=host, detail=basename, env=env)
             record_funnel_event("t0", "served", host=host, env=env)
             return {"action": "deny", "reason": reason}
         _note_retry(prev, soft_denies, host, env)
@@ -937,7 +938,8 @@ def check_read(
                     f"[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} "
                     "Reuse the content already in context, or retry to refresh (e.g. after /compact)."
                 )
-                record_savings("read_dedup", len(raw_bytes), len(reason), host=host, detail=basename, env=env)
+                dedup_raw = _slice_bytes(raw_bytes, start_line, end_line)
+                record_savings("read_dedup", dedup_raw, len(reason), host=host, detail=basename, env=env)
                 record_funnel_event("t0", "served", host=host, env=env)
                 return {"action": "deny", "reason": reason}
             _note_retry(prev, soft_denies, host, env)
@@ -1106,12 +1108,13 @@ def check_read(
             existing_ivs = prev["intervals"]
         else:
             existing_ivs = [[prev.get("start") or 1, prev.get("end")]]
-    merged_ivs = _merge_intervals(existing_ivs, start_line, end_line)
+    rec_end = _host_capped_end_line(raw_bytes, start_line, end_line, host)
+    merged_ivs = _merge_intervals(existing_ivs, start_line, rec_end)
     if len(merged_ivs) == 1:
         legacy_start = None if (merged_ivs[0][0] == 1 and merged_ivs[0][1] is None) else merged_ivs[0][0]
         legacy_end = merged_ivs[0][1]
     else:
-        legacy_start, legacy_end = start_line, end_line
+        legacy_start, legacy_end = start_line, rec_end
 
     entry: dict[str, Any] = {
         "sha": sha,
@@ -1129,6 +1132,54 @@ def check_read(
     reads[key] = entry
     _save_store(session_id, store, now, env)
     return None
+
+
+def _slice_bytes(raw_bytes: bytes, start_line: int | None, end_line: int | None) -> int:
+    """Return byte length of the requested 1-based inclusive line slice (or whole file if unranged)."""
+    if start_line is None and end_line is None:
+        return len(raw_bytes)
+    lines = raw_bytes.splitlines(keepends=True)
+    s = max(1, start_line or 1)
+    e = min(len(lines), end_line) if end_line is not None else len(lines)
+    if s > e:
+        return 0
+    return sum(len(ln) for ln in lines[s - 1 : e])
+
+
+def _estimate_slice_bytes(target: Path, file_size: int, start_line: int | None, end_line: int | None) -> int:
+    if start_line is None and end_line is None:
+        return file_size
+    try:
+        return _slice_bytes(target.read_bytes(), start_line, end_line)
+    except OSError:
+        return file_size
+
+
+def _host_capped_end_line(raw_bytes: bytes, start_line: int | None, end_line: int | None, host: str) -> int | None:
+    """Cap recorded end_line when a host (e.g. Antigravity's 800-line / 46KB cap) will truncate the read."""
+    if host != "antigravity":
+        return end_line
+    max_lines = 800
+    max_bytes = 44000
+    if len(raw_bytes) <= max_bytes and raw_bytes.count(b"\n") + 1 <= max_lines:
+        return end_line
+    lines = raw_bytes.splitlines(keepends=True)
+    total = len(lines)
+    s = max(1, start_line or 1)
+    e = min(total, end_line) if end_line is not None else total
+    if s > e:
+        return end_line
+    acc_bytes = 0
+    acc_lines = 0
+    last_fit = s
+    for idx in range(s, e + 1):
+        ln_len = len(lines[idx - 1])
+        if acc_lines >= max_lines or (acc_lines > 0 and acc_bytes + ln_len > max_bytes):
+            return last_fit
+        acc_bytes += ln_len
+        acc_lines += 1
+        last_fit = idx
+    return end_line
 
 
 def seed_after_write(

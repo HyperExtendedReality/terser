@@ -356,7 +356,7 @@ export const register: Register = on => {
         {s?.error && <Text color="warning" wrap="wrap">Session telemetry is limited. {s.error}</Text>}
 
         <Box flexDirection="row" flexWrap="wrap" columnGap={1} rowGap={1} marginBottom={1}>
-          {tile(retained ? 'Retained savings' : 'Session savings', saved == null ? '—' : tok(saved), `Estimated tokens${savingsMeta(s?.saved_usd)}`, 'success')}
+          {tile(retained ? 'Retained savings' : 'Session savings', saved == null ? '—' : tok(saved), `Estimated tokens${savingsMeta(retained ? data.lifetime?.saved_usd : (s?.saved_usd ?? data.lifetime?.saved_usd))}`, 'success')}
           {tile('Context used', pct(s?.ctx_fill), contextMeta || (s?.ctx_fill == null ? 'Awaiting context' : ''), ctxColor(s?.ctx_fill))}
           {tile('Est. API cost', usd(s?.cost_usd), s?.turns == null ? 'Awaiting usage' : `${tok(promptTok)} in · ${tok(s.output_tok)} out`)}
           {tile('Session quality', grade?.letter ?? '—', grade ? `${grade.score} / 100` : 'Awaiting turns', gradeColor(grade?.letter))}

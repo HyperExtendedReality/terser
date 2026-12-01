@@ -108,7 +108,9 @@ def _run_ytdlp(vid: str, out_dir: Path, timeout: float) -> str:
         "-o", str(out_dir / "%(id)s.%(ext)s"), f"https://www.youtube.com/watch?v={vid}",
     ]
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        from runtime.config import no_window_kwargs
+
+        proc = subprocess.run(args, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, **no_window_kwargs())
     except subprocess.TimeoutExpired:
         return f"yt-dlp timed out after {int(timeout)} s"
     except OSError as exc:

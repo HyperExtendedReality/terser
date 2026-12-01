@@ -730,7 +730,7 @@ def hud_session_cost(st: SessionStats, cfg: dict[str, Any], fallback: dict[str, 
         on = datetime.fromtimestamp(ts, timezone.utc).date() if ts else None
         base = api_rates(model, on=on, context_tokens=inp + cr + cw)
         if base is None and cfg.get("price_input_per_mtok") is None:
-            return None
+            base = _model_pricing_defaults(model)
         rate = pricing(cfg, model=model, base=base)
         pin = rate["price_input_per_mtok"]
         long_mult = float(rate.get("cache_write_1h_mult", 2.0 if model.lower().startswith("claude-") else rate["cache_write_mult"]))
