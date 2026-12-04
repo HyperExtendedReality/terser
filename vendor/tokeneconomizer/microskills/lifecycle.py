@@ -107,9 +107,15 @@ class Lifecycle:
             if fired:
                 self.fire_num += 1
         if verdict == "confirm":
-            self.confirms.append((now, sorted(files)))
+            # Repeated copies from one task are one observation, not independent evidence.
+            same = next((k for k, (i, _) in enumerate(self.confirms) if i == now), None)
+            if same is None:
+                self.confirms.append((now, sorted(files)))
+            else:
+                self.confirms[same] = (now, sorted(set(self.confirms[same][1]) | set(files)))
         elif verdict == "contradict":
-            self.contradicts.append(now)
+            if now not in self.contradicts:
+                self.contradicts.append(now)
         if self.state == "CANDIDATE":
             if self._drifted_confirms() >= K_PROMOTE:
                 self.state, self.promoted_at = "ACTIVE", now

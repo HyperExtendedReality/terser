@@ -69,3 +69,15 @@ const msg = p.pyError('Traceback\n  File "C:\\secret\\dir\\cli.py", line 9, in m
 assert.equal(msg, 'ValueError: boom (cli.py:9)')
 assert.ok(!msg.includes('secret'))
 console.log('HUD pure checks passed')
+
+// cache countdown: unknown stays unknown, monotone decrease, clamps at expiry, backwards clock never extends
+const g = 1_000_000
+assert.equal(p.cacheRemaining(null, g, g * 1000), null)
+assert.equal(p.cacheRemaining(120, null, g * 1000), null)
+assert.equal(p.cacheRemaining(120, g, (g + 30) * 1000), 90)
+assert.equal(p.cacheRemaining(120, g, (g + 500) * 1000), 0, 'expired clamps at zero')
+assert.equal(p.cacheRemaining(120, g, (g - 3600) * 1000), 120, 'clock moved backwards does not extend')
+assert.equal(p.cacheRemaining(NaN, g, g * 1000), null)
+// a new turn's feed re-anchors the countdown
+assert.equal(p.cacheRemaining(300, g + 500, (g + 510) * 1000), 290)
+console.log('HUD cache countdown checks passed')

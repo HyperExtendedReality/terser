@@ -27,6 +27,23 @@ class WinnowFilters(unittest.TestCase):
         self.assertTrue(result['truncated'])
         self.assertEqual(result['matched_count'], 3)
 
+    def test_ranking_is_stable_and_filters_only_subset_the_unfiltered_order(self):
+        base = self.call([{'field': 'name', 'op': 'contains', 'value': 'alpha'}])
+        again = self.call([{'field': 'name', 'op': 'contains', 'value': 'alpha'}])
+        self.assertEqual([s['id'] for s in base['symbols']], [s['id'] for s in again['symbols']])
+        narrowed = self.call([{'field': 'name', 'op': 'contains', 'value': 'alpha'},
+                              {'field': 'kind', 'op': 'eq', 'value': 'function'}])
+        order = {s['id']: i for i, s in enumerate(base['symbols'])}
+        narrowed_ids = [s['id'] for s in narrowed['symbols']]
+        self.assertTrue(set(narrowed_ids) < set(order))
+        self.assertEqual(narrowed_ids, sorted(narrowed_ids, key=order.get))  # relative order preserved
+
+    def test_churn_filter_uses_known_values_and_reports_unknown(self):
+        with patch('runtime.index_analysis._churn', return_value={'src/a.py': 7}), patch('runtime.index_analysis._test_globs', return_value=[]), patch('runtime.index_analysis.index_graph._evidence', return_value=(set(), {})):
+            result = winnow_symbols(self.ctx, {'filters': [{'field': 'churn', 'op': 'gte', 'value': 5}]})
+        self.assertEqual([s['id'] for s in result['symbols']], ['a'])
+        self.assertIn('unknown_filter_values', result)
+
     def test_direct_calls_report_provenance_and_unknown_absence(self):
         from runtime.index_graph import Edge
         edge = Edge('a', 'b', 'calls', 'src/a.py', 2, 'python-ast')
@@ -60,6 +77,25 @@ class WinnowFilters(unittest.TestCase):
             self.assertEqual([x['id'] for x in result['symbols']], ['first'])
             self.assertEqual(result['unknown_filter_values'], 2)
             self.assertEqual(result['symbols'][0]['filter_evidence'][0]['source'], 'live-python-ast')
+
+    def test_live_annotation_scan_for_other_languages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'A.java').write_text('@Service\n@Transactional(readOnly = true)\npublic class A {}\n\nclass B {}\n', encoding='utf-8')
+            Path(tmp, 'm.rs').write_text('#[test]\nfn t() {}\n#[inline] fn u() {}\n', encoding='utf-8')
+            self.ctx.root = tmp
+            self.ctx.symbols = [
+                {'id':'a','name':'A','file':'A.java','start_line':3},
+                {'id':'b','name':'B','file':'A.java','start_line':5},
+                {'id':'t','name':'t','file':'m.rs','start_line':2},
+                {'id':'u','name':'u','file':'m.rs','start_line':3},
+            ]
+            result = self.call([{'field':'decorator','op':'eq','value':'Transactional'}])
+            self.assertEqual([x['id'] for x in result['symbols']], ['a'])
+            self.assertEqual(result['symbols'][0]['filter_evidence'][0]['source'], 'live-source-scan')
+            result = self.call([{'field':'decorator','op':'eq','value':'test'}])
+            self.assertEqual([x['id'] for x in result['symbols']], ['t'])
+            # inline attribute on the declaration line makes absence unknown, not false
+            self.assertGreaterEqual(result['unknown_filter_values'], 1)
 
     def test_live_decorator_read_cannot_escape_root(self):
         with tempfile.TemporaryDirectory() as tmp:

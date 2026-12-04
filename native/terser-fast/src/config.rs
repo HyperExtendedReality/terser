@@ -594,7 +594,13 @@ pub fn record_savings(
         let _ = fs::create_dir_all(parent);
     }
     maybe_rotate_savings(&log);
-    let trunc_detail: String = detail.chars().take(100).collect();
+    // Strip private regions and redact before clipping; strict mode drops flagged detail.
+    let trunc_detail: String =
+        if crate::redaction::blocks_sensitive_persistence(detail, load_config().sensitive_persistence_guard) {
+            String::new()
+        } else {
+            crate::redaction::redact_with_options(detail, true).chars().take(100).collect()
+        };
     let ts = (now_secs() * 10.0).round() / 10.0;
     let mut entry = json!({
         "ts": ts,

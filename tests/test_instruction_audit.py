@@ -63,6 +63,20 @@ class InstructionAuditTests(unittest.TestCase):
             self.assertIn('b/AGENTS.md:1', repeated)
             self.assertIn('whether these files apply', repeated)
 
+    def test_scope_overlap_and_per_file_tokens_are_reported_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'sub').mkdir()
+            body = 'Prefer small focused changes in this repository' + chr(10)
+            for p in ('AGENTS.md', 'CLAUDE.md', 'sub/AGENTS.md'):
+                (root / p).write_text(body, encoding='utf-8')
+            report = audit_workspace(tmp, home=root / 'home')
+            self.assertTrue(any('SCOPE OVERLAP' in w for w in report['warnings']))
+            self.assertTrue(all(f['tokens'] > 0 for f in report['files']))
+            self.assertEqual(report['scoped_files'][0]['path'], 'sub/AGENTS.md')
+            for p in ('AGENTS.md', 'CLAUDE.md', 'sub/AGENTS.md'):
+                self.assertEqual((root / p).read_text(encoding='utf-8'), body)
+
 
 if __name__ == '__main__':
     unittest.main()

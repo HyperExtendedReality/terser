@@ -1386,6 +1386,7 @@ def compress_output(
             host=host,
             detail=command[:60] or "output",
             env=env,
+            archive_id=archive_id or "",
         )
     stats: dict[str, Any] = {"raw_chars": raw_len, "served_chars": len(cur), "archive_id": archive_id}
     if token_info is not None:

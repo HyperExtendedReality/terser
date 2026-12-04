@@ -14,6 +14,10 @@ use std::io::{Read, Write};
 
 #[path = "index_kernels.rs"]
 mod index_kernels;
+#[path = "estimate.rs"]
+mod estimate;
+#[path = "archive_kernels.rs"]
+mod archive_kernels;
 
 pub const MAX_REGEX_LINE: usize = 4096;
 const MAX_PROGRAM: usize = 4000;
@@ -22,7 +26,7 @@ const MAX_JSON_DEPTH: usize = 200;
 const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CRITICAL: usize = 200;
 
-const KERNELS: [&str; 11] = [
+const KERNELS: [&str; 14] = [
     "split_identifier",
     "rank_bm25",
     "dedupe_log_lines",
@@ -34,6 +38,9 @@ const KERNELS: [&str; 11] = [
     "sha256_files",
     "tokenize_rows",
     "fuzzy_expand",
+    "archive_prepare",
+    "archive_digests",
+    "estimate_tokens",
 ];
 
 /// Entry point for `terser-fast kernel <name>`; returns the process exit code.
@@ -119,6 +126,16 @@ pub fn dispatch(name: &str, raw: &str) -> Result<Value, String> {
             &as_str_vec(&g("tokens")),
             &as_str_vec(&g("vocab")),
         )),
+        "archive_prepare" => Ok(archive_kernels::archive_prepare(
+            &sget(&req, "text"),
+            req.get("command").and_then(Value::as_bool).unwrap_or(false),
+        )),
+        "archive_digests" => Ok(json!(archive_kernels::archive_digests(&as_str_vec(&g("texts"))))),
+        "estimate_tokens" => {
+            let table = g("table");
+            let texts = as_str_vec(&g("texts"));
+            Ok(estimate::estimate_batch(&texts, &sget(&req, "model"), &table))
+        }
         _ => Err(format!("unknown kernel {name}")),
     }
 }

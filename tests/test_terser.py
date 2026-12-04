@@ -2021,7 +2021,14 @@ class NativeGateAndWorkerTests(unittest.TestCase):
         self.assertFalse(self._delegated(), "no code index on disk -> nothing to answer")
         (self.state / "code-index").mkdir(parents=True)
         (self.state / "code-index" / "demo.meta.json").write_text("{}", encoding="utf-8")
+        # An index that does not belong to this workspace is answered natively (nothing to do).
         self._run("PreToolUse", {"session_id": "g", "tool_name": "Grep", "tool_input": {"pattern": "def main"}}, script=self.probe)
+        self.assertFalse(self._delegated(), "index for another workspace -> Python would do nothing")
+        # Anything the native index answer cannot prove identical to Python (.contextignore) delegates.
+        ws = self.tmp / "ws"
+        ws.mkdir()
+        (ws / ".contextignore").write_text("build/\n", encoding="utf-8")
+        self._run("PreToolUse", {"session_id": "g", "cwd": str(ws), "tool_name": "Grep", "tool_input": {"pattern": "def main"}}, script=self.probe)
         self.assertTrue(self._delegated())
 
         self._run("UserPromptSubmit", {"session_id": "p1", "prompt": "hi"}, script=self.probe)

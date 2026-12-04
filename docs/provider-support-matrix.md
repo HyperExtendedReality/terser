@@ -27,6 +27,17 @@ documentation before use. No adapter reads credentials or opens a network connec
 | Programmatic broker | `mcp_broker` | Per-call authorization (injected authorizer or `mcp_policy`, fail-closed), bounded concurrency/calls/deadline/output, audit. A denial carries `fallback: "expose_individually"` when the policy or an unavailable policy module says host per-tool approval should be used instead. The broker does not itself switch the server to eager mode. |
 | OpenAPI operation index | `index_openapi` | Local, bounded, local `$ref` only, no endpoint execution; owned by the index workstream. |
 
+## Tradeoffs
+
+| Path | Per-tool approval | Needs request ownership | Token effect | Fallback |
+|---|---|---|---|---|
+| Provider-native tool search | provider/host; verify | yes | unmeasured; measure billed usage | proxy, then eager |
+| Local deferred proxy | wrapper-level unless `mcp_policy` active | no | fewer schemas, extra round trips | eager |
+| Eager tools | per tool (host) | no | full declarations every turn | none |
+
+Benchmark figures are comparable only for matched tasks, models and cache state; sibling-project numbers are not
+Terser results. `terse doctor` shows the selected path (`MCP path`, `Provider path`) with fallback reasons.
+
 ## Not provided
 
 Live API calls, SDK installation, automatic wiring of adapters into hooks or CLI, and any

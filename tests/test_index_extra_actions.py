@@ -111,6 +111,14 @@ class PreviewTests(unittest.TestCase):
         self.assertTrue(syn["syntax_errors"])
         self.assertIn("error", index_preview.preview_edit(self.FILES, []))
 
+    def test_size_and_count_caps(self):
+        big = 'x = 1' + chr(10) + 'y = 2' * index_preview.MAX_EDIT_BYTES
+        r = index_preview.preview_edit(self.FILES, [{'file': 'lib.py', 'content': big}])
+        self.assertFalse(r['applied'])
+        self.assertTrue(any('size cap' in e for e in r['edit_errors']), r)
+        many = [{'file': 'lib.py', 'old': 'return 1', 'new': 'return 1'}] * (index_preview.MAX_EDITS + 1)
+        self.assertIn('error', index_preview.preview_edit(self.FILES, many))
+
     def test_non_python_unknown(self):
         r = index_preview.preview_edit({"a.js": "x"}, [{"file": "a.js", "content": "y"}])
         self.assertIn("unknown", r["files"][0]["symbols"])

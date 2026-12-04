@@ -110,11 +110,18 @@ def correct(store, memory_id: str, **changes: Any) -> dict[str, Any] | None:
     return inspect(store, memory_id)
 
 
-def promote(store, memory_id: str, *, promoted_by: str) -> dict[str, Any] | None:
-    """Explicit trusted promotion; refused unless the source type is in the trusted hierarchy."""
+def promote(store, memory_id: str, *, promoted_by: str, verify: bool = False) -> dict[str, Any] | None:
+    """Explicit trusted promotion; refused unless the source type is in the trusted hierarchy.
+
+    With ``verify=True`` a file-backed source must still exist in the workspace and match its recorded
+    revision, otherwise promotion is refused (and the record goes stale)."""
     who = _norm(promoted_by)
     if not who:
         raise ValueError("promoted_by is required")
+    if verify:
+        checked = validate_source(store, memory_id)
+        if checked is not None and checked["valid"] is False:
+            raise ValueError(f"Source verification failed: {checked['reason']}")
     with store._connect(write=True) as db:
         row = db.execute("SELECT * FROM memory_authority WHERE memory_id=?", (memory_id,)).fetchone()
         if row is None or row["status"] != "active":
@@ -151,6 +158,91 @@ def refresh_source(store, source_ref: str, current_revision: str) -> list[str]:
             _log(db, row[0], "stale:source revision changed")
             out.append(row[0])
     return out
+
+
+FILE_SOURCE_TYPES = frozenset({"repo_rule_file", "config"})
+_MAX_SOURCE_BYTES = 2_000_000
+
+
+def file_revision(data: bytes) -> str:
+    """Revision label for file-backed sources: first 16 hex chars of SHA-256 of the bytes."""
+    import hashlib
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def _resolve_source(root: str, ref: str):
+    """Resolve a recorded (case-folded) workspace-relative reference to a real file inside `root`.
+
+    Returns (path|None, problem|None). Absolute paths, `..` escapes and symlink escapes are refused."""
+    import os
+    from pathlib import Path
+    if not ref or os.path.isabs(ref) or ref.startswith(("/", "\\")) or (len(ref) > 1 and ref[1] == ":"):
+        return None, "source reference must be workspace-relative"
+    base = Path(root).resolve()
+    cur = base
+    for part in Path(ref.replace("\\", "/")).parts:
+        if part in ("", ".", ".."):
+            return None, "source reference escapes workspace" if part == ".." else "invalid source reference"
+        try:
+            names = os.listdir(cur)
+        except OSError:
+            return None, "source inaccessible"
+        hit = next((n for n in sorted(names) if n.casefold() == part.casefold()), None)
+        if hit is None:
+            return None, "source inaccessible"
+        cur = cur / hit
+    try:
+        real = cur.resolve()
+        real.relative_to(base)
+    except (OSError, ValueError):
+        return None, "source escapes workspace"
+    return (real, None) if real.is_file() else (None, "source inaccessible")
+
+
+def validate_source(store, memory_id: str) -> dict[str, Any] | None:
+    """Verify a file-backed record's source still exists in the workspace and matches its recorded revision.
+
+    On any mismatch (missing, unreadable, escaping, oversized, or changed) the active record becomes `stale`
+    and stops governing; nothing is promoted or granted. Non-file sources are reported as `unverifiable`."""
+    info = inspect(store, memory_id)
+    if info is None:
+        return None
+    if info["source_type"] not in FILE_SOURCE_TYPES:
+        return {"memory_id": memory_id, "valid": None, "reason": "unverifiable: source type is not file-backed"}
+    path, problem = _resolve_source(store.workspace, info["source_ref"])
+    if path is not None:
+        try:
+            if path.stat().st_size > _MAX_SOURCE_BYTES:
+                problem = "source too large to verify"
+            else:
+                current = file_revision(path.read_bytes())
+                if (info["source_revision"] or "") != current:
+                    problem = "source revision changed"
+        except OSError:
+            problem = "source inaccessible"
+    if problem is None:
+        return {"memory_id": memory_id, "valid": True, "reason": "source matches recorded revision"}
+    if info["status"] == "active":
+        with store._connect(write=True) as db:
+            db.execute("UPDATE memory_authority SET status='stale', updated_at=? WHERE memory_id=? AND status='active'",
+                       (time.time_ns(), memory_id))
+            _log(db, memory_id, "stale:" + problem)
+    return {"memory_id": memory_id, "valid": False, "reason": problem}
+
+
+def supersede(store, old_id: str, new_id: str) -> bool:
+    """Mark `old_id` superseded by `new_id` (same workspace store). Superseded records never govern."""
+    if old_id == new_id:
+        raise ValueError("a record cannot supersede itself")
+    with store._connect(write=True) as db:
+        new = db.execute("SELECT status FROM memory_authority WHERE memory_id=?", (new_id,)).fetchone()
+        old = db.execute("SELECT status FROM memory_authority WHERE memory_id=?", (old_id,)).fetchone()
+        if new is None or old is None or new["status"] != "active" or old["status"] in ("revoked", "superseded"):
+            return False
+        db.execute("UPDATE memory_authority SET status='superseded', updated_at=? WHERE memory_id=?",
+                   (time.time_ns(), old_id))
+        _log(db, old_id, "superseded_by:" + new_id)
+        return True
 
 
 def inspect(store, memory_id: str, *, history: bool = False) -> dict[str, Any] | None:
@@ -256,6 +348,8 @@ def check(store, *, actor: str = "*", resource: str = "*", action: str = "*",
         base["truncated"] = any(count > _MAX_LIST for count in counts.values())
         for key in counts:
             base[key] = base[key][:_MAX_LIST]
+        for item in base["governing"]:  # evidence for each displayed governing record (bounded)
+            item["evidence"] = store.provenance(item["id"])[:5]
         base["unresolved"] = base["unresolved"][:_MAX_LIST]
         for conflict in base["conflicts"]:
             conflict["ids"] = conflict["ids"][:_MAX_LIST]

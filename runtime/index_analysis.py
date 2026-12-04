@@ -102,6 +102,56 @@ def _python_decorators(root: Path, rel: str) -> dict[tuple[int, str], tuple[list
     return result
 
 
+_ANNOTATION_EXTS = {'.js': 'at', '.jsx': 'at', '.ts': 'at', '.tsx': 'at', '.mjs': 'at', '.java': 'at',
+                    '.kt': 'at', '.scala': 'at', '.swift': 'at', '.rs': 'rust', '.cs': 'cs'}
+_AT_RE = re.compile(r"^@([A-Za-z_$][\w$.]*)")
+_RUST_ATTR_RE = re.compile(r"^#!?\[\s*([A-Za-z_][\w:]*)")
+_CS_ATTR_RE = re.compile(r"^\[\s*([A-Za-z_][\w.]*)")
+
+
+def _source_decorators(root: Path, rel: str, start_line: Any) -> tuple[list[str], bool] | None:
+    """Bounded line scan for annotation-style decorators above a symbol (JS/TS, Java, Kotlin, Rust, C#...).
+
+    Returns (names, complete) or None when evidence is unavailable. Complete is False when the
+    declaration line itself carries an inline annotation or a line could not be parsed.
+    """
+    kind = _ANNOTATION_EXTS.get(Path(rel).suffix.lower())
+    if kind is None or not isinstance(start_line, int) or start_line < 1:
+        return None
+    try:
+        base = root.resolve()
+        path = (base / rel).resolve()
+        if not path.is_relative_to(base) or path.stat().st_size > 1_000_000:
+            return None
+        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+    except (OSError, ValueError):
+        return None
+    if start_line > len(lines):
+        return None
+    rx = {'at': _AT_RE, 'rust': _RUST_ATTR_RE, 'cs': _CS_ATTR_RE}[kind]
+    names: list[str] = []
+    complete = rx.match(lines[start_line - 1].strip()) is None
+    i = start_line - 2
+    scanned = 0
+    while i >= 0 and scanned < 32:
+        text = lines[i].strip()
+        scanned += 1
+        i -= 1
+        if not text or text.startswith(('//', '/*', '*', '#!')) and not rx.match(text):
+            if not text:
+                break
+            continue
+        m = rx.match(text)
+        if m is None:
+            if text.startswith((')', ',', '}', ']')) or text.endswith(('(', ',')):
+                complete = False  # multi-line annotation arguments: names above may be missed
+                continue
+            break
+        names.append(m.group(1))
+    names.reverse()
+    return names, complete
+
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
@@ -1317,6 +1367,7 @@ def winnow_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 decorators = sym.get("decorators")
                 complete = True
                 live = False
+                live_source = "live-python-ast"
                 if decorators is None and rel.endswith('.py'):
                     if rel not in decorator_cache:
                         if len(decorator_cache) >= 32:
@@ -1329,6 +1380,12 @@ def winnow_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                     if item is not None:
                         decorators, complete = item
                         live = True
+                elif decorators is None and Path(rel).suffix.lower() in _ANNOTATION_EXTS:
+                    item = _source_decorators(Path(ctx.root), rel, sym.get('start_line'))
+                    if item is not None:
+                        decorators, complete = item
+                        live = True
+                        live_source = "live-source-scan"
                 if not isinstance(decorators, (list, tuple)) or any(not isinstance(x, str) for x in decorators):
                     missing = True
                     matched = False
@@ -1341,7 +1398,7 @@ def winnow_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                     break
                 if live:
                     filter_evidence.append({"field": "decorator", "file": rel,
-                                            "line": sym.get("start_line"), "source": "live-python-ast"})
+                                            "line": sym.get("start_line"), "source": live_source})
                 continue
             if field == "fan_in":
                 actual = fan_in.get(str(sym.get("id") or ""), 0)  # inferred edges: a floor, not a proof

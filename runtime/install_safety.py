@@ -58,6 +58,19 @@ def preflight(targets: Iterable[Path], env: Mapping[str, str] | None = None) -> 
     return problems
 
 
+def _lock_owner_alive(lock: Path) -> bool:
+    """False only when the lock names a pid that is verifiably gone (interrupted installer)."""
+    try:
+        pid = int(lock.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return True  # unknown owner: stay conservative until the stale timeout
+    try:
+        from runtime.edit_journal import _pid_alive
+        return _pid_alive(pid)
+    except Exception:
+        return True
+
+
 @contextmanager
 def install_lock(env: Mapping[str, str] | None = None) -> Iterator[Path]:
     """Exclusive installer lock; stale locks (older than 10 min) are replaced."""
@@ -75,7 +88,7 @@ def install_lock(env: Mapping[str, str] | None = None) -> Iterator[Path]:
                 age = time.time() - lock.stat().st_mtime
             except OSError:
                 continue
-            if age < LOCK_STALE_S:
+            if age < LOCK_STALE_S and _lock_owner_alive(lock):
                 raise InstallBusy("another Terser install is running")
             try:
                 lock.unlink()
@@ -93,11 +106,29 @@ def install_lock(env: Mapping[str, str] | None = None) -> Iterator[Path]:
 
 
 class Transaction:
-    """Snapshot files before writing; ``rollback`` restores them (and deletes files that were new)."""
+    """Snapshot files before writing; ``rollback`` restores them (and deletes files that were new).
 
-    def __init__(self) -> None:
+    With ``journal`` (a directory) every snapshot is also persisted before the first write, so a
+    killed installer can be undone later by ``recover_interrupted``."""
+
+    def __init__(self, journal: Path | None = None) -> None:
         self._snap: dict[Path, bytes | None] = {}
         self.written: list[Path] = []
+        self.journal = Path(journal) if journal is not None else None
+        self._manifest: dict[str, Any] = {"pid": os.getpid(), "ts": time.time(), "files": []}
+
+    def _journal_entry(self, path: Path, data: bytes | None) -> None:
+        if self.journal is None:
+            return
+        self.journal.mkdir(parents=True, exist_ok=True)
+        backup = None
+        if data is not None:
+            backup = f"{len(self._manifest['files'])}.bak"
+            (self.journal / backup).write_bytes(data)
+        self._manifest["files"].append({"path": str(path), "backup": backup})
+        tmp = self.journal / "manifest.json.tmp"
+        tmp.write_text(json.dumps(self._manifest), encoding="utf-8")
+        os.replace(tmp, self.journal / "manifest.json")
 
     def snapshot(self, path: Path) -> None:
         path = Path(path)
@@ -107,6 +138,7 @@ class Transaction:
             self._snap[path] = path.read_bytes()
         except OSError:
             self._snap[path] = None
+        self._journal_entry(path, self._snap[path])
 
     def write(self, path: Path, text: str, validate: Callable[[str], bool] | None = None) -> None:
         """Stage to a temp file, validate, then atomically replace."""
@@ -132,19 +164,78 @@ class Transaction:
                     path.write_bytes(data)
             except OSError:
                 failed.append(path.name)
+            try:
+                path.with_name(path.name + ".terser-tmp").unlink()
+            except OSError:
+                pass
         return failed
+
+    def commit(self) -> None:
+        if self.journal is not None:
+            import shutil
+            shutil.rmtree(self.journal, ignore_errors=True)
 
 
 @contextmanager
-def transaction() -> Iterator[Transaction]:
-    tx = Transaction()
+def transaction(journal: Path | None = None) -> Iterator[Transaction]:
+    tx = Transaction(journal)
     try:
         yield tx
     except BaseException:
         failed = tx.rollback()
         if failed:
             print(f"[install] rollback incomplete for: {', '.join(failed)}", file=sys.stderr)
+        else:
+            tx.commit()
         raise
+    else:
+        tx.commit()
+
+
+def journal_root(env: Mapping[str, str] | None = None) -> Path:
+    return state_home(dict(env) if env is not None else None) / "install-journal"
+
+
+def recover_interrupted(env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+    """Undo installs killed mid-write: restore snapshotted files from journals whose writer is gone.
+
+    Returns one report per journal: ``{"journal", "restored", "failed"}``. A journal owned by a
+    live process is left alone."""
+    import shutil
+    from runtime.edit_journal import _pid_alive
+    reports: list[dict[str, Any]] = []
+    root = journal_root(env)
+    if not root.is_dir():
+        return reports
+    for jdir in sorted(p for p in root.iterdir() if p.is_dir()):
+        try:
+            manifest = json.loads((jdir / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            shutil.rmtree(jdir, ignore_errors=True)  # never got as far as a first snapshot
+            continue
+        pid = int(manifest.get("pid") or 0)
+        if pid and _pid_alive(pid):
+            continue
+        restored, failed = [], []
+        for entry in manifest.get("files", []):
+            target = Path(entry["path"])
+            try:
+                if entry.get("backup") is None:
+                    if target.exists():
+                        target.unlink()
+                else:
+                    target.write_bytes((jdir / entry["backup"]).read_bytes())
+                restored.append(str(target))
+            except OSError:
+                failed.append(str(target))
+            try:
+                target.with_name(target.name + ".terser-tmp").unlink()
+            except OSError:
+                pass
+        if not failed:
+            shutil.rmtree(jdir, ignore_errors=True)
+        reports.append({"journal": jdir.name, "restored": restored, "failed": failed})
+    return reports
 
 
 # ------------------------------------------------------------------ ownership
@@ -189,6 +280,34 @@ def ownership_state(path: Path, env: Mapping[str, str] | None = None) -> str:
     if current is None:
         return "missing"
     return "owned" if current == rec.get("sha256") else "modified"
+
+
+def version_state(path: Path, current: str, env: Mapping[str, str] | None = None) -> str:
+    """Compare the recorded generated-file version with ``current``:
+    'fresh' (never installed), 'same', 'upgrade', 'downgrade' or 'unknown' (unparseable)."""
+    rec = load_ownership(env)["files"].get(str(Path(path)))
+    if rec is None:
+        return "fresh"
+    from runtime.host_compat import parse_semver
+    old, new = parse_semver(str(rec.get("version") or "")), parse_semver(current)
+    if old is None or new is None:
+        return "unknown"
+    return "same" if old == new else ("upgrade" if new > old else "downgrade")
+
+
+def dev_checkout_state(root: Path) -> str:
+    """'not-git', 'clean' or 'dirty' for a source checkout; the installer never writes into it."""
+    import subprocess
+    root = Path(root)
+    if not (root / ".git").exists():
+        return "not-git"
+    try:
+        from runtime.config import no_window_kwargs
+        out = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True,
+                             text=True, timeout=20, check=True, **no_window_kwargs()).stdout
+    except Exception:
+        return "not-git"
+    return "dirty" if out.strip() else "clean"
 
 
 # ------------------------------------------------------------------ update check

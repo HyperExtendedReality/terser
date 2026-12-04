@@ -958,16 +958,38 @@ class _Proxy:
         return child.wait()
 
 
+def auto_tool_flag(log: Any = None) -> str:
+    """Capability-aware exposure: defer only when Terser's per-tool policy preserves approval.
+
+    Otherwise expose tools individually so host per-tool approval is never silently replaced."""
+    try:
+        from runtime import mcp_catalog_mode
+        caps = {"accept_wrapper_approval": os.environ.get("TERSER_MCP_ACCEPT_WRAPPER_APPROVAL") == "1"}
+        sel = mcp_catalog_mode.diagnostics(caps)["selection"]
+        flag = "--defer-tools" if sel.get("mode") == mcp_catalog_mode.DEFERRED else "--eager-tools"
+        note = f"{sel.get('mode')}: {sel.get('reason')}"
+    except Exception as exc:  # fail toward individually exposed tools
+        flag, note = "--eager-tools", f"eager: selection unavailable ({type(exc).__name__})"
+    if log is not None:
+        try:
+            print(f"[terser mcp_proxy] auto-tools -> {note}", file=log)
+        except Exception:
+            pass
+    return flag
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     flags: list[str] = []
     if "--" in args:
         flags = args[: args.index("--")]
         args = args[args.index("--") + 1 :]
-    modes = {"--defer-tools", "--eager-tools", "--lazy-tools", "--no-desc"}
+    modes = {"--defer-tools", "--eager-tools", "--lazy-tools", "--no-desc", "--auto-tools"}
     if not args or set(flags) - modes or len(set(flags)) > 1:
-        print("Usage: mcp_proxy.py [--defer-tools | --eager-tools | --lazy-tools | --no-desc] -- <server command> [args...]", file=sys.stderr)
+        print("Usage: mcp_proxy.py [--auto-tools | --defer-tools | --eager-tools | --lazy-tools | --no-desc] -- <server command> [args...]", file=sys.stderr)
         return 2
+    if "--auto-tools" in flags:
+        flags = [auto_tool_flag(sys.stderr)]
     if os.environ.get("TERSER_DISABLE") == "1":
         from runtime.config import no_window_kwargs
 

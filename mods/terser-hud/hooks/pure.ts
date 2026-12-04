@@ -151,3 +151,14 @@ export function duplicateHudInstalled(registry: unknown): boolean {
   return OBJECT(registry) && OBJECT((registry as any).plugins) &&
     Object.keys((registry as any).plugins).some(id => id.startsWith('terser-hud@'))
 }
+
+/**
+ * Remaining estimated cache seconds at `nowMs`, anchored to the feed's generation time.
+ * Unknown stays null; a clock that moved backwards before generation never extends the
+ * estimate past the reported value; expiry clamps at 0 rather than going negative.
+ */
+export function cacheRemaining(remainingS: number | null | undefined, generatedAt: number | null | undefined, nowMs: number): number | null {
+  if (remainingS == null || generatedAt == null || !Number.isFinite(remainingS) || !Number.isFinite(generatedAt)) return null
+  const elapsed = Math.max(0, Math.floor(nowMs / 1000 - generatedAt))
+  return Math.max(0, remainingS - elapsed)
+}

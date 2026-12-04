@@ -206,6 +206,65 @@ class HostAuditTests(unittest.TestCase):
         self.assertTrue(all(r["read_only"] and "May" in r["message"] for r in rows))
 
 
+class HostAuditDoctorTests(unittest.TestCase):
+    def test_doctor_summary_reads_only_and_hides_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / '.claude').mkdir()
+            (root / '.claude' / 'settings.json').write_text(json.dumps({'respondToBashCommands': True, 'env': {'ENABLE_TOOL_SEARCH': 'secretvalue'}}), encoding='utf-8')
+            (root / 'CLAUDE.md').write_text('rule ' * 200, encoding='utf-8')
+            (root / 'AGENTS.md').write_text('rule ' * 200, encoding='utf-8')
+            before = sorted(p.name for p in root.rglob('*'))
+            rows = audit.doctor_summary({'HOME': str(root / 'nohome'), 'USERPROFILE': str(root / 'nohome'), 'TERSER_WORKSPACE': str(root)})
+            self.assertEqual(before, sorted(p.name for p in root.rglob('*')))
+            blob = ' | '.join(rows)
+            self.assertIn('respondToBashCommands', blob)
+            self.assertIn('ENABLE_TOOL_SEARCH', blob)
+            self.assertIn('may apply', blob)
+            self.assertIn('double-loaded', blob)
+            self.assertIn('estimate', blob.lower())
+            self.assertIn('skill_descriptions', repr(audit.injected_token_audit('claude', {'skill_descriptions': [{'path': 'a', 'text': 'b'}]})))
+            self.assertIn('deferred MCP proxy declarations', blob)
+            self.assertNotIn('secretvalue', blob)
+
+
+class LearnCliTests(unittest.TestCase):
+    def _transcript(self, path):
+        rows = []
+        n = 0
+        for i in range(2):
+            for cmd, err in (('grep -rn foo --bad-flag src', True), ('grep -rn foo src API_KEY=hunter2supersecret', False)):
+                n += 1
+                rows.append({'cwd': 'x', 'message': {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': f't{n}', 'name': 'Bash', 'input': {'command': cmd}}]}})
+                rows.append({'message': {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': f't{n}', 'is_error': err,
+                                                                     'content': 'grep: unrecognized option --bad-flag' if err else 'ok match'}]}})
+        path.write_text(chr(10).join(json.dumps(r) for r in rows), encoding='utf-8')
+
+    def test_learn_cli_is_read_only_redacted_and_requires_approval(self):
+        import contextlib
+        import io
+        from runtime import cli
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d) / 's.jsonl'
+            self._transcript(t)
+            before = sorted(p.name for p in Path(d).iterdir())
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cli.main(['learn', str(t)]), 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out['rules_written'], 0)
+            self.assertTrue(out['read_only'])
+            self.assertEqual(len(out['proposals']), 1)
+            self.assertNotIn('hunter2supersecret', buf.getvalue())
+            self.assertNotIn('proposed_correction', buf.getvalue())
+            pid = out['proposals'][0]['id']
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                cli.main(['learn', str(t), '--approve', pid])
+            self.assertIn('proposed_correction', buf2.getvalue())
+            self.assertEqual(before, sorted(p.name for p in Path(d).iterdir()))
+
+
 class LearnTests(unittest.TestCase):
     def test_proposals_redacted_and_never_written(self):
         ev_ = [("grep -rn foo --bad-flag src", True), ("grep -rn foo src", False)] * 2

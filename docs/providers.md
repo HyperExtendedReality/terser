@@ -36,6 +36,43 @@ confirmed offline. Preconditions before building one: confirm event/usage schema
 signature scheme (the HMAC scheme here is an assumption; `verify_webhook` takes a custom
 `signed_payload`), and pagination. Managed-service features are provider-side, not provided by local hooks.
 
+## Capability-aware selection in doctor
+
+`terse doctor` prints an `MCP path` row (`mcp_catalog_mode.diagnostics`: selected mode, reason, fallback reasons,
+unknown capabilities) and a `Provider path` row (`capabilities.choose_tool_mode`). Doctor has no live client report,
+so unknown capabilities resolve to proxy/eager, never native. Per-tool approval is never silently replaced by wrapper
+approval: deferred mode needs an active `mcp_policy` or explicit opt-in.
+
+## Host-neutral handoff and usage record (schema)
+
+Adapters exchange plain JSON-compatible dicts; hosts may persist them. Fields not reported stay `null`.
+
+```
+usage:   {"input": int|null, "cached_input": int|null, "output": int|null,
+          "basis": "provider_reported"|"estimate", "source": "<module>"}
+handoff: {"provider": str, "model": str, "mode": "native"|"proxy"|"eager",
+          "thread_or_interaction_id": str|null, "stateless_fallback": bool,
+          "transcript": [step, ...],   // signed steps verbatim
+          "usage": [usage, ...], "events": [str, ...]}
+```
+
+Cache reads lower price, not input-token counts; keep `cached_input` separate. Resumed threads/chains are not
+evidence of saved tokens. This schema is a Terser convention (not a provider format); adapters' own return shapes
+(`InteractionSession.transcript/usage_log/events`, `CodexSession.records`) map onto it.
+
+## Long-running workflows
+
+`tests/test_providers_long_running.py`: expired chain id mid-turn with stateless fallback (tool not re-run, signed
+step preserved), restart from persisted transcript, expiry never retried, Codex resume and interrupted streams,
+managed-agent reconnect replay and dropped streams, out-of-order cumulative usage. Archived-output retention is
+covered in the archive tests.
+
+## Sagent runtime/harness evaluation (optional, not implemented)
+
+Treat Sagent (or any external agent harness) as a candidate host, not a dependency. Before any adapter: verify its
+current hook/tool interfaces, run a matched baseline vs Terser task set, record provider-reported usage and task
+outcome, and add a row to the support matrix only after live verification. No Sagent claims are made here.
+
 ## Reference demo (item 53)
 
 The `gemini-tool-retrieval-demo` repository was inaccessible during the review. Its behavior is not

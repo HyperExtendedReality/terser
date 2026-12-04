@@ -54,6 +54,7 @@ _KERNEL_NAMES = (
     "split_identifier", "rank_bm25", "dedupe_log_lines", "chunk_by_bytes",
     "apply_filter_pipeline", "json_structure_view", "critical_tokens",
     "verify_tokens_survive", "sha256_files", "tokenize_rows", "fuzzy_expand",
+    "estimate_tokens",
 )
 _BIN_CACHE: Dict[str, Any] = {}
 _LAST: Dict[str, str] = {}

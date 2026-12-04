@@ -21,9 +21,15 @@ Commands:
   exec          Run explicit non-interactive argv with Codex command deltas
   config        Show or set Terser settings (show | set key=value ... | reset)
   microskills   Inspect/forget/unforget learned repo EnvFacts micro-skills
+  learn         [transcript ...] [--approve ID] Read-only proposals of corrected shell commands; never writes rules
   toolprune     Review/apply/restore unused tool pruning
   doctor        Verify Python, bundled engines, AST index MCP, hooks, and state directory
   resume-lean   Token-free restart context for this workspace (checkpoint, events, git state)
+  jobs          start <kind> [--params JSON] [--wait] | status [id] | cancel <id> | result <id>  (bounded background jobs; kind: index)
+  handoff       [--days N] [--json] Subagent handoff records; usage totals keep provider vs estimate apart
+  backup        [--list] [--out F] [--keep N] Snapshot the context-sandbox DB (Rust zstd, Python gzip fallback)
+  restore       <file|--latest> [--force]  Restore the sandbox DB (verifies, keeps a .pre-restore copy)
+  calibrate     <transcript(s)> [--save]  Fit the token-estimator table from Claude transcripts
   filters [test <cmd>]  Show command-filters.toml / .contextignore files and test a command
 """
 from __future__ import annotations
@@ -519,6 +525,14 @@ def main(argv: list[str] | None = None) -> int:
         if not text.endswith("\n"):
             sys.stdout.write("\n")
         return 0
+    if cmd == "batch":
+        # `terse batch --spec <file|-> [--session S] [--timeout N] [--allow-all]`: argv-only commands,
+        # per-command permission/status/archive provenance (see runtime.archive_batch).
+        from runtime import archive_batch
+        batch_args = list(sub)
+        if not any(a == "--workspace" or a.startswith("--workspace=") for a in batch_args):
+            batch_args += ["--workspace", cwd]
+        return archive_batch.main(batch_args)
     if cmd == "search-archives":
         import argparse
         parser = argparse.ArgumentParser(prog="terse search-archives")
@@ -570,6 +584,10 @@ def main(argv: list[str] | None = None) -> int:
 
         return int(subprocess.run([sys.executable, str(bench_py), *(arg for arg in sub if arg != "--codex")],
                                   stdout=sys.stdout, stderr=sys.stderr, **no_window_kwargs()).returncode)
+    if cmd == "learn":
+        from runtime import learn_rules
+
+        return int(learn_rules.main(sub))
     if cmd == "audit-config":
         print(config_auditor.format_audit(config_auditor.audit_workspace(cwd)))
         return 0
@@ -721,6 +739,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(analytics.format_replay(res, price_in=price_in, reread_turns=reread))
         return 0
+    if cmd == "calibrate":
+        # Offline: fit/validate a per-model, per-class token estimator from real Claude transcripts.
+        from runtime import analytics, token_estimator
+
+        days = _days_arg(sub, 14.0)
+        paths = [s.path for s in analytics.recent_sessions("claude", days) if s.path]
+        table = token_estimator.calibrate_from_logs(paths)
+        if "--save" in sub and table["usable_buckets"]:
+            table["saved_to"] = str(token_estimator.save_table(table))
+        print(json.dumps(table, indent=2))
+        return 0
     if cmd == "holdout":
         from runtime import analytics
 
@@ -819,6 +848,18 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"Dashboard: {path}")
         return 0
+    if cmd in ("jobs", "handoff", "backup", "restore", "calibrate"):
+        from runtime import cli_wiring
+
+        if cmd == "jobs":
+            return cli_wiring.cmd_jobs(cwd, sub)
+        if cmd == "handoff":
+            return cli_wiring.cmd_handoff(eff_host, sub)
+        if cmd == "backup":
+            return cli_wiring.cmd_backup(sub)
+        if cmd == "restore":
+            return cli_wiring.cmd_restore(sub)
+        return cli_wiring.cmd_calibrate(sub)
     if cmd == "index":
         from runtime import index_mcp
 

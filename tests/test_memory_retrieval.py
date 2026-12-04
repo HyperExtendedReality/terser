@@ -67,6 +67,20 @@ class PagingTests(Base):
         self.assertEqual(page["results"], [])
         self.assertTrue(page["scan_truncated"])
 
+    def test_legacy_database_without_generation_tracking_invalidates_cursor(self):
+        for i in range(5):
+            self.store.capture(f"deploy legacy {i}")
+        with self.store._connect(write=True) as db:  # simulate a pre-generation database
+            for event in ("INSERT", "UPDATE", "DELETE"):
+                db.execute(f"DROP TRIGGER IF EXISTS memory_generation_{event.lower()}")
+            db.execute("DELETE FROM memory_meta WHERE key='generation'")
+        legacy = MemoryStore(str(self.root / "ws"), self.env)  # reopen: migration restores tracking
+        first = legacy.recall_page("deploy", limit=2)
+        self.assertIsNotNone(first["next_cursor"])
+        legacy.capture("deploy added after first page")
+        stale = legacy.recall_page("deploy", limit=2, cursor=first["next_cursor"])
+        self.assertEqual((stale["status"], stale["reason"]), ("restart_required", "snapshot_changed"))
+
     def test_cursor_shape_is_validated_and_byte_budget_includes_json_escaping(self):
         from runtime.memory_paging import _decode, _encode
         for i in range(3):

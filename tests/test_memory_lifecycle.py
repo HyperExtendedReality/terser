@@ -85,6 +85,17 @@ class HistoryAndConsolidationTests(Base):
         self.store.delete(item["id"])
         self.assertEqual(self.store.history(item["id"]), [])
 
+    def test_prune_and_consolidate_purge_revisions_and_restore_roundtrip(self):
+        item = self.store.capture('old v0')
+        self.store.edit(item['id'], 'old v1')
+        self.assertEqual(self.store.restore(item['id'], 1)['text'], 'old v0')
+        with self.store._connect(write=True) as db:
+            db.execute('UPDATE memories SET updated_at=1')
+        self.assertEqual(self.store.prune(older_than_days=7, apply=True)['deleted'], 1)
+        self.assertEqual(self.store.history(item['id']), [])
+        with self.store._connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM memory_revisions').fetchone()[0], 0)
+
     def test_history_redacts_on_output(self):
         item = self.store.capture("first")
         self.store.edit(item["id"], "second")

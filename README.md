@@ -255,6 +255,7 @@ Use `scripts/terse` on macOS or Linux, `scripts\terse.cmd` on Windows, or `pytho
 | `terse doctor` · `terse failures [N]` · `terse probe` | Install health, recorded tool failures, and environment probe |
 | `terse index <action> [args]` | Invoke Counter MCP index actions from shell or subagents |
 | `terse query --last "<terms>"` · `terse expand --last` | Search or retrieve archived output |
+| `terse batch --spec <file\|-> [--session ID] [--timeout N] [--allow-all]` | Run up to 20 argv-only commands (no shell), check each individually (denied unless `--allow-all`), archive each output with status and provenance, and optionally `query`/`select`/`expand`. See `docs/archive-privacy.md`. |
 | `terse search-archives "<terms>" [--session ID] [--source COMMAND] [--limit N] [--cursor CURSOR]` | Search indexed archive occurrences in the current workspace; JSON includes source, session, excerpts and continuation |
 | `terse repomap --budget 400` | Build a compact structural map of the checkout |
 | `terse route "<task>"` · `terse routing status` | Inspect task complexity and routing |

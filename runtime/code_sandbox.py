@@ -170,6 +170,8 @@ def _win_api() -> Any:
     k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     k32.TerminateJobObject.restype = wintypes.BOOL
     k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.IsProcessInJob.restype = wintypes.BOOL
+    k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
     k32.CloseHandle.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
@@ -181,6 +183,7 @@ def _win_api() -> Any:
 _JOB_LIMIT_PROCESS_TIME = 0x2
 _JOB_LIMIT_JOB_TIME = 0x4
 _JOB_LIMIT_ACTIVE_PROCESS = 0x8
+_JOB_LIMIT_DIE_ON_UNHANDLED = 0x400  # no crash dialogs / WER hangs for the child
 _JOB_LIMIT_PROCESS_MEMORY = 0x100
 _JOB_LIMIT_JOB_MEMORY = 0x200
 _JOB_LIMIT_KILL_ON_CLOSE = 0x2000
@@ -197,7 +200,10 @@ def _win_create_job(limits: SandboxLimits) -> Any:
         info = api["EXTENDED"]()
         basic = info.BasicLimitInformation
         basic.LimitFlags = (_JOB_LIMIT_KILL_ON_CLOSE | _JOB_LIMIT_ACTIVE_PROCESS | _JOB_LIMIT_PROCESS_MEMORY
-                            | _JOB_LIMIT_JOB_MEMORY | _JOB_LIMIT_JOB_TIME)
+                            | _JOB_LIMIT_JOB_MEMORY | _JOB_LIMIT_JOB_TIME | _JOB_LIMIT_PROCESS_TIME
+                            | _JOB_LIMIT_DIE_ON_UNHANDLED)
+        # Breakaway flags are deliberately NOT set: a child cannot escape the job.
+        basic.PerProcessUserTimeLimit = int(max(0.1, limits.cpu_seconds) * 10_000_000)
         basic.ActiveProcessLimit = max(1, int(limits.max_processes))
         basic.PerJobUserTimeLimit = int(max(0.1, limits.cpu_seconds) * 10_000_000)  # 100ns units
         info.ProcessMemoryLimit = int(limits.memory_bytes)
@@ -224,7 +230,9 @@ def _unshare_net_works() -> bool:
     if not exe:
         return False
     try:
-        return subprocess.run([exe, "-rn", "true"], capture_output=True, timeout=5, check=False).returncode == 0
+        from runtime.config import no_window_kwargs
+        return subprocess.run([exe, "-rn", "true"], capture_output=True, timeout=5, check=False,
+                              **no_window_kwargs()).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -333,6 +341,7 @@ def _spawn_and_watch(cmd, cwd, env, limits, isolated, cancel, rpc_handler, stdin
         kwargs["start_new_session"] = True
         if isolated:
             kwargs["preexec_fn"] = _posix_preexec(limits)
+    # no_window_kwargs() is already merged into kwargs above on Windows.
     try:
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, **kwargs)
@@ -345,6 +354,11 @@ def _spawn_and_watch(cmd, cwd, env, limits, isolated, cancel, rpc_handler, stdin
         try:
             if not api["k32"].AssignProcessToJobObject(job, int(proc._handle)):  # type: ignore[attr-defined]
                 raise SandboxUnavailable(f"AssignProcessToJobObject failed (error {api['ctypes'].get_last_error()})")
+            from ctypes import wintypes as _wt
+            member = _wt.BOOL(0)
+            # Fail closed: never resume a child that is not verifiably inside the job.
+            if not api["k32"].IsProcessInJob(int(proc._handle), job, api["ctypes"].byref(member)) or not member.value:  # type: ignore[attr-defined]
+                raise SandboxUnavailable("child is not a member of the limiting job object")
             api["ntdll"].NtResumeProcess(int(proc._handle))  # type: ignore[attr-defined]
         except BaseException:
             proc.kill()
@@ -465,18 +479,31 @@ def _posix_preexec(limits: SandboxLimits) -> Callable[[], None]:
     def apply() -> None:
         import resource
 
-        def cap(which: int, value: int) -> None:
+        def cap(which: int, value: int, *, required: bool = True) -> None:
             try:
                 _, hard = resource.getrlimit(which)
-                resource.setrlimit(which, (value if hard == resource.RLIM_INFINITY else min(value, hard), hard))
+                target = value if hard == resource.RLIM_INFINITY else min(value, hard)
+                resource.setrlimit(which, (target, hard))
+                if resource.getrlimit(which)[0] != target:
+                    raise OSError("rlimit not applied")
             except (ValueError, OSError):
-                pass
+                if required:
+                    # Fail closed: a limit that cannot be applied must not be silently skipped.
+                    os._exit(126)
 
-        cap(resource.RLIMIT_AS, int(limits.memory_bytes))
+        # macOS rejects RLIMIT_AS in many configurations; elsewhere it is mandatory.
+        cap(resource.RLIMIT_AS, int(limits.memory_bytes), required=sys.platform != "darwin")
         cap(resource.RLIMIT_CPU, max(1, int(limits.cpu_seconds)))
         cap(resource.RLIMIT_FSIZE, int(limits.file_size_bytes))
         cap(resource.RLIMIT_NOFILE, 256)
         cap(resource.RLIMIT_CORE, 0)
+        if sys.platform.startswith("linux"):
+            try:  # PR_SET_NO_NEW_PRIVS: no setuid/capability escalation in the child tree
+                import ctypes
+
+                ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0)
+            except Exception:
+                pass
     return apply
 
 

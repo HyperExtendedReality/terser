@@ -66,6 +66,28 @@ class PolicyTests(unittest.TestCase):
             wfp.fetch_with_policy("http://pub.test/", headers={}, timeout=1, policy=wfp.FetchPolicy(), resolver=resolver)
         self.assertEqual(calls, [("http://pub.test/", PUBLIC[0])])  # pinned to the validated address
 
+    def test_proxy_applies_per_hop_and_does_not_pin_but_still_validates_each_hop(self):
+        seen = []
+        def hop(req, ip, timeout, proxied):
+            seen.append((req.full_url, proxied))
+            if "pub.test" in req.full_url:
+                raise redirect("http://evil.test/admin")
+            return Resp()
+        answers = {"pub.test": PUBLIC, "evil.test": ["10.0.0.5"]}
+        with patch("runtime.web_fetch_policy._proxy_for", return_value=True),              patch("runtime.web_fetch_policy.open_hop", hop), self.assertRaises(wfp.FetchBlocked):
+            wfp.fetch_with_policy("http://pub.test/", headers={}, timeout=1, policy=wfp.FetchPolicy(), resolver=lambda h, p: answers[h])
+        self.assertEqual(seen, [("http://pub.test/", True)])  # private redirect refused before the proxy is used
+        with patch("runtime.web_fetch_policy._proxy_for", return_value=True),              patch("runtime.web_fetch_policy.open_hop", return_value=Resp()):
+            result = wfp.fetch_with_policy("http://pub.test/", headers={}, timeout=1, policy=wfp.FetchPolicy(), resolver=lambda h, p: PUBLIC)
+        self.assertFalse(result.destination_verified)  # proxy resolves DNS itself: address pin cannot be claimed
+
+    def test_proxy_detection_honours_env_and_bypass(self):
+        with patch("urllib.request.getproxies", return_value={"http": "http://proxy:3128"}),              patch("urllib.request.proxy_bypass", return_value=False):
+            self.assertTrue(wfp._proxy_for("http://pub.test/"))
+            self.assertFalse(wfp._proxy_for("https://pub.test/"))
+        with patch("urllib.request.getproxies", return_value={"http": "http://proxy:3128"}),              patch("urllib.request.proxy_bypass", return_value=True):
+            self.assertFalse(wfp._proxy_for("http://pub.test/"))
+
     def test_redirect_limit_and_relative_redirect(self):
         n = {"i": 0}
         def hop(req, ip, timeout, proxied):
@@ -103,3 +125,24 @@ class PolicyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SizeLimitTests(unittest.TestCase):
+    def test_oversized_response_is_flagged_truncated_and_not_called_byte_exact(self):
+        env = {"TERSER_WEB_FETCH_BACKEND": "urllib"}
+        big = b"<html><body><p>" + b"word " * 20 + b"</p></body></html>"
+        with patch.dict("os.environ", env), patch("runtime.web_fetch._resolve", return_value=PUBLIC), \
+             patch("runtime.web_fetch._MAX_BYTES", 40), \
+             patch("runtime.web_fetch_policy.open_hop", return_value=Resp(big, "text/html; charset=utf-8")), \
+             patch("runtime.context_sandbox.store_output", return_value="abc123abc123") as store, \
+             patch("runtime.context_sandbox.retrieval_hint", return_value="h"):
+            res = web_fetch.fetch_and_index({"url": "http://pub.test/big"}, env=env)
+        self.assertTrue(res["truncated"])
+        self.assertIn("truncated", res["archive_description"])
+        self.assertIn("not byte-exact", res["archive_description"])
+        stored = store.call_args[0][0] if store.call_args[0] else ""
+        self.assertLessEqual(len(str(stored)), 200)
+
+    def test_utf8_multibyte_and_unknown_charset_do_not_crash(self):
+        self.assertIn("日本語", web_fetch._decode("<p>日本語</p>".encode("utf-8"), "utf-8", "text/html"))
+        self.assertIsInstance(web_fetch._decode(b"<p>\xff\xfe ok</p>", "no-such-charset", "text/html"), str)

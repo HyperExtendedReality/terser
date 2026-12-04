@@ -230,3 +230,12 @@ def raw_reason_report(env: dict[str, str] | None = None) -> dict[str, Any]:
         "hosts": (data.get("hosts") if isinstance(data, dict) else {}) or {},
         "note": "deadline_skip here counts outputs left raw; hook-budget.json counts skipped steps. Do not add them.",
     }
+
+
+def doctor_summary(env: dict[str, str] | None = None) -> list[str]:
+    """Doctor row: categorical counts of outputs left raw (opportunity, never savings)."""
+    totals = raw_reason_report(env).get("totals") or {}
+    if not totals:
+        return ["no raw-output reasons recorded yet (opportunity counters; not savings)"]
+    top = ", ".join(f"{k}={v}" for k, v in list(totals.items())[:6])
+    return [f"left uncompressed: {top} (opportunity, not savings)"]

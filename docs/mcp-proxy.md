@@ -39,3 +39,12 @@ option or type mismatch fails as a unit and the original response is returned (r
 `mcp_catalog_tokens.declaration_cost()` estimates static declaration tokens (labelled estimate).
 `mcp_catalog_eval.evaluate()` computes recall@k/precision@k, hydration fidelity and deny-rule prevention
 over a labeled catalog. Not verified here: real hosts, provider-native retrieval, live upstream servers.
+
+## Automatic exposure selection (`--auto-tools`)
+`terse mcp-proxy --auto-tools -- <cmd>` picks the exposure mode at startup with
+`mcp_catalog_mode.select_mode`: deferred discovery only when the user explicitly accepted wrapper-level approval
+(`TERSER_MCP_ACCEPT_WRAPPER_APPROVAL=1`); otherwise (and on any selection error) tools are exposed individually
+so host per-tool approval is never silently replaced. The chosen mode and reason are written to stderr, and
+`terse doctor` shows the same selection (`MCP path`) with fallback reasons and unknown capabilities. Native
+provider retrieval is chosen only by Terser-owned clients with a known capability (`Provider path`). Without
+`--auto-tools` the explicit flags (`--defer-tools`, `--eager-tools`) behave as before.

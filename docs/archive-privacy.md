@@ -9,7 +9,7 @@ Scope: `runtime/context_sandbox.py` and the `archive_*`, `web_fetch*` modules. L
 
 ## Private regions and strict mode
 - `<private>...</private>` (case-insensitive, nested, unclosed = private to EOF, dangling partial tag dropped) is removed by `redaction.redact` before any other transform, so it applies to archives, sidecar ingestion, spool replay, session events, command text and recovery reads. `PrivateRegionFilter` handles input arriving in pieces. Tests scan actual disk artifacts.
-- Native `terser-fast exec` sidecars (`raw-archives/`) are written raw by the Rust binary; Python never serves or indexes them unredacted, but the file itself stays raw until TTL/purge.
+- Native `terser-fast exec` sidecars (`raw-archives/`) are private-stripped and redacted before the Rust binary writes them; with `sensitive_persistence_guard` the write itself is refused at write time (`archive_raw_sidecar_in`), as are read-cache stores and savings detail. Also covered in Python: handoff records (`handoff_store`) and `savings.jsonl` detail are stripped, redacted, then clipped; strict mode drops them. `edit_journal` backups copy the user's own file bytes and are out of scope. Disk sweeps: `tests/test_audit_wave2.py`.
 - `sensitive_persistence_guard` (opt-in) refuses to persist PEM blocks, credentials, tracebacks and DDL; `redaction.sensitive_kinds` names what matched. It is pattern-based, not a complete detector. Strict mode also blocks serving matching sidecar content.
 - Error-log metadata fields (component, event, host, session) are redacted like messages.
 

@@ -24,7 +24,8 @@ from runtime.sqlite_store import configure_writer
 _TEXT_LIMIT = 4_000
 _EVIDENCE_LIMIT = 2_000
 _TERMS = re.compile(r"\w+", re.UNICODE)
-_UNSEGMENTED = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]{2,}")
+# Scripts written without word spaces: Han, kana, Hangul, Thai, Lao, Myanmar, Khmer.
+_UNSEGMENTED = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff]{2,}")
 _STOP_WORDS = frozenset("a an and are at be for from in is of on or that the this to was were with".split())
 _LABEL = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 _SCHEMA = """
@@ -998,10 +999,13 @@ class MemoryStore:
         return recall_page(self, query, **kwargs)
 
     def authority(self, verb: str, memory_id: str = "", **kwargs: Any) -> Any:
-        """declare|promote|correct|revoke|inspect|explain|check|refresh over versioned authority records."""
+        """declare|promote|correct|revoke|inspect|explain|check|refresh|validate|supersede over versioned authority records."""
         from runtime import memory_authority as m
         fn = {"declare": m.declare, "promote": m.promote, "correct": m.correct, "revoke": m.revoke,
-              "inspect": m.inspect, "explain": m.explain, "refresh": m.refresh_source}.get(verb)
+              "inspect": m.inspect, "explain": m.explain, "refresh": m.refresh_source,
+              "validate": m.validate_source}.get(verb)
+        if verb == "supersede":
+            return m.supersede(self, memory_id, kwargs["new_id"])
         if verb == "check":
             return m.check(self, **kwargs)
         if fn is None:

@@ -178,10 +178,14 @@ fn line_starts_file_trace(line: &str) -> bool {
 fn starts_keyword_pair(text: &str, first: &[&str], second: &[&str]) -> bool {
     let s = text.trim_start();
     for keyword in first {
-        if s.len() >= keyword.len() && s[..keyword.len()].eq_ignore_ascii_case(keyword) {
+        if s.len() >= keyword.len()
+            && s.is_char_boundary(keyword.len())
+            && s[..keyword.len()].eq_ignore_ascii_case(keyword)
+        {
             let rest = s[keyword.len()..].trim_start();
             for object in second {
                 if rest.len() >= object.len()
+                    && rest.is_char_boundary(object.len())
                     && rest[..object.len()].eq_ignore_ascii_case(object)
                     && rest[object.len()..]
                         .chars()

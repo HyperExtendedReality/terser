@@ -64,7 +64,7 @@ def propose_from_commands(events: Iterable[tuple[str, bool]], *, min_count: int 
             continue
         bad, good = example[(prog, delta)]
         out.append({"id": hashlib.sha256(f"{prog}|{delta}".encode()).hexdigest()[:10], "program": prog,
-                    "change": delta, "occurrences": n, "example_failed": redact(bad, command=True)[:200],
+                    "change": redact(delta, command=True)[:200], "occurrences": n, "example_failed": redact(bad, command=True)[:200],
                     "example_corrected": redact(good, command=True)[:200], "status": "proposed",
                     "requires_approval": True})
     return out
@@ -94,7 +94,7 @@ def propose_from_transcripts(paths: Iterable[tuple[Path, str]], *, min_count: in
             ex.setdefault(key, (p["example_failed"], p["example_corrected"]))
     for (prog, delta), n in allcounts.most_common():
         if n >= min_count:
-            merged.append({"id": hashlib.sha256(f"{prog}|{delta}".encode()).hexdigest()[:10], "program": prog, "change": delta,
+            merged.append({"id": hashlib.sha256(f"{prog}|{delta}".encode()).hexdigest()[:10], "program": prog, "change": redact(delta, command=True)[:200],
                            "occurrences": n, "example_failed": ex[(prog, delta)][0],
                            "example_corrected": ex[(prog, delta)][1], "status": "proposed", "requires_approval": True})
     return {"read_only": True, "rules_written": 0, "skipped_private_results": skipped_private, "proposals": merged}
@@ -118,7 +118,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-count", type=int, default=2)
     ap.add_argument("--approve", action="append", default=[], help="proposal id to render (per-rule approval)")
     a = ap.parse_args(argv)
-    res = propose_from_transcripts([(p, a.kind) for p in a.transcript], min_count=a.min_count)
+    paths = list(a.transcript)
+    if not paths and a.kind == "claude":  # default: newest local Claude transcripts, bounded
+        import os
+
+        home = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or "~").expanduser()
+        found = sorted(home.glob(".claude/projects/*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        paths = found[:20]
+    res = propose_from_transcripts([(p, a.kind) for p in paths], min_count=a.min_count)
     if a.approve:
         sys.stdout.write(render_toml(res["proposals"], a.approve))
     else:

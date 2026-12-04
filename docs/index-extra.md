@@ -13,3 +13,7 @@ other languages are counted as unsupported.
 | `plan_refactor` | `index_refactor_plan.py` | `kind=move` (`symbol`, `dest_file`, `source_file`) or `kind=signature` (`symbol`, `new_params`). Lists import lines/call sites and collisions; never applies; run `check_edit_safe` afterwards. |
 
 Not verified: behaviour against real indexed repositories through the MCP wiring (tests use a fake context).
+
+## Source freshness verification
+
+Indexed-file reuse and the `search_text` prefilter no longer trust `(mtime_ns, size)` alone. Each indexed file stores a SHA-256 content digest; a stat match is confirmed by re-hashing the current bytes, and any unreadable or unverifiable file is reparsed or scanned rather than skipped (a negative result is never asserted from stats alone). The cost is one read-and-hash per candidate file on warm paths instead of one `stat`; same-size rewrites with restored timestamps and atomic replacements are covered by `tests/test_index_content_validation.py`.

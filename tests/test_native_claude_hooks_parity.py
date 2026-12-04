@@ -318,8 +318,35 @@ class GrepShapeParityTests(_Harness):
         ):
             with self.subTest(case=name):
                 self._expect_equal(self._payload("Grep", ti), penv, nenv, must_be_native=True)
-        _, delegated = self._native(self._payload("Grep", {"pattern": "def main"}), nenv)
-        self.assertTrue(delegated, "a plain literal grep needs the index; Python answers it")
+        # An index that covers no workspace answers nothing: native decides that itself too.
+        self._expect_equal(self._payload("Grep", {"pattern": "def main"}), penv, nenv, must_be_native=True)
+
+    def _indexed_pair(self) -> tuple[dict, dict]:
+        penv, nenv = self._homes()
+        subprocess.run(["git", "init", "-q", str(self.ws)], check=True, timeout=60)
+        body = "".join("def f%d():\n    return 'zebrafish_marker %d'\n" % (i, i) for i in range(30))
+        (self.ws / "a.py").write_text(body, encoding="utf-8")
+        script = Path(__file__).resolve().parent.parent / "runtime" / "index_mcp.py"
+        for env in (penv, nenv):
+            subprocess.run([sys.executable, str(script), "index-folder", str(self.ws)], env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=120, check=True)
+        return penv, nenv
+
+    def test_large_literal_grep_is_answered_natively_once_per_session(self) -> None:
+        penv, nenv = self._indexed_pair()
+        payload = self._payload("Grep", {"pattern": "zebrafish_marker"}, sid="g-1")
+        native = self._expect_equal(payload, penv, nenv, must_be_native=True)
+        reason = native["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertEqual(native["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("First 25 of 30 hits", reason)
+        # The identical retry runs the real Grep, natively, via the shared ledger.
+        self.assertEqual(self._native(payload, nenv), ({}, False))
+        # The ledger file is the one Python writes, so Python honours native's answer too.
+        self.assertEqual(self._python(payload, nenv), {})
+        # A pattern with too few hits is never answered.
+        few = self._payload("Grep", {"pattern": "def f1("}, sid="g-2")
+        self.assertEqual(self._native(few, nenv), ({}, False))
 
 
 if __name__ == "__main__":

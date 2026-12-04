@@ -7,6 +7,8 @@ mod difflib;
 mod error_log;
 mod gates;
 mod indexer;
+#[cfg(feature = "index")]
+mod index_grep;
 mod kernels;
 mod loop_guard;
 mod nudge_followthrough;
@@ -14,7 +16,6 @@ mod pre_invocation;
 mod post_native;
 mod read_funnel;
 mod redaction;
-#[allow(dead_code)]
 mod session_cache;
 mod shell_safety;
 #[cfg(feature = "snapshot")]
@@ -418,6 +419,13 @@ fn parse_payload(raw: &[u8]) -> Option<Map<String, Value>> {
 /// Events the fast path otherwise hands to Python: true when the Python handler provably
 /// emits nothing and changes no state, so skipping it is indistinguishable.
 fn slow_event_is_noop(event: &str, host: &str, payload: &Map<String, Value>, cfg: &Config) -> bool {
+    // Worker lane (explicit env/payload signal): Python's SessionStart returns {} immediately.
+    if event == "SessionStart"
+        && session_cache::detect_lane(payload, env::var("TERSER_WORKER_LANE").ok().as_deref())
+            != session_cache::Lane::Primary
+    {
+        return true;
+    }
     match event {
         // handle_pre_invocation for Claude/Codex pops a queued loop-guard nudge and adds
         // autopilot context (index-ready, plain-language intent hint, context fill).
@@ -769,8 +777,22 @@ fn handle_pre_tool_use(host: &str, payload: &Map<String, Value>, cfg: &Config) -
         {
             return DispatchResult::Done(None);
         }
-        // Answering from the index needs the SQLite symbol/text index and Python's
-        // once-per-session answer ledger; native has no reader for either, so delegate.
+        // Answering from the index reads the SQLite text index and the shared once-per-session
+        // ledger natively; anything it cannot prove identical to Python delegates.
+        #[cfg(feature = "index")]
+        if host == "claude" {
+            return match index_grep::answer(payload, tool_input, &sid) {
+                index_grep::Outcome::Pass => DispatchResult::Done(None),
+                index_grep::Outcome::Answer(reason) => DispatchResult::Done(Some(json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": reason,
+                    }
+                }))),
+                index_grep::Outcome::Delegate => DispatchResult::Delegate,
+            };
+        }
         return DispatchResult::Delegate;
     }
     if is_shell_tool(tool_name) {
@@ -1291,7 +1313,7 @@ fn handle_subagent_start(cfg: &Config, payload: &Map<String, Value>) -> Dispatch
     })))
 }
 
-fn handle_subagent_stop(host: &str, payload: &Map<String, Value>) -> DispatchResult {
+fn handle_subagent_stop(host: &str, payload: &Map<String, Value>, cfg: &Config) -> DispatchResult {
     let sid = session_id(payload, host);
     if sid.contains("--") {
         let fname = format!("{}.json", safe_sid_filename(&sid));
@@ -1299,6 +1321,15 @@ fn handle_subagent_stop(host: &str, payload: &Map<String, Value>) -> DispatchRes
         for dir in ["read-cache", "loop-state", "cmd-delta"] {
             let _ = fs::remove_file(home.join(dir).join(&fname));
         }
+    }
+    // Python persists the advisory handoff/usage record (transcript usage, estimator); the
+    // cleanup above is idempotent, so the delegated run is safe. Records need an agent id.
+    let has_agent = payload
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_agent && !cfg.shadow {
+        return DispatchResult::Delegate;
     }
     DispatchResult::Done(None)
 }
@@ -1741,9 +1772,23 @@ fn archived_hint(aid: &str) -> String {
 }
 
 fn archive_raw_sidecar(raw: &str) -> Option<(String, String)> {
+    let dir = state_home().join("raw-archives");
+    archive_raw_sidecar_in(raw, &dir, load_config().sensitive_persistence_guard)
+}
+
+/// Write-time guard: with strict no-persistence enabled, sensitive text never reaches disk
+/// even if a caller forgets the earlier pass-through check.
+fn archive_raw_sidecar_in(
+    raw: &str,
+    dir: &std::path::Path,
+    strict: bool,
+) -> Option<(String, String)> {
+    if redaction::blocks_sensitive_persistence(raw, strict) {
+        return None;
+    }
     let safe = redaction::redact(raw);
     let id = sha256_str(&safe)[..12].to_string();
-    let dir = state_home().join("raw-archives");
+    let dir = dir.to_path_buf();
     fs::create_dir_all(&dir).ok()?;
     // Prune archives older than 7 days or beyond 50 files
     if let Ok(rd) = fs::read_dir(&dir) {
@@ -2214,7 +2259,7 @@ pub fn run_entry() {
         "PostToolUse" => handle_post_tool_use(&host, &payload, &cfg, false),
         "PostToolUseFailure" => handle_post_tool_use(&host, &payload, &cfg, true),
         "SubagentStart" => handle_subagent_start(&cfg, &payload),
-        "SubagentStop" => handle_subagent_stop(&host, &payload),
+        "SubagentStop" => handle_subagent_stop(&host, &payload, &cfg),
         "PreInvocation" if host == "antigravity" => {
             if cfg.memory && !cfg.shadow && gates::memory_store_present() {
                 std::process::exit(delegate_to_python(&args, &raw_stdin, &cfg));
@@ -2378,6 +2423,21 @@ fn codex_loop_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_sidecar_refuses_sensitive_text_in_strict_mode() {
+        let d = std::env::temp_dir().join(format!("terser-sidecar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let tb = "Traceback (most recent call last):
+  File \"x.py\", line 1, in f
+ValueError: sidecarmark";
+        assert!(archive_raw_sidecar_in(tb, &d, true).is_none());
+        assert!(!d.exists() || fs::read_dir(&d).unwrap().next().is_none());
+        let (id, path) = archive_raw_sidecar_in(tb, &d, false).expect("non-strict stores");
+        assert_eq!(id.len(), 12);
+        assert!(std::path::Path::new(&path).is_file());
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn hybrid_post_events_delegate_before_state_changes() {

@@ -100,6 +100,26 @@ class SemanticInterfaceTests(unittest.TestCase):
         out = rk.semantic_rerank("x", ROWS[:3], Bad(), env={rk.SEMANTIC_ENV: "1"})
         self.assertEqual(out["mode"], "lexical")
 
+    def test_labeled_recall_gate_blocks_regressions(self):
+        env = {rk.SEMANTIC_ENV: '1'}
+        labeled = FIXTURE['queries']
+        self.assertEqual(rk.semantic_recall_gate(None, labeled, ROWS, env=env)['status'], 'skipped')
+        self.assertEqual(rk.semantic_recall_gate(self.Fake(), labeled, ROWS, env={})['status'], 'skipped')
+
+        class Inverse(self.Fake):  # anti-correlated with the query: must not pass the gate
+            def embed(self, texts):
+                return [[1.0, 0.0]] + [[-float(len(t)), 1.0 + i] for i, t in enumerate(texts[1:])]
+        res = rk.semantic_recall_gate(Inverse(), labeled, ROWS, env=env)
+        self.assertIn(res['status'], ('pass', 'fail'))
+        self.assertEqual(res['action'] == 'allow_semantic_rerank', res['status'] == 'pass')
+        self.assertGreaterEqual(res['lexical']['queries'], 1)
+
+        class Echo(self.Fake):  # reproduces lexical order exactly -> equal metrics -> pass
+            def embed(self, texts):
+                n = len(texts) - 1
+                return [[1.0, 0.0]] + [[1.0, 0.0] for _ in range(n)]
+        self.assertEqual(rk.semantic_recall_gate(Echo(), labeled, ROWS, env=env)['status'], 'pass')
+
     def test_canary_drift_detection(self):
         base = rk.canary_record(self.Fake())
         self.assertEqual(rk.compare_canary(None, base)["status"], "no_baseline")

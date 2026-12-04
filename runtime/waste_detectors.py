@@ -129,3 +129,35 @@ def load_claude_transcript(path: str, max_bytes: int = 1_000_000) -> tuple[str, 
     for e in events:
         e["error"] = bool(results.get(e.pop("_id", None)))
     return sanitize_model(model), turns, events
+
+
+def doctor_summary(env: dict[str, str] | None = None) -> list[str]:
+    """Advisory rows for ``doctor``: run the detectors over the newest local Claude transcript tail.
+
+    Read-only and fail-open; no transcript text or paths are emitted, only finding messages (which
+    carry window, sample size and an estimate label).
+    """
+    import os
+
+    try:
+        env = env if env is not None else os.environ
+        base = Path(env.get("TERSER_CLAUDE_PROJECTS") or (Path(env.get("USERPROFILE") or env.get("HOME") or "~").expanduser() / ".claude" / "projects"))
+        newest, newest_mtime = None, 0.0
+        for i, p in enumerate(base.glob("*/*.jsonl")):
+            if i >= 400:
+                break
+            try:
+                m = p.stat().st_mtime
+            except OSError:
+                continue
+            if m > newest_mtime:
+                newest, newest_mtime = p, m
+        if newest is None:
+            return ["no local transcript found; advisory detectors skipped"]
+        model, turns, events = load_claude_transcript(str(newest))
+        found = run_all(model, turns, events)
+        if not found:
+            return [f"no waste signals in the latest session ({len(turns)} turns, {len(events)} tool calls; advisory)"]
+        return [f"{f['detector']}: {f['message']} [window={f['window']}, n={f['sample_size']}, {f['estimate']}]" for f in found]
+    except Exception:
+        return ["advisory detectors failed unexpectedly (ignored)"]

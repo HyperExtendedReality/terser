@@ -37,7 +37,9 @@ def high_cpu_pressure(env: dict[str, str] | None = None) -> bool:
     probe = _ROOT / "bin" / "terser-pressure"
     if probe.is_file():
         try:
-            result = subprocess.run([str(probe)], capture_output=True, text=True, timeout=1, check=True)
+            from runtime.config import no_window_kwargs
+            result = subprocess.run([str(probe)], capture_output=True, text=True, timeout=1, check=True,
+                                    **no_window_kwargs())
             if result.stdout.strip() in ("high", "normal"):
                 return result.stdout.strip() == "high"
         except (OSError, subprocess.SubprocessError):

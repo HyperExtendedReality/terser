@@ -127,6 +127,7 @@ def run_batch(
     max_output_bytes: int = DEFAULT_MAX_OUTPUT, permission_check: Callable[[list[str]], tuple[bool, str]] | None = None,
     allow_all: bool = False, cancel_event: threading.Event | None = None,
     env: dict[str, str] | None = None, child_env: dict[str, str] | None = None,
+    expand: dict[int, tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     from runtime import context_sandbox
     from runtime.redaction import redact
@@ -181,6 +182,9 @@ def run_batch(
         if text and not aid:
             entry["reason"] = "output not archived (strict persistence or storage failure)"
         if aid:
+            entry["recovery"] = context_sandbox.retrieval_hint(aid, env=env)
+            if run["truncated"]:
+                entry["recovery_note"] = "output exceeded max_output_bytes; the archive holds only the captured prefix"
             entry["provenance"] = {"workspace": workspace, "session_id": session_id or "", "source": entry["command"]}
     chosen = set(range(len(results))) if select is None else {i for i in select if isinstance(i, int)}
     matches: list[dict[str, Any]] = []
@@ -196,6 +200,15 @@ def run_batch(
             head = context_sandbox.expand_output(aid, start_line=1, end_line=5, env=env)
             if head:
                 entry["head"] = head[:_EXCERPT_CHARS]
+    for idx, span in (expand or {}).items():
+        if not (isinstance(idx, int) and 0 <= idx < len(results) and isinstance(span, (list, tuple)) and len(span) == 2):
+            continue
+        aid = results[idx].get("archive_id")
+        lo, hi = span
+        if aid and isinstance(lo, int) and isinstance(hi, int) and 1 <= lo <= hi and hi - lo < 400:
+            body = context_sandbox.expand_output(aid, start_line=lo, end_line=hi, env=env)
+            if body:
+                results[idx]["expanded"] = {"start_line": lo, "end_line": hi, "text": body}
     return {"commands": results, "matches": matches, "query": query,
             "note": "Archives are sanitized (redacted) copies, not byte-exact output."}
 
@@ -219,7 +232,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     res = run_batch(spec.get("commands") or [], workspace=opts.workspace, session_id=opts.session,
                     query=spec.get("query"), select=spec.get("select"), timeout=opts.timeout,
-                    allow_all=opts.allow_all)
+                    allow_all=opts.allow_all,
+                    expand={int(k): tuple(v) for k, v in (spec.get("expand") or {}).items()
+                            if str(k).isdigit() and isinstance(v, list) and len(v) == 2})
     print(json.dumps(res, ensure_ascii=False))
     return 1 if "error" in res else 0
 

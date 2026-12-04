@@ -557,6 +557,20 @@ def _prune_old(conn: sqlite3.Connection, now: float, max_bytes: int = _MAX_TOTAL
     conn.execute("DELETE FROM session_events WHERE created_at < ?", (cutoff,))
 
 
+def _prepare_blob(text: str) -> tuple[str, str]:
+    """Return (safe_text, content_id) via the Rust archive kernel, else the Python reference."""
+    if not text:
+        return "", hashlib.sha256(b"").hexdigest()[:12]
+    try:
+        from runtime import archive_native
+
+        res = archive_native.prepare_archive_text(text, command=False)
+        return res["safe_text"], res["id"]
+    except Exception:
+        safe = redact_text(text, is_command=False)
+        return safe, hashlib.sha256(safe.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
 def _raw_archives_dir(env: dict[str, str] | None = None) -> Path:
     return state_home(env) / "raw-archives"
 
@@ -769,8 +783,7 @@ def _drain_sandbox_spool(conn: sqlite3.Connection, env: dict[str, str] | None = 
             aid = str(item.get("aid") or "")
             if not _ID_RE.fullmatch(aid):
                 return True
-            safe_text = redact_text(str(item.get("text") or ""))
-            expected_id = hashlib.sha256(safe_text.encode("utf-8", errors="replace")).hexdigest()[:12]
+            safe_text, expected_id = _prepare_blob(str(item.get("text") or ""))
             if aid != expected_id:
                 # Redaction rules can change after a record was queued. Never
                 # associate changed content with the previous content ID.
@@ -817,7 +830,7 @@ def store_output(
     from runtime.redaction import blocks_sensitive_persistence
     if blocks_sensitive_persistence({"output": raw_text, "command": command}, env=env):
         return None
-    safe_text = redact_text(raw_text, is_command=False)
+    safe_text, aid = _prepare_blob(raw_text)
     if require_exact and safe_text != raw_text:
         return None
     safe_cmd = redact_text(command, is_command=True)[:200] if command else ""
@@ -827,8 +840,6 @@ def store_output(
     raw_workspace = workspace if workspace is not None else (source_env.get("CLAUDE_PROJECT_DIR") or os.getcwd())
     norm_workspace = normalize_workspace(str(raw_workspace)) if raw_workspace else ""
     # Content-addressed ID: identical archived outputs reuse the existing row & FTS5 chunks
-    encoded = safe_text.encode("utf-8", errors="replace")
-    aid = hashlib.sha256(encoded).hexdigest()[:12]
     try:
         with closing(_connect(env)) as conn:
             _drain_sandbox_spool(conn, env)
@@ -1026,6 +1037,21 @@ def _archive_vocabulary(conn: sqlite3.Connection, archive_id: str) -> set[str]:
 
 
 def query_output(
+    archive_id: str,
+    query: str,
+    *,
+    limit: int = 5,
+    env: dict[str, str] | None = None,
+    require_hit: bool = False,
+) -> str | None:
+    """Search one archive (see ``_query_output_impl``); logs the retrieved size for attribution."""
+    out = _query_output_impl(archive_id, query, limit=limit, env=env, require_hit=require_hit)
+    if out:
+        _log_recovery(archive_id, len(out), "search", env)
+    return out
+
+
+def _query_output_impl(
     archive_id: str,
     query: str,
     *,
@@ -1295,7 +1321,29 @@ def expand_output(
     end_line: int | None = None,
     env: dict[str, str] | None = None,
 ) -> str | None:
-    """Return a targeted line range (or full text) from an archive."""
+    """Return a targeted line range (or full text) from an archive; logs the recovery size."""
+    out = _expand_output_impl(archive_id, start_line=start_line, end_line=end_line, env=env)
+    if out:
+        _log_recovery(archive_id, len(out), "expand", env)
+    return out
+
+
+def _log_recovery(archive_id: str, chars: int, kind: str, env: dict[str, str] | None) -> None:
+    """Append an id-and-size-only recovery record (no content) for net-savings attribution."""
+    try:
+        from runtime.config import record_recovery
+        record_recovery(_resolve_id(archive_id, env) or archive_id, chars, kind, env=env)
+    except Exception:
+        pass
+
+
+def _expand_output_impl(
+    archive_id: str,
+    *,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    env: dict[str, str] | None = None,
+) -> str | None:
     resolved = _resolve_id(archive_id, env)
     if not resolved:
         return None
@@ -1335,6 +1383,9 @@ def record_session_event(
     clean_sum = " ".join(redact_text(str(summary or ""), is_command=(kind == "cmd")).split())[:180]
     if not norm_ws or not clean_sum:
         return
+    from runtime.redaction import blocks_sensitive_persistence
+    if blocks_sensitive_persistence({"kind": kind, "summary": summary}, env=env):
+        return  # strict mode: never persist events (database or spool) it would not archive
     now = time.time()
     try:
         with closing(_connect(env)) as conn:

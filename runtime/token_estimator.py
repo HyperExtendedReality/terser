@@ -81,9 +81,26 @@ def _block_text(block: Any) -> str:
     return ""
 
 
+def _blocks_of(rec: dict[str, Any]) -> list[Any]:
+    """Blocks iterated by ``samples_from_claude_records`` for one record (must mirror its loop)."""
+    if rec.get("isSidechain"):
+        return []
+    msg = rec.get("message")
+    if not isinstance(msg, dict):
+        return []
+    content = msg.get("content")
+    return content if isinstance(content, list) else [content] if isinstance(content, str) else []
+
+
 def samples_from_claude_records(records: Iterable[dict[str, Any]], *, session: str = "",
                                 dominance: float = 0.85) -> list[dict[str, Any]]:
-    """Build (model, class, chars, tokens, session) samples from Claude-style transcript records."""
+    """Build (model, class, chars, tokens, session) samples from Claude-style transcript records.
+
+    Block texts are classified in one ``estimate_batch_detailed`` call (Rust when available; the class is
+    byte-identical to ``classify``)."""
+    records = [r for r in records if isinstance(r, dict)]
+    flat = [_block_text(b) for r in records for b in _blocks_of(r)]
+    classes = iter(r.get("class") or "prose" for r in estimate_batch_detailed(flat))
     pending: dict[str, int] = defaultdict(int)
     first_seen: dict[str, tuple[str, dict[str, int]]] = {}
     usage_by_id: dict[str, int] = {}
@@ -109,8 +126,9 @@ def samples_from_claude_records(records: Iterable[dict[str, Any]], *, session: s
                 usage_by_id[mid] = max(usage_by_id.get(mid, 0), new)
         for b in blocks:
             text = _block_text(b)
+            cls_b = next(classes)
             if text:
-                pending[classify(text)] += len(text)
+                pending[cls_b] += len(text)
     out: list[dict[str, Any]] = []
     for idx, mid in enumerate(order):
         if idx == 0:
@@ -220,3 +238,55 @@ def load_table(env: dict[str, str] | None = None, path: Path | None = None) -> d
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) and data.get("version") == TABLE_VERSION else None
+
+
+def estimate_batch_detailed(texts: list[str], model: str | None = None,
+                            table: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Batch ``estimate_detailed``; uses the Rust ``estimate_tokens`` kernel when it is available.
+
+    The kernel answers only where it is byte-exact with the Python classifier (ASCII or mostly
+    non-ASCII text) and returns ``null`` otherwise; those items, and everything when the kernel is
+    unavailable, use the pure-Python path. Results are identical either way.
+    """
+    texts = [t if isinstance(t, str) else "" for t in texts]
+    out: list[dict[str, Any] | None] = [None] * len(texts)
+    try:
+        from runtime import native_kernels as nk
+        res = nk._rust("estimate_tokens", {"texts": texts, "model": model or "", "table": table or {}},
+                       sum(len(t) for t in texts) // 4 + 1, items=False)
+        if isinstance(res, list) and len(res) == len(texts):
+            out = [r if isinstance(r, dict) else None for r in res]
+    except Exception:
+        pass
+    return [o if o is not None else estimate_detailed(t, model, table) for o, t in zip(out, texts)]
+
+
+def calibrate_from_logs(paths: Iterable[Path | str], *, min_samples: int = 30, holdout: float = 0.3,
+                        max_files: int = 200) -> dict[str, Any]:
+    """Fit and validate a table from real Claude transcript files (read-only; nothing is persisted here).
+
+    Each file is one session. Unreadable files are counted, never fatal. The report carries the sample
+    counts so a caller can see why a bucket stayed on chars/4."""
+    samples: list[dict[str, Any]] = []
+    files = skipped = 0
+    for p in list(paths)[:max_files]:
+        path = Path(p)
+        recs: list[dict[str, Any]] = []
+        try:
+            with path.open(encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(rec, dict):
+                        recs.append(rec)
+        except OSError:
+            skipped += 1
+            continue
+        files += 1
+        samples.extend(samples_from_claude_records(recs, session=path.stem))
+    table = fit_table(samples, min_samples=min_samples, holdout=holdout)
+    table["source"] = {"files": files, "unreadable_files": skipped, "samples": len(samples)}
+    table["usable_buckets"] = sum(1 for m in table["models"].values() for e in m.values() if e.get("usable"))
+    return table

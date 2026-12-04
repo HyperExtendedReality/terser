@@ -1,14 +1,12 @@
 //! Bounded, invalidation-aware cache for stable SessionStart checks, plus worker-lane detection.
 //!
-//! Status: library with unit tests, deliberately NOT wired into SessionStart. SessionStart
-//! stays in Python (the native entry delegates it) because parity cannot be guaranteed:
-//! the brief is assembled from memory, repo facts, atlas and index state, and the handler
-//! also clears read caches and writes per-session flags. The only "stable checks" in that path
-//! (`autopilot.quick_health`, `workspace_index_summary`) are sub-millisecond stats that Python
-//! computes itself, and `session_brief` documents that a persistent index cache could hide a
-//! newly built index. Caching them natively could only add staleness without removing the
-//! Python process, so no consumer exists. `is_worker_lane` likewise has no consumer: no
-//! vault-hint feature exists in Terser to suppress. Do not describe either as active.
+//! Status: wired into `index_grep` (native index-backed Grep), which caches the resolved
+//! workspace -> index mapping in the `index_summary` namespace. SessionStart itself stays in
+//! Python: its brief is assembled from memory, repo facts and per-session flags that must never
+//! be cached here. The cached mapping is invalidated by the index directory's mtime, so a newly
+//! built or removed index is seen on the next call. `detect_lane` is consumed by the SessionStart
+//! no-op check in `lib.rs` (a worker lane gets no brief or hints; mirrors Python
+//! `handoff_store.detect_lane`).
 //!
 //! Cache contract
 //! - Only allow-listed, workspace-scoped, non-private namespaces are stored (`NAMESPACES`).
@@ -152,6 +150,7 @@ pub fn put(
     true
 }
 
+#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Lane {
     /// A host-provided signal says this session is a delegated worker.
@@ -161,6 +160,7 @@ pub enum Lane {
     Primary,
 }
 
+#[allow(dead_code)]
 fn truthy(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
@@ -169,6 +169,7 @@ fn truthy(v: &str) -> bool {
 /// non-empty `agent_id` / `agent_type` string in the hook payload (Claude Code attaches these
 /// when a hook fires inside a subagent). The payload fields are documented host behavior but
 /// have not been verified against a live host in this repository.
+#[allow(dead_code)]
 pub fn detect_lane(payload: &Map<String, Value>, env_override: Option<&str>) -> Lane {
     if env_override.is_some_and(truthy) {
         return Lane::Worker("env:TERSER_WORKER_LANE");

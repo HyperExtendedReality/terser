@@ -405,3 +405,34 @@ def semantic_rerank(
         return {"rows": [rows[i] for i in order], "mode": "semantic", "model": ident}
     except Exception:
         return {"rows": rows, "mode": "lexical", "model": None}
+
+
+def semantic_recall_gate(
+    embedder: Embedder | None, labeled: list[dict[str, Any]], rows: list[dict[str, Any]], *,
+    k: int = 5, env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Labeled gate: semantic reranking is allowed only if recall@k and MRR are not worse than lexical.
+
+    Both modes are scored on the same labeled queries over the same candidate rows; the verdict is
+    ``pass`` / ``fail`` / ``skipped`` (disabled or no embedder). A pass is evidence for this fixture
+    only, never a general quality claim.
+    """
+    on = dict(env or os.environ)
+    on[SEMANTIC_ENV] = "1"
+    if embedder is None or not semantic_enabled(env):
+        return {"status": "skipped", "reason": "semantic retrieval is off or no embedder supplied; lexical stays in use"}
+
+    def run(use_semantic: bool, terms: list[str]) -> list[str]:
+        lex = rank_rows(terms, rows, limit=max(k, 10))["rows"]
+        if not use_semantic:
+            return [r["id"] for r in lex]
+        out = semantic_rerank(" ".join(terms), lex, embedder, env=on)
+        return [r["id"] for r in out["rows"]]
+
+    lexical = evaluate(lambda t: run(False, t), labeled, ks=(k,))
+    semantic = evaluate(lambda t: run(True, t), labeled, ks=(k,))
+    if not lexical.get("queries"):
+        return {"status": "skipped", "reason": "no labeled queries"}
+    ok = semantic[f"recall@{k}"] >= lexical[f"recall@{k}"] and semantic["mrr"] >= lexical["mrr"]
+    return {"status": "pass" if ok else "fail", "lexical": lexical, "semantic": semantic,
+            "action": "allow_semantic_rerank" if ok else "keep_lexical_only"}

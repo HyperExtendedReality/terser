@@ -887,6 +887,14 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as exc:
             print(f"[Codex] {exc}", file=sys.stderr)
             return 1
+    if (args.claude or args.antigravity) and not (args.codex or args.all or args.build_dist) \
+            and not args.uninstall and not args.dry_run:
+        # Keep the local Codex marketplace in dist/codex current on every install.
+        try:
+            build_codex_marketplace(_CODEX_MARKETPLACE, use_native=not args.no_native)
+            print(f"[Codex] Refreshed {_CODEX_MARKETPLACE}")
+        except (OSError, ValueError) as exc:
+            print(f"[Codex] dist refresh failed: {exc}", file=sys.stderr)
     if args.claude or args.all:
         print_claude_instructions()
     if args.statusline:

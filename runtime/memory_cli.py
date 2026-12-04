@@ -69,8 +69,8 @@ def run_memory_cli(workspace: str, arguments: list[str]) -> int:
     dependency.add_argument("requires")
     dependency.add_argument("--remove", action="store_true")
 
-    auth = actions.add_parser("authority", help="Versioned authority records: declare, promote, correct, revoke, inspect, explain, check")
-    auth.add_argument("verb", choices=["declare", "promote", "correct", "revoke", "inspect", "explain", "check"])
+    auth = actions.add_parser("authority", help="Versioned authority records: declare, promote, correct, revoke, inspect, explain, check, validate, supersede")
+    auth.add_argument("verb", choices=["declare", "promote", "correct", "revoke", "inspect", "explain", "check", "validate", "supersede"])
     auth.add_argument("id", nargs="?", default="")
     auth.add_argument("--type", dest="record_type")
     auth.add_argument("--source-type")
@@ -82,6 +82,8 @@ def run_memory_cli(workspace: str, arguments: list[str]) -> int:
     auth.add_argument("--promoted-by")
     auth.add_argument("--reason", default="")
     auth.add_argument("--history", action="store_true")
+    auth.add_argument("--verify", action="store_true", help="promote: require a file-backed source to match its recorded revision")
+    auth.add_argument("--superseded-by", dest="new_id", default="", help="supersede: id of the replacing record")
     dedupe = actions.add_parser("dedupe-candidates", help="Review possible duplicate memories without changing them")
     dedupe.add_argument("--limit", type=int, default=20)
     history = actions.add_parser("history", help="Show previous revisions of a memory")
@@ -170,13 +172,19 @@ def run_memory_cli(workspace: str, arguments: list[str]) -> int:
                                          source_ref=args.source_ref, source_revision=args.source_revision,
                                          actor=args.actor, resource=args.resource, action=args.act)
             elif v == "promote":
-                result = store.authority("promote", args.id, promoted_by=args.promoted_by or "")
+                result = store.authority("promote", args.id, promoted_by=args.promoted_by or "", verify=args.verify)
             elif v == "revoke":
                 result = store.authority("revoke", args.id, reason=args.reason)
             elif v == "correct":
                 changes = {k: val for k, val in (("actor", args.actor), ("resource", args.resource), ("action", args.act))
                            if val != "*"}
                 result = store.authority("correct", args.id, **changes)
+            elif v == "validate":
+                result = store.authority("validate", args.id)
+            elif v == "supersede":
+                if not args.new_id:
+                    raise ValueError("supersede requires --superseded-by")
+                result = store.authority("supersede", args.id, new_id=args.new_id)
             elif v == "inspect":
                 result = store.authority("inspect", args.id, history=args.history)
             else:

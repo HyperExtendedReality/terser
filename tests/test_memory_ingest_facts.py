@@ -53,6 +53,34 @@ class IngestTests(Base):
         self.assertEqual(ingest_batch(self.other, "s", self.events(1))["stored"], 1)  # workspace-scoped
         self.assertEqual(ingest_batch(self.store, "t", self.events(1))["stored"], 1)  # stream-scoped
 
+    def test_concurrent_workers_replaying_same_events_store_each_exactly_once(self):
+        import threading
+        errors, results = [], []
+
+        def worker():
+            try:
+                store = MemoryStore(str(self.root / "ws"), self.env)
+                for _ in range(3):
+                    results.append(ingest_batch(store, "s", self.events(6), position="5"))
+            except Exception as exc:  # pragma: no cover - failure path asserted below
+                errors.append(repr(exc))
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(self.store.export()), 6)
+        self.assertEqual(sum(r["stored"] for r in results), 6)
+        self.assertEqual(self.other.export(), [])
+
+    def test_redaction_survives_replay(self):
+        secret = "sk-" + "a" * 30
+        ingest_batch(self.store, "s", [{"event_id": "x1", "text": f"token {secret} used"}])
+        ingest_batch(self.store, "s", [{"event_id": "x1", "text": f"token {secret} used"}])
+        for row in self.store.export():
+            self.assertNotIn(secret, str(row))
+
     def test_deleted_events_are_not_resurrected_by_replay(self):
         ingest_batch(self.store, "s", self.events(2))
         victim = self.store.export()[0]

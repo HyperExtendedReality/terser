@@ -318,6 +318,39 @@ class RepoTests(_Home):
         self.assertIn('comments, strings', result['evidence']['limitations'])
         self.assertIn('not coverage', index_mcp._ACTIONS_MENU['get_untested_symbols']['desc'])
 
+    def test_untested_coverage_import_reports_stale_partial_and_missing_reports(self) -> None:
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'src').mkdir()
+            src = root / 'src' / 'app.py'
+            src.write_text('def hit():\n    pass\n\ndef miss():\n    pass\n\ndef nodata():\n    pass\n', encoding='utf-8')
+            report = root / 'lcov.info'
+            report.write_text('SF:src/app.py\nDA:1,3\nDA:2,3\nDA:4,0\nDA:5,0\nend_of_record\n', encoding='utf-8')
+
+            class Context:
+                files = ['tests/test_x.py', 'src/app.py']
+                symbols = [{'file': 'src/app.py', 'kind': 'function', 'name': n, 'start_line': a, 'end_line': b}
+                           for n, a, b in (('hit', 1, 2), ('miss', 4, 5), ('nodata', 7, 8))]
+
+                def text(self, rel):
+                    return ''
+            Context.root = root
+            fresh_time = report.stat().st_mtime + 10
+            os.utime(src, (fresh_time - 100, fresh_time - 100))
+            result = index_analysis.get_untested_symbols(Context(), {'coverage_path': 'lcov.info'})
+            cov = result['coverage_report']
+            self.assertFalse(cov['stale_vs_source'])
+            self.assertEqual(sorted(cov['classified']), ['hit:covered', 'miss:uncovered'])  # partial: nodata unclassified
+            self.assertIn('not run by Terser', cov['note'])
+            os.utime(src, (fresh_time + 100, fresh_time + 100))  # source newer than the report
+            stale = index_analysis.get_untested_symbols(Context(), {'coverage_path': 'lcov.info'})['coverage_report']
+            self.assertTrue(stale['stale_vs_source'])
+            self.assertEqual(sorted(stale['classified']), ['hit:covered_stale_report', 'miss:uncovered_stale_report'])
+            missing = index_analysis.get_untested_symbols(Context(), {'coverage_path': 'absent.info'})
+            self.assertIn('error', missing['coverage_report'])
+            self.assertIn('not execution or coverage', missing['evidence']['limitations'])
+
     def test_untested_reports_missing_test_files(self) -> None:
         class Context:
             root = Path('.')

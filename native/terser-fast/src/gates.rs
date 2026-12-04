@@ -322,7 +322,7 @@ pub fn bash_pre_is_noop(
     form_repair_is_noop(host, &ws, cfg)
 }
 
-fn code_index_dir() -> PathBuf {
+pub fn code_index_dir() -> PathBuf {
     let raw = env_str("TERSER_INDEX_PATH");
     let raw = raw.trim();
     if raw.is_empty() {
@@ -348,7 +348,7 @@ pub fn grep_pre_is_noop(host: &str, tool_input: &Map<String, Value>, cfg: &Confi
         .or_else(|| tool_input.get("Query"))
         .or_else(|| tool_input.get("query"));
     let pattern = match raw_pat {
-        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::String(s)) => s.clone(), // Python does not strip the pattern
         Some(Value::Null) | None => String::new(),
         Some(_) => return false, // Python str()-coerces odd types; let it decide
     };
@@ -403,7 +403,7 @@ fn session_flags(sid: &str) -> Map<String, Value> {
     read_session_flags(sid)
 }
 
-fn normalize_ws(ws: &str) -> String {
+pub fn normalize_ws(ws: &str) -> String {
     let trimmed = ws.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -817,6 +817,29 @@ pub fn is_archive_recovery_mcp(tool: &str, args: &Map<String, Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_recovery_commands_match_python_corpus() {
+        // Same corpus as tests/test_recovery_bypass.py: every form must bypass dedup/rewrite.
+        let cfg = Config::default();
+        let ti = Map::new();
+        for cmd in [
+            "terse expand abc --raw",
+            "cd /tmp && terse expand abc 1 50",
+            "bash -c \"terse expand abc --raw\"",
+            "python runtime/cli.py expand abc",
+            "python -m runtime.cli expand abc --raw",
+            "cd /tmp && terse search-archives needle",
+            "\"C:\\Program Files\\terse.exe\" expand abc",
+            "terse.ps1 expand abc 1 10",
+            "terse query abc needle",
+        ] {
+            assert!(shell_may_be_archive_recovery(&ti, cmd, &cfg), "{cmd}");
+        }
+        let mut with_flag = Map::new();
+        with_flag.insert("no_dedup".into(), Value::Bool(true));
+        assert!(shell_may_be_archive_recovery(&with_flag, "ls -la", &cfg));
+    }
 
     #[test]
     fn grep_gate_rejects_regex_and_short_patterns() {

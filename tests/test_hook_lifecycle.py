@@ -179,6 +179,31 @@ class VerifyTests(Base):
         blob = "".join(p.read_text() for p in Path(self.env["TERSER_HOME"]).rglob("*.json"))
         self.assertNotIn(str(self.tmp), blob)
 
+    def test_concurrent_tallies_and_pending_are_not_lost(self):
+        import threading
+        errs = []
+
+        def work(i):
+            try:
+                sid = f"c{i}"
+                hook_verify.record_pending(sid, "claude", "tu1", "raw line number one here\nraw two", "served summary text here ok",
+                                           env=self.env, now=1.0)
+                hook_verify.verify_pending(sid, None, env=self.env, now=100.0)
+            except Exception as exc:  # pragma: no cover
+                errs.append(exc)
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertFalse(errs)
+        self.assertEqual(hook_verify.honored_summary(self.env)["claude/unknown"]["unverified"], 12)
+
+    def test_pointer_and_full_verdicts_and_missing_transcript_path(self):
+        raw, served = self._pending("p1")
+        self.assertEqual(hook_verify.verify_pending("p1", str(self.tmp / "nope.jsonl"), env=self.env, now=100.0)["unverified"], 1)
+
     def test_tool_result_outside_tail_stays_pending(self):
         self._pending("v5")
         c = hook_verify.verify_pending("v5", self._transcript("x", tid="other"), env=self.env, now=100.0)
@@ -447,6 +472,23 @@ class DetectorAndDiagTests(Base):
         self.assertNotIn("<", f["message"])
         self.assertIsNone(waste_detectors.overpowered_model("haiku", small, reads))
         self.assertEqual(len(waste_detectors.run_all("opus", small, reads)), 1)
+
+    def test_doctor_rows_for_detectors_and_raw_reasons(self):
+        hook_budget.record_raw_reason('short', 'bash', env=self.env)
+        row = hook_budget.doctor_summary(self.env)[0]
+        self.assertIn('bash:short=1', row)
+        self.assertIn('not savings', row)
+        env = dict(self.env, TERSER_CLAUDE_PROJECTS=str(self.tmp / 'none'))
+        self.assertIn('no local transcript', waste_detectors.doctor_summary(env)[0])
+        proj = self.tmp / 'proj'
+        (proj / 'p').mkdir(parents=True)
+        rows = [{'message': {'role': 'assistant', 'model': 'claude-opus', 'usage': {'output_tokens': 50},
+                             'content': [{'type': 'tool_use', 'id': f'r{i}', 'name': 'Read', 'input': {'p': i}},
+                                         {'type': 'tool_use', 'id': f's{i}', 'name': 'Read', 'input': {'q': i}}]}} for i in range(9)]
+        (proj / 'p' / 's.jsonl').write_text(chr(10).join(json.dumps(r) for r in rows), encoding='utf-8')
+        out = waste_detectors.doctor_summary(dict(self.env, TERSER_CLAUDE_PROJECTS=str(proj)))
+        self.assertTrue(any('overpowered' in x or 'estimate' in x for x in out), out)
+        self.assertFalse(any(str(self.tmp) in x for x in out))
 
     def test_transcript_loader(self):
         rows = [{"message": {"role": "assistant", "model": "claude-opus", "usage": {"output_tokens": 10},

@@ -46,6 +46,39 @@ class DependencyIndexTests(unittest.TestCase):
         self.assertIn('error', index_mcp.index_python_dependency('relative', 'demo-dist', 'demo'))
         self.assertIn('error', index_mcp.index_python_dependency(str(self.site), 'demo-dist', '../demo'))
 
+    def test_lockfile_pin_match_mismatch_and_unpinned(self):
+        lock = self.root / 'requirements.txt'
+        for body, expect in (('demo-dist==1.2\n', 'match'), ('Demo_Dist==9.9 ; python_version>"3"\n', 'mismatch'),
+                             ('other==1\n', 'not pinned')):
+            lock.write_text(body, encoding='utf-8')
+            r = index_mcp.dispatch_action('index_python_dependency', {'site_packages': str(self.site), 'distribution': 'demo_dist',
+                                                                      'package': 'demo', 'lockfile': str(lock)}, env=self.env)
+            self.assertTrue(r['dependency']['lockfile_match'].startswith(expect), r)
+        r = index_mcp.index_python_dependency(str(self.site), 'demo-dist', 'demo', env=self.env, lockfile='rel.txt')
+        self.assertEqual(r['dependency']['lockfile_match'], 'lockfile unreadable')
+
+    def test_binary_only_and_ambiguous_environments_fail_closed(self):
+        (self.site / 'native').mkdir()
+        (self.site / 'native' / 'mod.pyd').write_bytes(b'MZ')
+        self.assertIn('error', index_mcp.index_python_dependency(str(self.site), 'demo-dist', 'native', env=self.env))
+        dup = self.site / 'demo_dist-2.0.dist-info'
+        dup.mkdir()
+        (dup / 'METADATA').write_text('Metadata-Version: 2.1\nName: demo-dist\nVersion: 2.0\n', encoding='utf-8')
+        self.assertIn('ambiguous', self.invoke()['error'])
+        other = self.root / 'other-site'
+        other.mkdir()
+        self.assertIn('not found', index_mcp.index_python_dependency(str(other), 'demo-dist', 'demo', env=self.env)['error'])
+
+    def test_symlinked_package_and_source_rejected(self):
+        target = self.root / 'elsewhere'
+        target.mkdir()
+        (target / '__init__.py').write_text('x = 1\n', encoding='utf-8')
+        try:
+            (self.site / 'linked').symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest('symlinks unavailable')
+        self.assertIn('error', index_mcp.index_python_dependency(str(self.site), 'demo-dist', 'linked', env=self.env))
+
 
 if __name__ == '__main__':
     unittest.main()

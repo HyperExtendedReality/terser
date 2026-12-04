@@ -22,6 +22,7 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +89,41 @@ def _pending_path(sid: str, env: dict[str, str] | None) -> Path:
     return state_home(env) / "hook-verify" / f"{_SID_RE.sub('_', sid)[:80]}.json"
 
 
+@contextmanager
+def _locked(path: Path, *, wait_s: float = 1.0, stale_s: float = 5.0):
+    """Best-effort cross-process lock around a read-modify-write. Fail-open: after ``wait_s`` the
+    caller proceeds unlocked (a lost tally is acceptable; a stuck hook is not)."""
+    lock = path.with_name(path.name + ".lock")
+    held = False
+    deadline = time.monotonic() + wait_s
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            try:
+                os.close(os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                held = True
+                break
+            except (FileExistsError, PermissionError):  # PermissionError: Windows delete-pending
+                try:
+                    if time.time() - lock.stat().st_mtime > stale_s:
+                        lock.unlink()
+                        continue
+                except OSError:
+                    continue
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.005)
+            except OSError:
+                break
+        yield
+    finally:
+        if held:
+            try:
+                lock.unlink()
+            except OSError:
+                pass
+
+
 def _read(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -108,10 +144,11 @@ def record_pending(sid: str, host: str, tool_use_id: str, raw: Any, served: Any,
             "ts": time.time() if now is None else now, "marker": marker, "raw": raw_probe, "saved": saved,
         }
         path = _pending_path(sid, env)
-        items = _read(path)
-        items = items if isinstance(items, list) else []
-        items.append(entry)
-        atomic_write_json(path, items[-MAX_PENDING:])
+        with _locked(path):
+            items = _read(path)
+            items = items if isinstance(items, list) else []
+            items.append(entry)
+            atomic_write_json(path, items[-MAX_PENDING:])
         return True
     except Exception:
         return False
@@ -207,6 +244,11 @@ def verify_pending(sid: str, transcript_path: str | None, *, env: dict[str, str]
 
 def _tally(entry: dict[str, Any], verdict: str, env: dict[str, str] | None) -> None:
     path = state_home(env) / _STATS_FILE
+    with _locked(path):
+        _tally_unlocked(path, entry, verdict)
+
+
+def _tally_unlocked(path: Path, entry: dict[str, Any], verdict: str) -> None:
     data = _read(path)
     data = data if isinstance(data, dict) else {}
     slot = data.setdefault("hosts", {}).setdefault(str(entry.get("host") or "unknown"), {}).setdefault(

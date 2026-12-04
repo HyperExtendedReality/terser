@@ -58,6 +58,81 @@ class ResolutionTests(unittest.TestCase):
                 self.assertIn("Ambiguous repository", result["error"])
             self.assertTrue(all(path.read_text(encoding="utf-8") == "def run():\n    return 1\n" for path in originals))
 
+    def test_worktree_cwd_prefers_deepest_containing_root_and_sibling_worktrees_stay_separate(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {"TERSER_INDEX_PATH": str(root / "idx")}
+            (root / "idx").mkdir()
+            main, wt = root / "app", root / "app" / ".worktrees" / "feat"
+            wt.mkdir(parents=True)
+            for slug, src in (("app-main", main), ("app-feat", wt)):
+                (root / "idx" / f"{slug}.meta.json").write_text(
+                    json.dumps({"repo": slug, "source_root": str(src)}), encoding="utf-8")
+            old = os.getcwd()
+            try:
+                os.chdir(wt)
+                self.assertEqual(index_mcp._resolve_repo_slug("", env=env)[0], "app-feat")
+                os.chdir(main)
+                self.assertEqual(index_mcp._resolve_repo_slug("", env=env)[0], "app-main")
+            finally:
+                os.chdir(old)
+            with self.assertRaisesRegex(ValueError, "app-feat.*app-main|app-main.*app-feat"):
+                index_mcp._resolve_repo_slug("app", env=env)
+
+    def test_symlinked_workspace_resolves_to_same_root_only_when_target_matches(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {"TERSER_INDEX_PATH": str(root / "idx")}
+            (root / "idx").mkdir()
+            real = root / "real"
+            real.mkdir()
+            link = root / "link"
+            try:
+                link.symlink_to(real, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            (root / "idx" / "real-1.meta.json").write_text(
+                json.dumps({"repo": "real-1", "source_root": str(real)}), encoding="utf-8")
+            (root / "idx" / "other-1.meta.json").write_text(
+                json.dumps({"repo": "other-1", "source_root": str(root / "other")}), encoding="utf-8")
+            old = os.getcwd()
+            try:
+                os.chdir(link)
+                got = index_mcp._resolve_repo_slug("", env=env)
+            finally:
+                os.chdir(old)
+            # Never silently pick the unrelated repository; either the real one or no match.
+            self.assertTrue(got is None or got[0] == "real-1")
+
+    def test_concurrent_registration_never_yields_a_wrong_or_partial_resolution(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {"TERSER_INDEX_PATH": str(root)}
+            (root / "svc-a.meta.json").write_text(json.dumps({"repo": "svc-a", "source_root": str(root / "a")}), encoding="utf-8")
+            outcomes, stop = [], threading.Event()
+
+            def register():
+                for i in range(40):
+                    (root / f"svc-b{i}.meta.json").write_text(
+                        json.dumps({"repo": f"svc-b{i}", "source_root": str(root / f"b{i}")}), encoding="utf-8")
+                stop.set()
+
+            t = threading.Thread(target=register)
+            t.start()
+            while not stop.is_set():
+                try:
+                    outcomes.append(index_mcp._resolve_repo_slug("svc", env=env)[0])
+                except ValueError as exc:
+                    outcomes.append("ambiguous" if "svc-a" in str(exc) else "bad")
+            t.join()
+            self.assertTrue(set(outcomes) <= {"svc-a", "ambiguous"})
+            with self.assertRaises(ValueError):
+                index_mcp._resolve_repo_slug("svc", env=env)
+            self.assertEqual(index_mcp._resolve_repo_slug("svc-a", env=env)[0], "svc-a")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,6 +82,7 @@ _GENERIC_SYM_RE = re.compile(
 _ACTIONS_MENU: dict[str, dict[str, str]] = {
     **index_live.ACTIONS,
     "index_folder": {"args": '{"path": "<abs-path>"}', "desc": "Index or refresh a local repository folder"},
+    "jobs": {"args": '{"op": "start|status|cancel|result", "kind": "index", "params": {"path": "<rel-or-abs path inside cwd>"}, "id": "<job id>", "cwd": "<workspace>"}', "desc": "Bounded background jobs (kind index): start returns a job id; poll status/result instead of blocking"},
     "index_python_dependency": {"args": '{"site_packages": "<absolute site-packages>", "distribution": "<installed distribution>", "package": "<top-level package>"}', "desc": "Opt in to indexing an installed Python package's local source without importing it"},
     "list_repos": {"args": "{}", "desc": "List all indexed repositories"},
     "get_file_tree": {"args": '{"repo": "<name>"}', "desc": "List indexed source files in a repo"},
@@ -100,6 +101,7 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     "recut_context": {"args": '{"cursor": "<next_cursor>", "limit": 80}', "desc": "Continue a pinned source slice or select another exact range"},
     "invalidate_cache": {"args": '{"repo": "<name>"}', "desc": "Delete stored index for a repository"},
     "search_sandbox": {"args": '{"archive_id": "--last", "query": "<terms>", "limit": 5}', "desc": "BM25 FTS5 search over an archived output or indexed doc"},
+    "search_archives": {"args": '{"query": "<terms>", "session": "<optional>", "source": "<optional command>", "limit": 10, "cursor": "<optional>"}', "desc": "Search archived outputs across sessions/commands in this workspace with provenance; use expand_sandbox on an archive_id for full text"},
     "expand_sandbox": {"args": '{"archive_id": "--last", "start_line": 1, "end_line": 60}', "desc": "Read an exact line range from an archived output"},
     "index_sandbox_file": {"args": '{"path": "<abs-path>"}', "desc": "Index a large local doc or log into sandbox.db for BM25 search"},
     "execute_batch": {"args": '{"commands": ["git log --oneline -50", ["npm", "ls"]], "queries": ["<terms>"], "cwd": "<dir>"}', "desc": "Run several safe commands in one call; large outputs are indexed and only lines matching the queries come back"},
@@ -1312,13 +1314,36 @@ def _parser_package_fingerprint(spec: Any) -> str:
         for name, path in sorted(files, key=lambda item: (item[0], str(item[1]))):
             digest.update(name.encode('utf-8', errors='surrogatepass'))
             digest.update(b'\0')
-            with path.open('rb') as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                    digest.update(chunk)
+            digest.update(_parser_file_digest(path))
             digest.update(b'\0')
     except OSError:
         return 'unreadable'
     return digest.hexdigest()
+
+
+_PARSER_FILE_MEMO: dict[tuple[str, int, int], bytes] = {}
+_PARSER_MEMO_MIN_BYTES = 1024 * 1024
+
+
+def _parser_file_digest(path: Path) -> bytes:
+    """Content digest of one parser file; large grammar binaries are memoized per
+    (path, size, mtime_ns) so repeated tag computations do not re-hash the language pack.
+    Small files are always re-read, so same-size replacements are never missed."""
+    st = path.stat()
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    large = st.st_size >= _PARSER_MEMO_MIN_BYTES
+    if large and key in _PARSER_FILE_MEMO:
+        return _PARSER_FILE_MEMO[key]
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(chunk)
+    out = h.digest()
+    if large:
+        if len(_PARSER_FILE_MEMO) > 512:
+            _PARSER_FILE_MEMO.clear()
+        _PARSER_FILE_MEMO[key] = out
+    return out
 
 
 def _extractor_tag() -> str:
@@ -1578,8 +1603,27 @@ def _refresh_parser_cache() -> None:
         _TS_PARSER_TAG = parser_tag
 
 
+def _lockfile_pin_status(lockfile: str, distribution: str, installed: str) -> str:
+    """Compare an installed version with a requirements-style ``name==version`` pin; read-only, bounded."""
+    if not lockfile:
+        return "not checked"
+    path = Path(lockfile)
+    try:
+        if not path.is_absolute() or not path.is_file() or path.stat().st_size > 2_000_000:
+            return "lockfile unreadable"
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "lockfile unreadable"
+    norm = lambda value: re.sub(r"[-_.]+", "-", value).lower()
+    for line in text.splitlines():
+        m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9_.-]*)\s*(?:\[[^\]]*\])?\s*==\s*([^\s;#\\]+)", line)
+        if m and norm(m.group(1)) == norm(distribution):
+            return "match" if m.group(2) == installed else f"mismatch: lockfile pins {m.group(2)}, installed {installed}"
+    return "not pinned"
+
+
 def index_python_dependency(site_packages: str, distribution: str, package: str, *,
-                            env: dict[str, str] | None = None) -> dict[str, Any]:
+                            env: dict[str, str] | None = None, lockfile: str = "") -> dict[str, Any]:
     """Index one explicitly selected installed package without importing its code.
 
     RECORD establishes ownership, not integrity or lockfile compatibility. Refuse
@@ -1640,7 +1684,7 @@ def index_python_dependency(site_packages: str, distribution: str, package: str,
             result["dependency"] = {"distribution": dist.metadata.get("Name"), "version": dist.version,
                                     "origin": str(root), "site_packages": str(site),
                                     "ownership": "installed RECORD (not integrity-verified)",
-                                    "lockfile_match": "not checked"}
+                                    "lockfile_match": _lockfile_pin_status(lockfile, distribution, dist.version)}
         return result
     except (OSError, ValueError, KeyError) as exc:
         return {"error": f"Cannot inspect installation metadata: {type(exc).__name__}"}
@@ -1738,6 +1782,12 @@ def index_folder(path: str, *, env: dict[str, str] | None = None, max_files: int
         )
     except (OSError, sqlite3.Error, RuntimeError) as exc:
         return {"error": f"Cannot update index for {root}: {exc}"}
+    try:  # reparsed files may have changed: stop counting their served results as current
+        from runtime import index_core_freshness as _fresh_idx
+
+        _fresh_idx.LEDGER.edited([rel for rel in rels if rel not in reused])
+    except Exception:
+        pass
     meta = {
         "repo": slug,
         "source_root": str(root),
@@ -3196,9 +3246,34 @@ def _extra_action_names() -> set[str]:
 
 def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
     try:
-        return _dispatch_action(action, args, env=env)
+        result = _dispatch_action(action, args, env=env)
     except AmbiguousRepositoryError as exc:
         return {"error": str(exc)}
+    return _account_retrieval(action, args, result, env)
+
+
+def _account_retrieval(action: str, args: dict[str, Any], result: Any, env: dict[str, str] | None) -> Any:
+    """Opt-in advisory budget accounting (never blocks, never alters content beyond `_meta`)."""
+    session = str(args.get("session_id") or "").strip() if isinstance(args, dict) else ""
+    if not session or not isinstance(result, dict) or "error" in result:
+        return result
+    try:
+        from runtime import retrieval_plan_calibration as rpc
+
+        if not rpc.budget_tokens(env):
+            return result
+        est = len(json.dumps(result, default=str)) // 4
+        rpc.record(session, action, est, env)
+        if action == "assemble_task_context" and isinstance(args.get("token_budget"), int):
+            rpc.record_plan(session, action, int(args["token_budget"]), est, env)
+        status = rpc.status(session, env)
+        if status:
+            meta = result.setdefault("_meta", {}) if isinstance(result.get("_meta", {}), dict) else None
+            if meta is not None:
+                meta["session_budget"] = status
+    except Exception:
+        pass
+    return result
 
 
 def _dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -3277,6 +3352,21 @@ def _dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] |
             return {"error": f"Archive `{aid}` not found or query empty."}
         return {"archive_id": aid, "result": res}
 
+    if action == "search_archives":
+        from runtime import context_sandbox
+
+        workspace = str(args.get("workspace") or os.getcwd())
+        # Host-supplied authorization: TERSER_ALLOWED_WORKSPACES (os.pathsep list). Default: this
+        # server's working directory only, so a model cannot widen the search by naming another path.
+        allowed_raw = (env or os.environ).get("TERSER_ALLOWED_WORKSPACES") or os.environ.get("TERSER_ALLOWED_WORKSPACES") or ""
+        allowed = [p for p in allowed_raw.split(os.pathsep) if p.strip()] or [os.getcwd()]
+        return context_sandbox.search_archives(
+            str(args.get("query") or ""), workspace=workspace,
+            session_id=str(args.get("session") or args.get("session_id") or "").strip() or None,
+            source=str(args.get("source") or "").strip() or None,
+            limit=max(1, min(50, int(args.get("limit") or 10))), cursor=args.get("cursor") or None,
+            allowed_workspaces=allowed, env=env)
+
     if action == "expand_sandbox":
         from runtime import context_sandbox
 
@@ -3310,10 +3400,28 @@ def _dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] |
     if action == "index_folder":
         return index_folder(str(args.get("path") or os.getcwd()), env=env)
 
+    if action == "jobs":
+        from runtime import job_manager
+
+        ws = str(args.get("cwd") or os.getcwd())
+        op = str(args.get("op") or "status")
+        jid = str(args.get("id") or "")
+        if op == "start":
+            return job_manager.submit(str(args.get("kind") or "index"), args.get("params") if isinstance(args.get("params"), dict) else {},
+                                      workspace=ws, env=env)
+        if op in ("status", "result") and jid:
+            return job_manager.get(jid, workspace=ws, env=env, with_result=op == "result") or {"error": "unknown job"}
+        if op == "cancel" and jid:
+            return job_manager.cancel(jid, workspace=ws, env=env)
+        if op == "status":
+            return {"kinds": job_manager.kinds(), "jobs": job_manager.list_jobs(workspace=ws, env=env)}
+        return {"error": "jobs needs op=start|status|cancel|result (and id for cancel/result)"}
+
     if action == "index_python_dependency":
         return index_python_dependency(str(args.get("site_packages") or ""),
                                        str(args.get("distribution") or ""),
-                                       str(args.get("package") or ""), env=env)
+                                       str(args.get("package") or ""), env=env,
+                                       lockfile=str(args.get("lockfile") or ""))
 
     if action == "list_repos":
         idir = index_dir(env)
@@ -3434,7 +3542,7 @@ def _dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] |
                     fresh.annotate(out_payload, fresh.coverage_contract(r_slug, env, meta=r_meta), empty=not ordered)
                     sess = str(args.get("session_id") or "default")
                     fresh.LEDGER.served(sess, hashlib.sha1(q.encode()).hexdigest()[:10], ordered,
-                                        fresh.revisions_for(r_slug, [str(m.get("file") or "") for m in ordered], env))
+                                        fresh.revisions_for(r_slug, [str(m.get("file") or "") for m in ordered], env), env=env)
                 except Exception:  # advisory evidence must never fail a search
                     pass
                 return out_payload
@@ -3445,7 +3553,7 @@ def _dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] |
                 try:
                     from runtime import index_core_freshness as _fresh
 
-                    _fresh.LEDGER.fetched(str(args.get("session_id") or "default"), sid)
+                    _fresh.LEDGER.fetched(str(args.get("session_id") or "default"), sid, env=env)
                 except Exception:
                     pass
                 return _read_symbol_code(
@@ -4377,7 +4485,9 @@ def main(argv: list[str] | None = None) -> int:
         import subprocess
 
         try:
-            return subprocess.call([native, *sys.argv[1:]])
+            from runtime.config import no_window_kwargs
+            # Without a console the child only sees the MCP pipes if they are passed explicitly.
+            return subprocess.call([native, *sys.argv[1:]], stdin=0, stdout=1, stderr=2, **no_window_kwargs())
         except OSError:
             pass
     return _serve_stdio()

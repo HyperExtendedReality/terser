@@ -54,6 +54,40 @@ def _is_antigravity_transcript(path: Path) -> bool:
     return path.name in ("transcript.jsonl", "transcript_full.jsonl") and path.parent.name == "logs"
 
 
+def _retrieval_budget(session_id: str) -> dict | None:
+    try:
+        from runtime import retrieval_plan_calibration
+        return retrieval_plan_calibration.status(session_id)
+    except Exception:
+        return None
+
+
+def _retrieval(session_id: str) -> dict | None:
+    """Advisory retrieval delivery counts with denominators; None when this session recorded none."""
+    try:
+        from runtime import analytics
+        t = analytics.retrieval_telemetry(session_id)
+        if not t:
+            return None
+        keys = ("queries", "unique_symbols_served", "served_then_fetched", "fetch_rate", "redelivered_same_revision",
+                "invalidated_by_edit", "served_without_known_revision", "denominators", "note")
+        return {k: t.get(k) for k in keys}
+    except Exception:
+        return None
+
+
+def _recovery_net(session_id: str) -> dict | None:
+    """Gross vs net estimated tokens after attributed archive recoveries (estimates, may be partial)."""
+    try:
+        from runtime import analytics
+        net = analytics.recovery_net_report(session_id=session_id)
+        keys = ("events", "gross_saved_tokens", "recovery_tokens_attributed", "net_saved_tokens", "partial",
+                "unlinked_savings_tokens", "label")
+        return {k: net[k] for k in keys} | {"unattributed_recovery_tokens": net["unattributed_recoveries"]["tokens"]}
+    except Exception:
+        return None
+
+
 def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: str = "") -> dict[str, Any]:
     from runtime import analytics, antigravity_proto, autopilot, hud_cache, model_catalog
 
@@ -200,6 +234,12 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
                                     cache_write_mult=session_price["cache_write_mult"],
                                     basis="configured rate" if cfg.get("price_input_per_mtok") is not None else "model catalog estimate")
             cost = analytics.hud_session_cost(st, cfg, session_price)
+            cost_breakdown = analytics.billed_cost_breakdown(st, session_price) if session_price is not None else None
+            # A model absent from the price catalog (and no configured rate) is costed from
+            # reference defaults: an estimate, not a catalog price. Say so instead of implying a bill.
+            unpriced_models = sorted({r[0] for r in st.request_usage if r[0]
+                                      and cfg.get("price_input_per_mtok") is None
+                                      and model_catalog.api_rates(r[0]) is None}) if cost is not None else []
             sess.update(
                 session_id=st.session_id or session_id,
                 model=st.model,
@@ -209,10 +249,16 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
                 cache_read_tok=st.cache_read,
                 cache_write_tok=st.cache_write,
                 cost_usd=cost,
-                cost_basis="standard API estimate" if cost is not None else None,
-                cost_evidence=analytics.billed_cost_breakdown(st, session_price)["evidence"]
-                if cost is not None and session_price is not None else {"usage_source": "unavailable"},
-                cost_partial=True if cost is None else None,
+                cost_basis=("reference-rate estimate (no catalog price for: " + ", ".join(unpriced_models) + ")"
+                            if unpriced_models else "standard API estimate" if cost is not None else None),
+                # Keep the evidence block even when the total is partial so the band can say
+                # which components were priced; only a missing price table is "unavailable".
+                cost_evidence=(dict(cost_breakdown["evidence"], unpriced_models=unpriced_models) if unpriced_models and cost_breakdown is not None
+                               else cost_breakdown["evidence"] if cost_breakdown is not None
+                               else {"usage_source": "provider-reported", "pricing_source": "unverified-defaults",
+                                     "unpriced_models": unpriced_models} if unpriced_models
+                               else {"usage_source": "unavailable"}),
+                cost_partial=True if (cost is None or unpriced_models or (cost_breakdown is not None and cost_breakdown["partial"])) else None,
                 ctx_fill=round(fill, 4) if fill is not None else None,
                 ctx_window=window,
                 ctx_effective_window=win["window"] if win else (window if effective_host != "claude" else None),
@@ -271,6 +317,9 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             # Savings dollars are modeled from the input rate times saved
             # tokens; they are never a provider-reported credit, and an
             # unknown price yields "unpriced", not zero.
+            recovery_net=_recovery_net(session_id),
+            retrieval=_retrieval(session_id),
+            retrieval_budget=_retrieval_budget(session_id),
             saved_usd_basis="modeled: saved_tokens x input_rate",
             saved_usd_quality="estimated" if s_usd is not None else "unpriced",
             events=s_events,

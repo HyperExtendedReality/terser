@@ -82,6 +82,29 @@ class WorkspaceMemoryTests(unittest.TestCase):
         self.assertEqual(result["dependency_coverage"], "truncated")
         self.assertNotIn("c", result["topics"])
 
+    def test_labeled_multilingual_set_reports_recall_precision_and_bounded_time(self):
+        import time
+        corpus = {
+            "zh1": "生产环境数据库需要备份", "zh2": "部署前检查配置文件", "ja1": "本番データベースの定期バックアップ",
+            "ja2": "ユーザー認証のテスト手順", "ko1": "데이터베이스 백업 절차", "en1": "Nightly database backup runs at two",
+            "mix1": "API 数据库 migration 注意事項", "th1": "สำรองฐานข้อมูลทุกคืน", "noise1": "Release notes for the dashboard",
+            "noise2": "Lunch menu on Friday",
+        }
+        ids = {self.memory.capture(text)["id"]: key for key, text in corpus.items()}
+        labeled = {"数据库": {"zh1", "mix1"}, "データベース": {"ja1"}, "备份": {"zh1"}, "認証": {"ja2"},
+                   "데이터베이스": {"ko1"}, "database": {"en1"}, "配置文件": {"zh2"}, "ฐานข้อมูล": {"th1"}}
+        found = relevant = returned = 0
+        started = time.perf_counter()
+        for query, truth in labeled.items():
+            got = {ids[r["id"]] for r in self.memory.recall(query, limit=8)}
+            found += len(got & truth)
+            relevant += len(truth)
+            returned += len(got)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(found / relevant, 1.0)             # recall on the labeled set
+        self.assertGreaterEqual(found / returned, 0.9)      # precision: no stray non-labeled hits
+        self.assertLess(elapsed / len(labeled), 0.5)        # bounded per-query time on a small store
+
     def test_multilingual_recall_normalizes_and_reports_substrings(self):
         first = self.memory.capture("生产环境数据库需要备份", evidence="操作手册")
         second = self.memory.capture("APIデータベースの設定", evidence="運用手順")
@@ -225,6 +248,24 @@ class WorkspaceMemoryTests(unittest.TestCase):
             self.memory.timeline(unknown["id"], same_session=True)
         self.memory.delete(anchor["id"])
         self.assertEqual(self.memory.timeline(anchor["id"], same_session=True), [])
+
+    def test_timeline_session_filter_improves_relevance_and_cuts_expansion_on_interleaved_sessions(self):
+        records = []
+        for i in range(12):  # strictly interleaved: even -> s1, odd -> s2
+            records.append(self.memory.capture(f"step {i}", source="hook", session_id="s1" if i % 2 == 0 else "s2"))
+        anchor = records[6]
+        self.assertEqual(self.memory.timeline("no-such-id", same_session=True), [])
+        wide = self.memory.timeline(anchor["id"], before=3, after=3)
+        scoped = self.memory.timeline(anchor["id"], before=3, after=3, same_session=True)
+        relevance = lambda rows: sum(r["session_relation"] in ("same", "anchor") for r in rows) / len(rows)
+        self.assertLessEqual(len(scoped), len(wide))  # never larger
+        self.assertLess(relevance(wide), 0.6)     # unfiltered neighbours are about half noise
+        self.assertEqual(relevance(scoped), 1.0)  # filtered neighbours are all same-session
+        # Reaching the s1 records at distance 3 each side costs 6 expansions unfiltered and 3 filtered.
+        needed = {records[0]["id"], records[2]["id"], records[4]["id"], records[8]["id"], records[10]["id"]}
+        self.assertTrue(needed <= {r["id"] for r in self.memory.timeline(anchor["id"], before=6, after=6)})
+        self.assertTrue(needed <= {r["id"] for r in self.memory.timeline(anchor["id"], before=3, after=3, same_session=True)})
+        self.assertFalse(needed <= {r["id"] for r in wide})
 
     def test_explanation_and_retention_preserve_scope_and_tombstones(self):
         note = self.memory.capture("renderer decision", evidence="integration test")

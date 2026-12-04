@@ -498,6 +498,22 @@ def _record_form_repair_gate(
 _PLAIN_EXE_RE = re.compile(r"^[A-Za-z0-9_.+\-]+$")
 
 
+_SHELL_SYNTAX_RE = re.compile(r"[|&;<>`$(){}\n\r]")
+
+
+def is_safe_repair_pair(bad: str, good: str) -> bool:
+    """Only unambiguous command-prefix swaps may be learned rewrites.
+
+    Neither side may carry shell syntax (pipes, redirects, separators, substitutions, groups,
+    newlines) or unbalanced quotes: injecting those would change pipeline, redirect, or
+    quoting semantics of the rest of the command. ``cd ...`` forms are never rewritten.
+    """
+    for form in (bad, good):
+        if not form or _SHELL_SYNTAX_RE.search(form) or form.count('"') % 2 or form.count("'") % 2:
+            return False
+    return not good.startswith("cd ") and bad != good
+
+
 def _is_plain_executable(form: str) -> bool:
     """True for a bare command name such as ``python3`` or ``py.exe`` (no paths, args, or shell syntax)."""
     return bool(_PLAIN_EXE_RE.match(form))
@@ -548,7 +564,7 @@ def apply_form_repair(
             continue
         bad = (fact.params.get("a") or "").strip()
         good = (fact.working_form() or "").strip()
-        if not bad or not good or bad == good or good.startswith("cd "):
+        if not is_safe_repair_pair(bad, good):
             continue
         candidates.append((bad, good))
     _record_form_repair_gate(cwd, host, facts_path, candidates, e, env)

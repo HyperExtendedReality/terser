@@ -34,3 +34,13 @@ Multi-file `apply=true` journals originals/new bytes before writing; per-file ha
 (`TERSER_CODE_MODE_CANCEL_FILE`); `code_edit_recover` / `edit_journal.recover` roll back batches from dead processes.
 Incomplete rollbacks are reported with paths and keep backups. Journals hold raw (unredacted) file copies in
 `<state>/edit-journal` until committed/rolled back.
+
+## Background jobs (`job_manager`)
+Assessment of existing workers: `hook_worker` is a warm per-event hook process (one request at a time, no job
+identity, progress, cancellation or persistence) and resumable archive ingestion is a single-purpose checkpoint loop,
+so neither can serve index/search/benchmark work with scoped ids. `job_manager` adds only Terser-owned registered
+kinds (never arbitrary user commands, never host-permission bypass) with workspace-scoped ids, progress, cooperative
+cancellation, per-workspace/total limits, restart recovery (`interrupted`, never silently re-run), retention and a
+size-capped result. Tests: `test_job_manager.py` (process death, duplicate requests, cancel races, workspace
+isolation, cleanup) and `test_job_manager_measurements.py` (submit-to-result latency ceiling and estimated token
+cost of status polling versus a raw result; local estimates, not provider-measured).

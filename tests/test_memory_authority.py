@@ -139,6 +139,43 @@ class AuthorityTests(unittest.TestCase):
         self.assertIsNone(self.store.authority("inspect", mid))
         self.assertEqual(self.store.authority("check", actor="agent", resource="prod", action="deploy")["governing"], [])
 
+    def test_concurrent_promote_and_correct_keep_revisions_consistent(self):
+        import threading
+        mid = self.rec()
+        errors = []
+
+        def work(i):
+            try:
+                if i % 2:
+                    self.store.authority("promote", mid, promoted_by="user")
+                else:
+                    self.store.authority("correct", mid, source_revision=f"r{i}")
+            except Exception as error:  # pragma: no cover
+                errors.append(error)
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        info = self.store.authority("inspect", mid, history=True)
+        nums = [r["revision"] for r in info["revisions"]]
+        self.assertEqual(nums, list(range(1, len(nums) + 1)))
+        self.assertEqual(len(nums), 9)
+
+    def test_concurrent_revoke_logs_once(self):
+        import threading
+        mid = self.rec()
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(self.store.authority("revoke", mid, reason="x")))
+                   for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sum(1 for r in results if r), 1)
+
     def test_bad_input_rejected(self):
         item = self.store.capture("x")
         with self.assertRaises(ValueError):

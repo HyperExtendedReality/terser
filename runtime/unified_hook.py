@@ -761,6 +761,10 @@ def _run_background_fold(host: str, job_path: str, env: dict[str, str]) -> None:
 # ---------------------------------------------------------------------------
 
 def handle_session_start(host: str, payload: dict[str, Any], cfg: dict[str, Any], env: dict[str, str]) -> dict[str, Any]:
+    from runtime import handoff_store
+
+    if handoff_store.detect_lane(payload, env):
+        return {}  # worker lane: the parent session owns the brief, notices and index hints
     sid = _session_id(payload, host)
     ws = _workspace(payload, env)
     source = str(payload.get("source") or "startup").lower()
@@ -2119,8 +2123,19 @@ def handle_subagent_start(host: str, payload: dict[str, Any], cfg: dict[str, Any
 
 
 def handle_subagent_stop(host: str, payload: dict[str, Any], cfg: dict[str, Any], env: dict[str, str]) -> dict[str, Any]:
-    """Clean up ephemeral per-subagent state files without touching the parent session."""
+    """Clean up ephemeral per-subagent state files without touching the parent session, and
+    persist an advisory handoff record (provider vs estimated usage kept separate)."""
     sid = _session_id(payload, host)
+    if cfg.get("handoff_records", True) and not cfg.get("shadow"):
+        try:
+            from runtime import handoff_store
+
+            parent = str(payload.get("session_id") or "")
+            handoff_store.record_subagent_stop(
+                host, payload, _workspace(payload, env),
+                parent_known=bool(parent and _has_flag(parent, "started_at", env)), env=env)
+        except Exception:
+            pass
     if sid and "--" in sid:
         read_funnel.clear_session_cache(sid, env)
         loop_guard.clear_session_state(sid, env)

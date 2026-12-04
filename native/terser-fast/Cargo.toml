@@ -27,8 +27,11 @@ path = "src/bin/terser_snapshot.rs"
 required-features = ["snapshot"]
 
 [features]
+default = ["index"]
+# Native index-backed Grep answers (reads the SQLite code index). Without it Grep delegates to Python.
+index = ["dep:rusqlite"]
 # Opt-in: bounded SQLite snapshot library + CLI. Off by default so the hook hot path stays small.
-snapshot = ["dep:rusqlite", "dep:zstd"]
+snapshot = ["index", "dep:zstd"]
 
 [dependencies]
 serde_json = { version = "1", features = ["arbitrary_precision"] }

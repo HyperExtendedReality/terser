@@ -33,6 +33,7 @@ from typing import Any
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 _MAX_CODE_CHARS = 64 * 1024
+_ISOLATED_OUTPUT_BYTES = 512 * 1024
 _FILTER_MIN_BYTES = 5120
 _SERVE_MAX_CHARS = 12000
 _FAIL_MAX_CHARS = 20000
@@ -287,11 +288,17 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
                 try:
                     sbx = code_sandbox.run(
                         argv, cwd=str(root), env=child_env,
-                        limits=code_sandbox.SandboxLimits(wall_seconds=timeout, cpu_seconds=timeout),
+                        limits=code_sandbox.SandboxLimits(wall_seconds=timeout, cpu_seconds=timeout,
+                                                          output_bytes=_ISOLATED_OUTPUT_BYTES),
                         mode="isolated", allow_env=("PYTHONIOENCODING", "TERSER_CODE_MODE_ROOT"),
+                        require_confinement=args.get("require_confinement") is True,
                     )
                 except code_sandbox.SandboxUnavailable as exc:
+                    record_failure(host, sid, "run_script", "isolation_unavailable", env=env)
                     return {"error": f"Isolated execution unavailable (failing closed): {exc}"}
+                except subprocess.SubprocessError as exc:
+                    record_failure(host, sid, "run_script", "spawn_error", env=env)
+                    return {"error": f"Isolated execution failed to start (failing closed): {type(exc).__name__}"}
                 isolation_info = {"mode": "isolated", "label": sbx.label(), "enforcement": sbx.enforcement,
                                   "fully_confined": sbx.fully_confined}
                 if sbx.killed_reason == "timeout":

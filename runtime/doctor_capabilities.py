@@ -114,7 +114,15 @@ def hud_lines(host: str, env: dict[str, str] | None = None, plugin_root: Path | 
             sid = telemetry_session_id(host="claude") or ""
         except Exception:
             sid = ""
-        return [f"  [{lvl}] {label:<15}: {detail}" for lvl, label, detail in hud_diag.checklist(root, session_id=sid, env=env)]
+        lines = [f"  [{lvl}] {label:<15}: {detail}" for lvl, label, detail in hud_diag.checklist(root, session_id=sid, env=env)]
+        try:
+            failed = [a for a in hud_diag.read_actions(20, env) if not a.get("ok", True)]
+        except Exception:
+            failed = []
+        if failed:
+            last = failed[-1]
+            lines.append(f"  [WARN] HUD actions     : {len(failed)} recent failed action(s); last: {hud_diag.redact_detail(str(last.get('action', '?')) + ' ' + str(last.get('detail', '')), str(root))[:160]}")
+        return lines
     except Exception:
         return ["  [WARN] HUD checklist   : check failed unexpectedly"]
 
@@ -143,11 +151,23 @@ def optional_lines(env: dict[str, str] | None = None) -> list[str]:
             lvl = "PASS" if pol.get("valid") else "WARN"
             lines.append(f"  [{lvl}] MCP policy      : mode={pol.get('mode')} rules={pol.get('rules')}; "
                          "local per-tool policy, not host per-tool approval")
-        # select_mode: selected path and fallback reasons (D1), if/when available.
-        sel = call("mcp_catalog_select", "select_mode", env)
+        # Capability-aware MCP path: selected mode and fallback reasons (no host capability report is
+        # available to doctor, so unknown capabilities fall back and are listed as unknown).
+        diag = call("mcp_catalog_mode", "diagnostics", None)
+        sel = diag.get("selection") if isinstance(diag, dict) else None
         if isinstance(sel, dict):
-            lines.append(f"  [INFO] MCP path        : {sel.get('mode')}; fallback reasons: {', '.join(map(str, sel.get('reasons') or [])) or 'none'}")
+            reasons = [str(f.get("reason")) for f in sel.get("fallbacks") or [] if isinstance(f, dict)]
+            unk = ", ".join(map(str, sel.get("unknown_capabilities") or [])) or "none"
+            lines.append(f"  [INFO] MCP path        : {sel.get('mode')} ({sel.get('reason')}); "
+                         f"fallback reasons: {'; '.join(reasons) or 'none'}; unknown capabilities: {unk}")
+        # Provider-native paths apply only to Terser-owned clients; none is detected from here.
+        prov = call("providers.capabilities", "choose_tool_mode", "any", "", )
+        if isinstance(prov, dict):
+            lines.append(f"  [INFO] Provider path   : {prov.get('mode')} (source={prov.get('source')}); native retrieval is "
+                         "used only for Terser-owned clients with a known capability, never assumed")
         for mod, fn, label in (("waste_detectors", "doctor_summary", "Waste detectors"),
+                               ("hook_budget", "doctor_summary", "Raw output"),
+                               ("accounting_host_audit", "doctor_summary", "Static cost"),
                                ("accounting_report", "doctor_summary", "Accounting"),
                                ("network_inventory", "doctor_summary", "Network inventory")):
             out = call(mod, fn, env)

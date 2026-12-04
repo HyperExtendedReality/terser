@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { Cat, Hud } from '../types'
-import { accountingLabels, contextFill, ctxColor, duplicateHudInstalled, feedAge, feedStatus, gradeColor, meter, parseSwitches, pct, pyError, terserInstalls, tok, usd, validateFeed, windowLabel } from './pure'
+import { accountingLabels, cacheRemaining, contextFill, ctxColor, duplicateHudInstalled, feedAge, feedStatus, gradeColor, meter, parseSwitches, pct, pyError, terserInstalls, tok, usd, validateFeed, windowLabel } from './pure'
 import type { Switches } from './pure'
 
 const PANE = 'terser-hud'
@@ -347,7 +347,7 @@ export const register: Register = on => {
     const currentMs = await read($, nowMs)
     const { Box, Text, Button, Select } = $.ui.resolve(e)
     const s = data?.session
-    const remaining = s?.cache_warmth_remaining_s == null || data?.generated_at == null ? null : Math.max(0, s.cache_warmth_remaining_s - Math.floor(Math.max(0, (currentMs || Date.now()) / 1000 - data.generated_at)))
+    const remaining = cacheRemaining(s?.cache_warmth_remaining_s, data?.generated_at, currentMs || Date.now())
     const retained = s?.saved_tok == null
     const width = e.props.bodyColumns ?? 80
     const wide = width >= 96

@@ -68,6 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "context_fill_nudges": True,
     "compact_recall": True,
     "workspace_snapshot": True,
+    "handoff_records": True,           # SubagentStop writes an advisory handoff/usage record (local only)
     "memory": True,
     "memory_recall_limit": 4,
     "lean_replies": True,
@@ -324,6 +325,39 @@ def telemetry_session_id(env: dict[str, str] | None = None, *, host: str = "") -
     return next((src[key].strip()[:96] for key in ("TERSER_SESSION_ID", *keys) if src.get(key, "").strip()), "")
 
 
+def record_recovery(archive_id: str, chars: int, kind: str = "expand", *, env: dict[str, str] | None = None,
+                    session_id: str = "") -> None:
+    """Append ``{ts, archive_id, tokens, kind, session_id}`` to recoveries.jsonl (sizes only)."""
+    if chars <= 0 or not archive_id:
+        return
+    try:
+        import time
+        log = state_home(env) / "recoveries.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        _maybe_rotate_savings(log)
+        entry = {"ts": round(time.time(), 1), "archive_id": str(archive_id)[:64], "tokens": max(1, int(chars) // 4),
+                 "kind": kind, "basis": "estimated chars/4"}
+        sid = session_id or savings_session.get() or telemetry_session_id(env, host="any")
+        if sid:
+            entry["session_id"] = sid[:96]
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def _safe_savings_detail(detail: str, env: dict[str, str] | None) -> str:
+    """Private-stripped, redacted, then clipped; empty when strict no-persistence flags it."""
+    try:
+        from runtime.redaction import blocks_sensitive_persistence, redact, strip_private_regions
+        text = str(detail or "")
+        if blocks_sensitive_persistence(text, env=env):
+            return ""
+        return redact(strip_private_regions(text), command=True)[:100]
+    except Exception:
+        return ""
+
+
 def record_savings(
     category: str,
     raw_chars: int,
@@ -333,6 +367,7 @@ def record_savings(
     detail: str = "",
     env: dict[str, str] | None = None,
     session_id: str = "",
+    archive_id: str = "",
 ) -> None:
     """Append a lightweight local-only savings event to ~/.terser/savings.jsonl."""
     saved_chars = max(0, int(raw_chars) - int(served_chars))
@@ -350,8 +385,10 @@ def record_savings(
             "raw_tok": max(1, raw_chars // 4),
             "served_tok": max(0, served_chars // 4),
             "saved_tok": max(1, saved_chars // 4),
-            "detail": detail[:100],
+            "detail": _safe_savings_detail(detail, env),
         }
+        if archive_id:
+            entry["archive_id"] = str(archive_id)[:64]
         sid = session_id or savings_session.get() or telemetry_session_id(env, host=host)
         if sid:
             entry["session_id"] = sid[:96]

@@ -124,3 +124,52 @@ def host_setting_rows(settings_by_file: dict[str, dict[str, Any]], *, env: dict[
     for r in rows:
         r["read_only"] = True
     return rows
+
+
+def doctor_summary(env: dict[str, str] | None = None) -> list[str]:
+    """Read-only advisory rows for ``doctor``: token-costly host settings and static rule-file cost.
+
+    Looks at Claude user/project settings and the standard rule files in the working directory and
+    home. Values of settings and env vars are never emitted, only names, source files and
+    chars/4 estimates (labelled). Fail-open.
+    """
+    import os
+
+    try:
+        e = env if env is not None else os.environ
+        home = Path(e.get("USERPROFILE") or e.get("HOME") or "~").expanduser()
+        cwd = Path(e.get("TERSER_WORKSPACE") or os.getcwd())
+        settings = read_settings_files([home / ".claude" / "settings.json", cwd / ".claude" / "settings.json",
+                                        cwd / ".claude" / "settings.local.json"])
+        out = [f"{r['setting']} in {r['source_file']}: {r['message']} (assumed host version {r['assumed_host_version']}; may apply)"
+               for r in host_setting_rows(settings, env=dict(e))]
+        comps = collect_components({"rules": [home / ".claude" / "CLAUDE.md", cwd / "CLAUDE.md", cwd / "AGENTS.md"]})
+        root = Path(__file__).resolve().parent.parent
+        skill_desc: list[dict[str, str]] = []
+        for sp in sorted(root.glob("skills/*/SKILL.md"))[:50]:
+            try:
+                head = sp.read_text(encoding="utf-8", errors="replace")[:1500]
+            except OSError:
+                continue
+            m = re.search(r"^description:\s*(.+)$", head, re.M)
+            if m:
+                skill_desc.append({"path": str(sp), "text": m.group(1)})
+        if skill_desc:
+            comps["skill_descriptions"] = skill_desc
+        try:
+            from runtime import mcp_catalog_tokens
+
+            proxy = mcp_catalog_tokens.proxy_declaration_tokens()["total"]
+            out.append(f"deferred MCP proxy declarations ~{proxy} tokens per request when the proxy is enabled ({ESTIMATED})")
+        except Exception:
+            pass
+        out.append("session brief size varies per workspace; break-even needs a measured saving and is not asserted here")
+        if comps:
+            rep = injected_token_audit("claude", comps, env=dict(e))
+            line = f"rule files ~{rep['total_injected_tokens']} tokens per session start ({ESTIMATED})"
+            if rep["duplicate_content"]:
+                line += f"; {len(rep['duplicate_content'])} identical rule file(s) may be double-loaded"
+            out.append(line)
+        return out or ["no token-costly host settings or rule files detected (advisory)"]
+    except Exception:
+        return ["static-cost audit failed unexpectedly (ignored)"]

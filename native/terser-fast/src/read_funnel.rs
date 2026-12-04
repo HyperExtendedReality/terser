@@ -207,6 +207,15 @@ fn save_store(sid: &str, store: &mut Map<String, Value>) {
     if store_contains_private(store) {
         return;
     }
+    // Strict no-persistence parity with Python `_save_store`: refuse the whole store.
+    if crate::config::load_config().sensitive_persistence_guard
+        && crate::redaction::blocks_sensitive_persistence(
+            &serde_json::to_string(&*store).unwrap_or_default(),
+            true,
+        )
+    {
+        return;
+    }
     for bucket_key in ["reads", "mcp", "searches"] {
         if let Some(Value::Object(bucket)) = store.get_mut(bucket_key) {
             if bucket.len() > MAX_STORE_ENTRIES {
@@ -243,6 +252,13 @@ fn write_blob(text: &str) -> Option<String> {
     // Read snapshots must remain byte-exact for diffing. Never persist a
     // transformed snapshot: skip caching the whole value instead.
     if crate::redaction::strip_private_regions(text) != text {
+        return None;
+    }
+    // Strict no-persistence: never write sensitive file content to the snapshot store.
+    if crate::redaction::blocks_sensitive_persistence(
+        text,
+        crate::config::load_config().sensitive_persistence_guard,
+    ) {
         return None;
     }
     let digest = sha256_hex(text.as_bytes());

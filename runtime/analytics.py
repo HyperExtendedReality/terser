@@ -134,6 +134,8 @@ class SessionStats:
     thinking_tokens: int = 0
     # Provider-reported thinking tokens (deduped by message id, max kept); None = not reported (unknown, not zero).
     thinking_reported_tokens: int | None = None
+    # Opt-in calibrated token mix (only when a fitted token_estimator.json table exists); None otherwise.
+    calibrated_mix: dict | None = None
     tool_use_tokens: int = 0
     tool_result_tokens: int = 0
     text_tokens: int = 0
@@ -219,6 +221,42 @@ def _private_key(value: str, resume: dict | None) -> str:
     return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+_EST_MAX_ITEMS = 20000
+
+
+def _estimator_table() -> dict | None:
+    """Fitted estimator table when one is persisted; any failure means chars/4 stays the only basis."""
+    try:
+        from runtime import token_estimator
+        return token_estimator.load_table()
+    except Exception:
+        return None
+
+
+def _est_note(items: list | None, kind: str, text: str) -> None:
+    if items is not None and text and len(items) < _EST_MAX_ITEMS:
+        items.append((kind, text))
+
+
+def _calibrated_mix(items: list | None, model: str, table: dict | None) -> dict | None:
+    """Per-kind token estimate for many texts at once (Rust kernel with identical Python fallback)."""
+    if not items or not table:
+        return None
+    try:
+        from runtime import token_estimator
+        res = token_estimator.estimate_batch_detailed([t for _, t in items], model, table)
+    except Exception:
+        return None
+    mix: dict[str, int] = {}
+    calibrated = 0
+    for (kind, _), r in zip(items, res):
+        mix[kind] = mix.get(kind, 0) + int(r.get("tokens") or 0)
+        calibrated += r.get("basis") == "calibrated"
+    return {"tokens": mix, "calibrated_items": calibrated, "items": len(items),
+            "truncated": len(items) >= _EST_MAX_ITEMS,
+            "basis": "calibrated where a usable (model, class) fit exists, else chars/4"}
+
+
 def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = None) -> SessionStats:
     state = resume if resume is not None else {}
     st = state.setdefault("stats", SessionStats(path=str(path), host="claude"))
@@ -228,6 +266,9 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
     usage_no_id = state.setdefault("usage_no_id", [])
     turn_tools_by_id = state.setdefault("turn_tools_by_id", {})
     turn_tools_no_id = state.setdefault("turn_tools_no_id", [])
+    if "est_table" not in state:
+        state["est_table"] = _estimator_table()
+    est_items = state.setdefault("est_items", []) if state["est_table"] else None
     for rec in _iter_jsonl(path) if records is None else records:
         ts = _ts(rec.get("timestamp"))
         if ts:
@@ -278,11 +319,14 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                     continue
                 btype = block.get("type")
                 if btype == "thinking":
-                    st.thinking_tokens += len(str(block.get("thinking") or block.get("text") or "")) // 4
+                    _th = str(block.get("thinking") or block.get("text") or "")
+                    st.thinking_tokens += len(_th) // 4
+                    _est_note(est_items, "thinking", _th)
                     continue
                 if btype == "text":
                     t_txt = str(block.get("text") or "")
                     st.text_tokens += len(t_txt) // 4
+                    _est_note(est_items, "text", t_txt)
                     _activity.collect_decisions(t_txt, st.decisions, source="assistant")
                     continue
                 if btype != "tool_use":
@@ -295,7 +339,9 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                 st.tool_calls[name] += 1
                 turn_tools += 1
                 inp = block.get("input") or {}
-                st.tool_use_tokens += len(json.dumps(inp, ensure_ascii=False)) // 4
+                _tu = json.dumps(inp, ensure_ascii=False)
+                st.tool_use_tokens += len(_tu) // 4
+                _est_note(est_items, "tool_use", _tu)
                 st.tool_seq.append((name, _activity.input_summary(inp)))
                 if not isinstance(inp, dict):
                     continue
@@ -335,6 +381,7 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                 body = block.get("content")
                 text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
                 st.tool_result_tokens += len(text) // 4
+                _est_note(est_items, "tool_result", text)
                 if len(text) > _BIG_RESULT_CHARS:
                     st.big_results += 1
                 tool_id = _private_key(str(block.get("tool_use_id") or ""), resume)
@@ -348,6 +395,7 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
     st.request_usage = [*usage_no_id, *usage_by_id.values()]
     _rep_all = [*state.get("thinking_by_id", {}).values(), *state.get("thinking_anon", [])]
     st.thinking_reported_tokens = sum(_rep_all) if _rep_all else None
+    st.calibrated_mix = _calibrated_mix(est_items, st.model, state.get("est_table"))
     st.turn_tool_counts = [*turn_tools_no_id, *(c for c in turn_tools_by_id.values() if c > 0)]
     st.turns = st.input_tokens = st.cache_read = st.cache_write = st.cache_write_1h = st.output_tokens = st.peak_context = 0
     for _, _, inp, cr, cw, cw1h, out in st.request_usage:
@@ -860,6 +908,25 @@ def regret_lines(sessions: list[SessionStats], indent: str = "  ") -> list[str]:
     return out
 
 
+def handoff_usage_lines(host: str, days: float, env: dict[str, str] | None = None) -> list[str]:
+    """Subagent handoff usage. Provider-reported and estimated tokens are never summed together."""
+    try:
+        from runtime import handoff_store
+
+        recs = handoff_store.load(since=time.time() - days * 86400, host=None if host == "all" else host, env=env)
+    except Exception:
+        return []
+    if not recs:
+        return []
+    sm = handoff_store.summarize(recs)
+    out = [f"  Subagent handoffs: {sm['count']} ({sm['incomplete_links']} with unverified parent link)"]
+    for key, label in (("input_tokens", "input"), ("output_tokens", "output")):
+        c = sm["usage"][key]
+        out.append(f"    {label}: provider {_fmt_tok(c['provider'])}, estimated {_fmt_tok(c['estimate'])}, "
+                   f"{c['unknown_count']} record(s) without usage")
+    return out
+
+
 def report(
     host: str,
     days: float = 7.0,
@@ -906,6 +973,7 @@ def report(
     )
     if served:
         lines.append(f"  Read funnel: {served} short answers, {retried} retried ({retried / served:.0%}).")
+    lines.extend(handoff_usage_lines(host, days, env))
     lines.append("  " + _assumptions(price, reread_turns))
     lines.append("  Counterfactual for sessions Terser did not touch: `terse discover --replay`.")
     return "\n".join(lines)
@@ -945,9 +1013,75 @@ def coach(host: str, days: float = 7.0, env: dict[str, str] | None = None) -> st
                      ("read_cache", "The read cache is off; unchanged re-reads are sent in full.")):
         if not cfg.get(key, True):
             tips.append(f"{tip} Re-enable with `terse config set {key}=true`.")
+    longitudinal = longitudinal_advice_text(host, env=env)
+    extra = ("\n" + longitudinal) if longitudinal else ""
     if not tips:
-        return f"Terser coach: no waste patterns found in {len(sessions)} session(s) over {days:g} day(s)."
-    return "Terser coach:\n" + "\n".join(f"  {i}. {t}" for i, t in enumerate(tips, 1))
+        return f"Terser coach: no waste patterns found in {len(sessions)} session(s) over {days:g} day(s)." + extra
+    return "Terser coach:\n" + "\n".join(f"  {i}. {t}" for i, t in enumerate(tips, 1)) + extra
+
+
+def recovery_net_report(since: float = 0.0, *, session_id: str | None = None,
+                        env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Gross vs net estimated context delivered, attributing archive recoveries to compression events.
+
+    Only savings rows that carry an ``archive_id`` can be linked to ``recoveries.jsonl`` rows for the same
+    archive (so cross-session retrievals of the same archive are included); every other saving is reported
+    as ``unlinked_savings_tokens`` and never netted. All figures are estimated tokens (chars/4), not provider usage."""
+    from runtime import accounting_evidence
+    from runtime.autopilot import belongs_to_session
+
+    comps: list[dict[str, Any]] = []
+    unlinked = 0
+    for r in _load_jsonl("savings.jsonl", since, env):
+        if session_id is not None and not belongs_to_session(r, session_id):
+            continue
+        aid = r.get("archive_id")
+        if aid and r.get("raw_tok") is not None and r.get("served_tok") is not None:
+            comps.append({"id": str(aid), "raw_tokens": r["raw_tok"], "served_tokens": r["served_tok"], "tokenizer": "chars/4"})
+        else:
+            unlinked += int(r.get("saved_tok") or 0)
+    recs = [{"event_id": r.get("archive_id"), "tokens": r.get("tokens")} for r in _load_jsonl("recoveries.jsonl", since, env)]
+    net = accounting_evidence.net_context_delivered(comps, recs)
+    net["unlinked_savings_tokens"] = unlinked
+    net["unlinked_note"] = "savings without an archive id (including native-path events) are not netted against recoveries"
+    net["recovery_scope"] = "recoveries matched by archive id, from any session"
+    net["denominator_events"] = len(comps)
+    return net
+
+
+def retrieval_telemetry(session_id: str, env: dict[str, str] | None = None) -> dict[str, Any] | None:
+    """Last persisted session retrieval counts (symbols served/fetched/redelivered); None when unrecorded."""
+    import re
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id or "")[:96]
+    path = state_home(env) / "retrieval-telemetry" / f"{safe}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("session_known") else None
+
+
+def longitudinal_advice_text(host: str, *, window_days: float = 14.0, now: float | None = None,
+                             sessions: list[SessionStats] | None = None, env: dict[str, str] | None = None) -> str:
+    """Optional, non-causal advice over a recent window; empty until there are enough sessions.
+
+    Shows the evidence window and a 95% interval per item, drops expired items, and never edits
+    host settings (see ``runtime.accounting_advice``)."""
+    try:
+        from runtime import accounting_advice
+        pool = sessions if sessions is not None else recent_sessions(host, window_days, env=env)
+        advice = accounting_advice.drop_expired(
+            accounting_advice.longitudinal_advice(pool, now=now, window_days=window_days), now=now)
+    except Exception:
+        return ""
+    if advice.get("status") != "ok" or not advice["items"]:
+        return ""
+    win = advice["evidence_window"]
+    lines = [f"Longitudinal observations (optional, not causal; {win['sessions']} session(s) over {win['days']:g} days; nothing was changed):"]
+    for item in advice["items"]:
+        lo, hi = item["ci95"]
+        lines.append(f"  - {item['text']} (observed rate {item['mean_rate']:.2f}, 95% interval {lo:.2f}-{hi:.2f}, estimated)")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1556,6 +1690,8 @@ def billed_cost_breakdown(st: SessionStats, price: dict[str, float]) -> dict[str
             "usage_source": "provider-reported" if getattr(st, "request_usage", None) else "session-estimates",
             "token_counts_are": "provider-reported" if getattr(st, "request_usage", None) else "locally-estimated",
             "pricing_verified": model_catalog.VERIFIED,
+            "pricing_version": model_catalog.VERIFIED,
+            "provider": host or "unknown",
             "pricing_source": model_catalog.SOURCES.get(host) or "unverified-defaults",
             "priced_components": priced,
             "unpriced_components": unpriced,
@@ -1571,6 +1707,7 @@ def billed_cost_breakdown(st: SessionStats, price: dict[str, float]) -> dict[str
             "tool_result": st.tool_result_tokens,
             "text": st.text_tokens,
             "thinking_reported": st.thinking_reported_tokens,
+            "calibrated": st.calibrated_mix,
             "thinking_basis": "provider-reported" if st.thinking_reported_tokens is not None else "estimated-from-text (reported value unavailable)",
         },
     }

@@ -70,4 +70,40 @@ errorHost.process.run = async () => ({ exitCode: 0, stdout: JSON.stringify({ err
 await start(errorHost, {}, async e => e)
 for (let i = 0; i < 20 && !state.get('fetchError'); i++) await new Promise(r => setTimeout(r, 1))
 assert.equal(state.get('fetchError'), 'ValueError: snapshot failed', 'error-only feed must retain its diagnostic')
+// Process timeout/rejection from a superseded session must neither block nor poison the current one,
+// and a fresh request must run after the stale one finally settles.
+let rejectHung
+const hungHost = host('hung', Promise.resolve({ rateLimits: [] }))
+hungHost.process.run = () => new Promise((_resolve, reject) => { rejectHung = reject })
+await start(hungHost, {}, async e => e)
+await new Promise(r => setTimeout(r, 5))
+await start(newHost, {}, async e => e)
+for (let i = 0; i < 20 && state.get('hud')?.session?.model !== 'new'; i++) await new Promise(r => setTimeout(r, 1))
+assert.equal(state.get('hud')?.session?.model, 'new', 'hung old process must not block the new session')
+rejectHung(new Error('timeout'))
+await new Promise(r => setTimeout(r, 10))
+assert.equal(state.get('fetchError'), null, 'late old rejection must not mark the new feed stale')
+assert.equal(state.get('hud')?.session?.model, 'new')
+assert.equal(state.get('limits')?.five?.percentUsed, 35, 'old session limits must not replace current limits')
+const afterStale = calls.length
+timers.get(90_000)()
+for (let i = 0; i < 20 && calls.length === afterStale; i++) await new Promise(r => setTimeout(r, 1))
+assert.ok(calls.length > afterStale, 'a fresh request must run after the stale one finishes')
+const badJson = host('badjson', Promise.resolve({ rateLimits: [] }))
+badJson.process.run = async () => ({ exitCode: 0, stdout: '{not json', stderr: '' })
+await start(badJson, {}, async e => e)
+for (let i = 0; i < 20 && !state.get('fetchError'); i++) await new Promise(r => setTimeout(r, 1))
+assert.ok(state.get('fetchError'), 'malformed JSON must surface as an error, not render as zero')
+const futureSchema = host('future', Promise.resolve({ rateLimits: [] }))
+futureSchema.process.run = async () => ({ exitCode: 0, stdout: JSON.stringify({ schema_version: 99, lifetime: { saved_tok: 0, events: 0, by_cat: [] } }), stderr: '' })
+await start(futureSchema, {}, async e => e)
+for (let i = 0; i < 20 && state.get('fetchError') !== 'bad feed output or unsupported schema version'; i++) await new Promise(r => setTimeout(r, 1))
+assert.equal(state.get('fetchError'), 'bad feed output or unsupported schema version')
+// TERSER_HUD=0 must cost nothing: no feed process is spawned for a disabled HUD.
+const offHost = host('off', Promise.resolve({ rateLimits: [] }))
+offHost.env = { get: async key => key === 'TERSER_HUD' ? '0' : key === 'TERSER_ROOT' ? 'C:/terser' : undefined }
+const beforeOff = calls.length
+await start(offHost, {}, async e => e)
+await new Promise(r => setTimeout(r, 20))
+assert.equal(calls.length, beforeOff, 'disabled HUD must not spawn processes')
 console.log('HUD session refresh race passed')

@@ -6,9 +6,9 @@ not exercised against a live host here. Versions are the hosts' versions at revi
 | Capability | Claude Code | Codex | Antigravity / Gemini | Fallback when absent |
 |---|---|---|---|---|
 | Deferred MCP discovery (Terser proxy: 2 tools) | Supported via MCP; host-native tool search may overlap (`ENABLE_TOOL_SEARCH`, advisory row) - unverified interplay | Supported via MCP - unverified per version | Supported via MCP - unverified per version | Full tool list in context |
-| MCP Apps | Not used by Terser | Not used | Not used | n/a |
+| MCP Apps | No UI hosting; proxy/projection leave result `_meta`, content metadata and unknown fields intact or return the original result (`tests/test_mcp_proxy_lifecycle.py`) | Same | Same | Original upstream result |
 | Per-tool approvals | Host-owned; Terser wrapper approval applies to the wrapper, not each inner tool (see README) | Host-owned | Host-owned | Host defaults |
-| Code execution isolation | None: local code mode runs with the user's permissions | Same | Same | Do not enable on untrusted input |
+| Code execution isolation | `isolated` mode: OS resource limits, fails closed; filesystem not confined, network only where `unshare -rn` works, brokered programs require confinement. `trusted-local` is plain subprocess (not a sandbox) - see `docs/broker-sandbox.md` | Same | Same | Fail closed; or individually exposed tools. Do not use trusted-local on untrusted input |
 | Provider-native request ownership | Host owns the request; Terser cannot edit the prompt prefix | Same | Same | Hooks and MCP only |
 | Multimodal handling | Images pass through; image-context evaluation is experimental, offline only | Same | Same | Not compressed |
 | Output compression | Hooks: lossless and archived-lossy with recovery reference | Hooks per version | Hooks per version | Raw output |

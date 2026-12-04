@@ -173,6 +173,7 @@ class Ledger:
     def __init__(self) -> None:
         self._lock = RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._envs: dict[str, dict[str, str] | None] = {}
 
     def _s(self, session: str) -> dict[str, Any]:
         s = self._sessions.get(session)
@@ -181,8 +182,10 @@ class Ledger:
                                            "redelivered": 0, "invalidated": 0, "sig_chars": 0, "unknown_revision": 0}
         return s
 
-    def served(self, session: str, query_key: str, rows: list[dict[str, Any]], revisions: dict[str, str | None]) -> None:
+    def served(self, session: str, query_key: str, rows: list[dict[str, Any]], revisions: dict[str, str | None],
+               env: dict[str, str] | None = None) -> None:
         with self._lock:
+            self._envs[session or "default"] = env
             s = self._s(session or "default")
             s["queries"] += 1
             for r in rows:
@@ -199,10 +202,24 @@ class Ledger:
                 elif entry is not None:
                     entry["queries"].add(query_key)
                     entry["rev"] = rev
+        self.persist(session or "default")
 
-    def fetched(self, session: str, symbol_id: str) -> None:
+    def fetched(self, session: str, symbol_id: str, env: dict[str, str] | None = None) -> None:
         with self._lock:
+            self._envs[session or "default"] = env
             self._s(session or "default")["fetched"].add(symbol_id)
+        self.persist(session or "default")
+
+    def persist(self, session: str) -> None:
+        """Write the counts-only report so HUD/analytics (other processes) can read it. No query text."""
+        try:
+            import re
+            from runtime.config import atomic_write_json, state_home
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session)[:96] or "default"
+            atomic_write_json(state_home(self._envs.get(session)) / "retrieval-telemetry" / f"{safe}.json",
+                              dict(self.report(session), updated_at=round(time.time(), 1)))
+        except Exception:
+            pass
 
     def edited(self, files: list[str]) -> None:
         """Invalidate served entries for edited files in every session."""
@@ -215,6 +232,8 @@ class Ledger:
                         s["fetched"].discard(sid)
                         del s["served"][sid]
                         s["invalidated"] += 1
+        for name in list(self._sessions):
+            self.persist(name)
 
     def report(self, session: str = "default") -> dict[str, Any]:
         with self._lock:
