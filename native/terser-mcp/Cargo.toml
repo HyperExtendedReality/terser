@@ -1,0 +1,24 @@
+[package]
+name = "terser-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Rust MCP front door for Terser: owns the stdio protocol, spawns the Python engine lazily"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "terser-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+regex = "1"
+ignore = "0.4"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

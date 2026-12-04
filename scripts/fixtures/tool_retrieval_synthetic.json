@@ -1,0 +1,19 @@
+{
+  "label": "Synthetic issue and billing catalog; illustrative, not a provider evaluation",
+  "tools": [
+    {"name": "issue_search", "description": "Search support tickets", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object", "properties": {"filter": {"type": "object", "properties": {"invoiceNumber": {"type": "string", "description": "Billing reference"}}}}}},
+    {"name": "issue_get", "description": "Read a specific support issue", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "issue_delete", "description": "Permanently delete a support issue", "annotations": {"destructiveHint": true}, "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "invoice_search", "description": "List billing invoices", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object", "properties": {"customer": {"type": "string"}}}},
+    {"name": "invoice_create", "description": "Create a billing invoice", "annotations": {"readOnlyHint": false}, "inputSchema": {"type": "object", "properties": {"customer": {"type": "string"}}, "required": ["customer"]}},
+    {"name": "repository_list", "description": "List source code repositories", "annotations": {"readOnlyHint": true}, "inputSchema": {"type": "object", "properties": {"organization": {"type": "string"}}}}
+  ],
+  "queries": [
+    {"query": "find support tickets by invoice number", "relevant": ["issue_search"], "avoid": ["issue_delete", "invoice_create"]},
+    {"query": "show a specific issue", "relevant": ["issue_get"], "avoid": ["issue_delete"]},
+    {"query": "remove support ticket", "relevant": ["issue_delete"]},
+    {"query": "create invoice", "relevant": ["invoice_create"]},
+    {"query": "browse repo", "relevant": ["repository_list"]},
+    {"query": "list billing records", "relevant": ["invoice_search"]}
+  ]
+}

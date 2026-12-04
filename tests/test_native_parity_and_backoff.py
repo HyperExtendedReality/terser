@@ -53,7 +53,9 @@ class _Base(unittest.TestCase):
 class PowerShellCompressionTests(_Base):
     def _post(self, tool: str) -> dict:
         payload = {
-            "session_id": "ps-1",
+            # Per-tool session: an immediate identical re-run in one session is a "lost bet"
+            # (hook_lostbet) and is intentionally served raw.
+            "session_id": f"ps-1-{tool}",
             "cwd": str(self.tmp),
             "tool_name": tool,
             "tool_input": {"command": "cargo build"},
@@ -174,6 +176,7 @@ class NativeParityTests(_Base):
             TERSER_HOME=str(self.tmp / "native-state"),
             TOKENECONOMIZER_HOME=str(self.tmp / "te"),
             TERSER_PYTHON_WORKER="0",
+            TE_DISABLE="1",  # default hybrid guard delegates PostToolUse to Python by design
         )
         self.native_env.pop("TERSER_DISABLE", None)
 
@@ -208,7 +211,7 @@ class NativeParityTests(_Base):
     def test_native_powershell_output_matches_bash(self) -> None:
         def post(tool: str) -> dict:
             return self._run("PostToolUse", {
-                "session_id": "par-2", "cwd": str(self.tmp), "tool_name": tool,
+                "session_id": f"par-2-{tool}", "cwd": str(self.tmp), "tool_name": tool,
                 "tool_input": {"command": "cargo build"},
                 "tool_response": {"stdout": _noisy_output(), "stderr": ""},
             })

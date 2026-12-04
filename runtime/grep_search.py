@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -21,8 +22,8 @@ def _text(value: dict) -> str:
     return base64.b64decode(value.get("bytes") or "").decode("utf-8", "replace")
 
 
-def search(root: Path, repo: str, query: str, scope: str, args: dict[str, Any], limit: int,
-           env: dict[str, str] | None) -> dict:
+def _search_once(root: Path, repo: str, query: str, scope: str, args: dict[str, Any], limit: int,
+                 env: dict[str, str] | None) -> dict:
     rg = shutil.which("rg", path=(os.environ if env is None else env).get("PATH"))
     if not rg:
         return {"error": "Live regex/glob search needs ripgrep (`rg` on PATH)."}
@@ -85,3 +86,115 @@ def search(root: Path, repo: str, query: str, scope: str, args: dict[str, Any], 
     except (OSError, ValueError) as exc:
         return {"error": f"ripgrep failed: {exc}"}
     return {"repo": repo, "matches": hits, "truncated": truncated}
+
+
+# ---------------------------------------------------------------------------
+# Glob-mistake recovery (backlog 272) and repeat throttling (backlog 262)
+# ---------------------------------------------------------------------------
+
+_KNOWN_EXTS = frozenset({"py", "js", "ts", "tsx", "jsx", "rs", "go", "md", "json", "toml", "yaml", "yml", "java",
+                         "kt", "rb", "php", "c", "h", "cpp", "hpp", "cs", "swift", "sh", "html", "css", "sql"})
+_GLOB_CHARS = set("*?[]{}./\\")
+
+
+def correct_glob(glob: str) -> str | None:
+    r"""Suggest a repaired ripgrep glob for common mistakes, or ``None`` when nothing applies.
+
+    Handles ``a|b`` alternation (-> ``{a,b}``), bare extensions/keywords (``py`` -> ``*.py``,
+    ``auth`` -> ``*auth*``) and Windows separators (``src\*.py`` -> ``src/*.py``). Only ever
+    used for ONE retry after the original glob matched nothing.
+    """
+    g = (glob or "").strip()
+    if not g:
+        return None
+    if re.search(r"\\[\w*.?]", g) and re.search(r"[*?]", g) and not any(c in g for c in "[]{}"):
+        g = g.replace("\\", "/")
+    if "|" in g and "{" not in g:
+        parts = [p.strip() for p in g.split("|")]
+        if all(parts) and not any(".." in p for p in parts):
+            g = "{" + ",".join(_fix_bare(p) for p in parts) + "}"
+    else:
+        g = _fix_bare(g)
+    return g if g != (glob or "").strip() else None
+
+
+def _fix_bare(part: str) -> str:
+    if part and not (_GLOB_CHARS & set(part)):
+        return f"*.{part}" if part.lower() in _KNOWN_EXTS else f"*{part}*"
+    if part.startswith(".") and part[1:].lower() in _KNOWN_EXTS and not (_GLOB_CHARS & set(part[1:])):
+        return f"*{part}"
+    return part
+
+
+_correct_glob = correct_glob  # alias used by tests/test_grep_glob_recovery.py
+
+
+def _truthy(value: Any) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _flag(args: dict[str, Any], arg_key: str, env_key: str, cfg_key: str, default: bool, env: dict[str, str] | None) -> bool:
+    if arg_key in args and args[arg_key] is not None:
+        return bool(args[arg_key])
+    e = os.environ if env is None else env
+    raw = str(e.get(env_key) or "").strip().lower()
+    if raw:
+        return raw in ("1", "true", "yes", "on")
+    try:
+        from runtime.config import load_config
+
+        return bool(load_config(e).get(cfg_key, default))
+    except Exception:
+        return default
+
+
+_TRACKER = None
+
+
+def _tracker():
+    global _TRACKER
+    if _TRACKER is None:
+        from runtime.filter_budget import ThrottleTracker
+
+        _TRACKER = ThrottleTracker()
+    return _TRACKER
+
+
+def search(root: Path, repo: str, query: str, scope: str, args: dict[str, Any], limit: int,
+           env: dict[str, str] | None) -> dict:
+    result = _search_once(root, repo, query, scope, args, limit, env)
+    glob = str(args.get("glob") or "")
+    if (glob and not result.get("error") and not result.get("matches")
+            and args.get("auto_glob_correction") is not False
+            and _flag(args, "glob_recovery", "TERSER_GLOB_RECOVERY", "grep_glob_recovery", True, env)):
+        fixed = correct_glob(glob)
+        if fixed:
+            retry = _search_once(root, repo, query, scope, {**args, "glob": fixed}, limit, env)
+            if retry.get("error"):
+                retry["glob_correction"] = {"original": glob, "retried": fixed}
+                return retry
+            if not retry.get("error") and retry.get("matches"):
+                retry["glob_correction"] = {"original": glob, "retried": fixed}
+                retry["glob_corrected"] = {
+                    "from": glob, "to": fixed,
+                    "note": f"glob `{glob}` matched nothing; retried once as `{fixed}`. Pass glob_recovery=false to disable.",
+                }
+                return retry
+            result["glob_retry"] = {"tried": fixed, "matches": 0}
+    try:
+        matches = result.get("matches")
+        session = str(args.get("session_id") or (os.environ if env is None else env).get("TERSER_SESSION_ID") or "")
+        if (matches and session and not result.get("error")
+                and _flag(args, "throttle", "TERSER_SEARCH_THROTTLE", "search_throttle", False, env)):
+            from runtime import filter_budget
+
+            key = "|".join((repo, query, scope or "", glob, str(bool(args.get("regex")))))
+            repeats = _tracker().observe(session, key, filter_budget.fingerprint(matches))
+            policy = filter_budget.throttle_policy(repeats, base_limit=len(matches),
+                                                   bypass=bool(args.get("full_output")))
+            if policy["throttled"]:
+                result["throttled"] = {"shown": policy["limit"], "of": len(matches), "hint": policy["hint"]}
+                result["matches"] = matches[:policy["limit"]]
+    except Exception:
+        pass
+    return result

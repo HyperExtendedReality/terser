@@ -129,6 +129,8 @@ class CodexPluginTests(unittest.TestCase):
             pre = hooks["PreToolUse"][0]["matcher"]
             post = hooks["PostToolUse"][0]["matcher"]
             self.assertRegex("mcp__plugin_terser_terser-index__order", pre)
+            self.assertRegex("Read", pre)
+            self.assertIsNone(re.search(pre, "ReadFile"))
             self.assertRegex("apply_patch", post)
             self.assertIsNone(re.search(pre, "update_plan"))
             self.assertIsNone(re.search(post, "update_plan"))

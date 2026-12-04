@@ -79,7 +79,12 @@ def log_error(
 ) -> None:
     """Append a redacted, rate-limited JSONL error record to ``errors.jsonl``."""
     try:
-        comp = str(component or "terser")[:80]
+        from runtime.redaction import blocks_sensitive_persistence
+        if blocks_sensitive_persistence({"component": component, "event": event, "message": message,
+                                         "exception": str(exc) if exc else "",
+                                         "traceback": _format_traceback(exc)}, env=env):
+            return
+        comp = redact(str(component or "terser"))[:80]
         exc_type = type(exc).__name__ if exc is not None else "Error"
         now = time.time()
         if not _allow_log(comp, exc_type, now):
@@ -90,9 +95,9 @@ def log_error(
         entry: dict[str, Any] = {
             "ts": round(now, 3),
             "component": comp,
-            "event": str(event or "")[:80],
-            "host": str(host or "")[:40],
-            "session_id": str(session_id or "")[:96],
+            "event": redact(str(event or ""))[:80],
+            "host": redact(str(host or ""))[:40],
+            "session_id": redact(str(session_id or ""))[:96],
             "exc_type": exc_type[:80],
             "message": clean_msg,
         }

@@ -21,6 +21,11 @@ class CodeWorkflowTests(unittest.TestCase):
         (self.ws / "src" / "core.py").write_text("def thing():\n    return 1\n", encoding="utf-8")
         home = root / "state"
         self.env = {**os.environ, "TERSER_HOME": str(home), "TERSER_CODE_MODE": "1"}
+        # In-process edit helpers read the process environment, not the explicit
+        # dispatch environment. Keep their durable journal inside this test's state.
+        journal = mock.patch("runtime.code_mode_helpers._journal_dir", return_value=home / "edit-journal")
+        journal.start()
+        self.addCleanup(journal.stop)
         self.slug = index_mcp.index_folder(str(self.ws), env=self.env)["repo"]
 
     def act(self, action: str, **args) -> dict:
@@ -104,3 +109,49 @@ class CodeWorkflowTests(unittest.TestCase):
         self.assertIn("changed since", stale["error"])
         self.assertFalse((self.ws / "src" / "new.py").exists())
         self.assertEqual(target.read_bytes(), original + b"# changed elsewhere\n")
+
+    def test_batch_write_failure_rolls_back_prior_files(self) -> None:
+        from runtime import code_mode_helpers
+
+        first = self.ws / "src" / "core.py"
+        second = self.ws / "src" / "other.py"
+        second.write_text("old\n", encoding="utf-8")
+        original = first.read_bytes()
+        write = code_mode_helpers._write_atomic
+
+        def fail_second(path, text):
+            if path == second:
+                raise OSError("simulated write failure")
+            return write(path, text)
+
+        with mock.patch.object(code_mode_helpers, "_write_atomic", side_effect=fail_second):
+            result = self.act("code_edit", apply=True, edits=[
+                {"path": "src/core.py", "old": "return 1", "new": "return 2"},
+                {"path": "src/other.py", "old": "old", "new": "new"},
+            ])
+        self.assertIn("rolled back", result["error"])
+        self.assertEqual(first.read_bytes(), original)
+        self.assertEqual(second.read_text(encoding="utf-8"), "old\n")
+
+    def test_batch_rollback_reports_external_changes(self) -> None:
+        from runtime import code_mode_helpers
+
+        first = self.ws / "src" / "core.py"
+        second = self.ws / "src" / "other.py"
+        second.write_text("old\n", encoding="utf-8")
+        write = code_mode_helpers._write_atomic
+
+        def fail_second(path, text):
+            if path == second:
+                first.write_text("external change\n", encoding="utf-8")
+                raise OSError("simulated write failure")
+            return write(path, text)
+
+        with mock.patch.object(code_mode_helpers, "_write_atomic", side_effect=fail_second):
+            result = self.act("code_edit", apply=True, edits=[
+                {"path": "src/core.py", "old": "return 1", "new": "return 2"},
+                {"path": "src/other.py", "old": "old", "new": "new"},
+            ])
+        self.assertIn("Rollback incomplete", result["error"])
+        self.assertIn("src/core.py", result["error"])
+        self.assertEqual(first.read_text(encoding="utf-8"), "external change\n")

@@ -274,6 +274,27 @@ class ArchiveSearchTests(unittest.TestCase):
         filler[70] = needle_line
         return "\n".join(filler)
 
+    def test_hash_prefix_collision_does_not_add_owner_or_change_content(self) -> None:
+        import time
+        from contextlib import closing
+
+        aid = self._store("original content", "first")
+        with closing(context_sandbox._connect(self.env)) as conn:
+            with self.assertRaises(ValueError):
+                context_sandbox._write_blob_conn(conn, aid, "other", time.time(), "different content", "second", self.env)
+            refs = conn.execute("SELECT session_id FROM blob_references WHERE blob_id = ?", (aid,)).fetchall()
+        self.assertEqual(refs, [("first",)])
+        self.assertEqual(context_sandbox.expand_output(aid, env=self.env), "original content")
+
+    def test_expired_database_archive_is_not_recoverable_before_pruning(self) -> None:
+        aid = self._store("expired diagnostic content")
+        with closing(sqlite3.connect(str(context_sandbox._db_path(self.env)))) as conn:
+            conn.execute("UPDATE blobs SET created_at = 0 WHERE id = ?", (aid,))
+            conn.commit()
+        self.assertIsNone(context_sandbox.get_latest_archive_id(self.env))
+        self.assertIsNone(context_sandbox.expand_output(aid, env=self.env))
+        self.assertIsNone(context_sandbox.query_output(aid, "diagnostic", env=self.env))
+
     def test_rrf_merge_rewards_agreement(self) -> None:
         a, b, c = (1, 10, "a"), (11, 20, "b"), (21, 30, "c")
         merged = context_sandbox.rrf_merge([[a, b], [b, c]], limit=3)
@@ -355,6 +376,174 @@ class ArchiveSearchTests(unittest.TestCase):
         res = context_sandbox.purge_archives(session_id="sess-env", env=self.env)
         self.assertEqual(res["ids"], [aid])
 
+    def test_duplicate_archive_survives_other_session_purge(self) -> None:
+        a = self._store("shared output\n" * 5, session="first")
+        self.assertEqual(a, self._store("shared output\n" * 5, session="second"))
+        raw_dir = context_sandbox._raw_archives_dir(self.env)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        sidecar = raw_dir / f"{a}.txt"
+        sidecar.write_text("shared output\n" * 5, encoding="utf-8")
+        result = context_sandbox.purge_archives(session_id="second", env=self.env)
+        self.assertEqual(result["deleted"], 0)
+        self.assertTrue(sidecar.exists())
+        self.assertIsNotNone(context_sandbox.expand_output(a, env=self.env))
+        result = context_sandbox.purge_archives(session_id="first", env=self.env)
+        self.assertEqual(result["deleted"], 1)
+        self.assertFalse(sidecar.exists())
+        self.assertIsNone(context_sandbox.expand_output(a, env=self.env))
+
+    def test_raw_sidecar_ingest_has_unowned_reference(self) -> None:
+        import hashlib
+        content = "recovered sidecar\n" * 5
+        aid = hashlib.sha256(content.encode()).hexdigest()[:12]
+        raw_dir = context_sandbox._raw_archives_dir(self.env)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        (raw_dir / f"{aid}.txt").write_text(content, encoding="utf-8")
+        self.assertEqual(context_sandbox.expand_output(aid, env=self.env), content)
+        self.assertEqual(self._store(content, session="owner"), aid)
+        self.assertEqual(context_sandbox.purge_archives(session_id="owner", env=self.env)["deleted"], 0)
+        self.assertEqual(context_sandbox.expand_output(aid, env=self.env), content)
+        self.assertEqual(context_sandbox.purge_archives(archive_id=aid, env=self.env)["deleted"], 1)
+        self.assertIsNone(context_sandbox.expand_output(aid, env=self.env))
+
+    def test_purge_reports_unlink_failure_and_preserves_session_reference(self) -> None:
+        aid = self._store("retained output", session="owner")
+        directory = context_sandbox._raw_archives_dir(self.env)
+        directory.mkdir(parents=True, exist_ok=True)
+        sidecar = directory / f"{aid}.txt"
+        sidecar.write_text("retained output", encoding="utf-8")
+        original_unlink = Path.unlink
+
+        def fail_sidecar(path, *args, **kwargs):
+            if path == sidecar:
+                raise PermissionError("locked")
+            return original_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", fail_sidecar):
+            result = context_sandbox.purge_archives(session_id="owner", env=self.env)
+        self.assertIn("error", result)
+        self.assertEqual(context_sandbox.expand_output(aid, env=self.env), "retained output")
+        self.assertEqual(context_sandbox.purge_archives(session_id="owner", env=self.env)["deleted"], 1)
+        self.assertIsNone(context_sandbox.expand_output(aid, env=self.env))
+
+    def test_retention_prunes_recoverable_sidecars(self) -> None:
+        aid = self._store("expired output", session="owner")
+        for directory in (context_sandbox._raw_archives_dir(self.env), Path(self.env["TERSER_HOME"]) / "archive"):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / f"{aid}.txt").write_text("expired output", encoding="utf-8")
+        with closing(sqlite3.connect(str(context_sandbox._db_path(self.env)))) as conn:
+            conn.execute("UPDATE blobs SET created_at = 0 WHERE id = ?", (aid,))
+            conn.commit()
+        self._store("triggers retention")
+        self.assertIsNone(context_sandbox.expand_output(aid, env=self.env))
+
+    def test_orphan_sidecars_expire_without_resurrection(self) -> None:
+        import time
+        live = self._store("live indexed content")
+        old = time.time() - context_sandbox._TTL_SECONDS - 60
+        for directory in (context_sandbox._raw_archives_dir(self.env), Path(self.env["TERSER_HOME"]) / "archive"):
+            directory.mkdir(parents=True, exist_ok=True)
+            for name in ("aaaaaa", live):
+                path = directory / f"{name}.txt"
+                path.write_text("sidecar content", encoding="utf-8")
+                os.utime(path, (old, old))
+        self.assertIsNone(context_sandbox.expand_output("aaaaaa", env=self.env))
+        self._store("trigger orphan retention")
+        for directory in (context_sandbox._raw_archives_dir(self.env), Path(self.env["TERSER_HOME"]) / "archive"):
+            self.assertFalse((directory / "aaaaaa.txt").exists())
+            self.assertTrue((directory / f"{live}.txt").exists())
+        self.assertEqual(context_sandbox.expand_output(live, env=self.env), "live indexed content")
+
+    def test_archive_redaction_failure_withholds_content(self) -> None:
+        from runtime import redaction
+        with mock.patch.object(redaction, "redact", side_effect=RuntimeError("failed")):
+            value = context_sandbox.redact_text("<private>secret</private>")
+        self.assertNotIn("secret", value)
+        self.assertIn("withheld", value)
+
+    def test_purge_blocks_legacy_queued_blob_resurrection(self) -> None:
+        import hashlib
+        import time
+        from runtime.sqlite_store import spool_write
+        content = "legacy queued output"
+        aid = hashlib.sha256(content.encode()).hexdigest()[:12]
+        for scope in ("id", "session", "all"):
+            with self.subTest(scope=scope):
+                record = {"op": "blob", "aid": aid, "text": content, "sess": "queued", "ts": time.time() - 10}
+                self.assertIsNotNone(spool_write(context_sandbox._sandbox_spool_dir(self.env), record))
+                kwargs = {"archive_id": aid} if scope == "id" else ({"session_id": "queued"} if scope == "session" else {"everything": True})
+                self.assertNotIn("error", context_sandbox.purge_archives(env=self.env, **kwargs))
+                with closing(context_sandbox._connect(self.env)) as conn:
+                    self.assertEqual(context_sandbox._drain_sandbox_spool(conn, self.env), 1)
+                self.assertIsNone(context_sandbox.expand_output(aid, env=self.env))
+            # An explicit new store is permitted after a purge.
+            self.assertEqual(self._store(content, session="queued"), aid)
+            self.assertIsNotNone(context_sandbox.expand_output(aid, env=self.env))
+            context_sandbox.purge_archives(archive_id=aid, env=self.env)
+
+    def test_legacy_spool_replays_through_current_redaction(self) -> None:
+        import hashlib
+        import time
+        from runtime.sqlite_store import spool_write
+
+        spool = context_sandbox._sandbox_spool_dir(self.env)
+        text = "visible <private>secret value</private> end"
+        aid = hashlib.sha256(context_sandbox.redact_text(text).encode()).hexdigest()[:12]
+        spool_write(spool, {"op": "blob", "aid": aid, "ts": time.time(),
+                            "text": "visible <private>secret value</private> end",
+                            "cmd": "echo <private>private command</private>"})
+        spool_write(spool, {"op": "event", "ws": "workspace", "sid": "owner",
+                            "sum": "visible <private>hidden event</private>"})
+        with closing(context_sandbox._connect(self.env)) as conn:
+            self.assertEqual(context_sandbox._drain_sandbox_spool(conn, self.env), 2)
+            content, command = conn.execute("SELECT content, command FROM blobs WHERE id = ?", (aid,)).fetchone()
+            summary = conn.execute("SELECT summary FROM session_events WHERE session_id = 'owner'").fetchone()[0]
+        self.assertIn("visible", content)
+        self.assertNotIn("secret value", content)
+        self.assertNotIn("private command", command)
+        self.assertNotIn("hidden event", summary)
+
+    def test_spool_cannot_write_wrong_content_under_existing_id(self) -> None:
+        import time
+        from runtime.sqlite_store import spool_write
+
+        aid = self._store("original safe content", session="owner")
+        spool_write(context_sandbox._sandbox_spool_dir(self.env),
+                    {"op": "blob", "aid": aid, "text": "different content", "ts": time.time(), "sess": "other"})
+        with closing(context_sandbox._connect(self.env)) as conn:
+            self.assertEqual(context_sandbox._drain_sandbox_spool(conn, self.env), 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM blob_references WHERE blob_id = ?", (aid,)).fetchone()[0], 1)
+        self.assertEqual(context_sandbox.expand_output(aid, env=self.env), "original safe content")
+
+    def test_late_spool_cannot_age_live_archive(self) -> None:
+        import time
+        from runtime.sqlite_store import spool_write
+
+        content = "live output"
+        aid = self._store(content, session="current")
+        with closing(context_sandbox._connect(self.env)) as conn:
+            initial = conn.execute("SELECT created_at FROM blobs WHERE id = ?", (aid,)).fetchone()[0]
+            spool_write(context_sandbox._sandbox_spool_dir(self.env),
+                        {"op": "blob", "aid": aid, "text": content, "cmd": "old command",
+                         "ts": initial - 100, "sess": "earlier"})
+            self.assertEqual(context_sandbox._drain_sandbox_spool(conn, self.env), 1)
+            self.assertEqual(conn.execute("SELECT created_at FROM blobs WHERE id = ?", (aid,)).fetchone()[0], initial)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM blob_references WHERE blob_id = ?", (aid,)).fetchone()[0], 2)
+
+    def test_expired_barrier_watermark_survives_clock_rollback(self) -> None:
+        import hashlib
+        text = "old queued output"
+        aid = hashlib.sha256(text.encode()).hexdigest()[:12]
+        old = 1_000_000.0
+        with closing(context_sandbox._connect(self.env)) as conn:
+            with conn:
+                conn.execute("INSERT INTO archive_purge_barriers VALUES ('id', ?, ?)", (aid, old))
+                context_sandbox._advance_spool_watermark(conn, old + context_sandbox._TTL_SECONDS + 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM archive_purge_barriers").fetchone()[0], 0)
+            with mock.patch.object(context_sandbox.time, "time", return_value=old + 2):
+                context_sandbox._write_blob_conn(conn, aid, "", old - 1, text, "owner", self.env, from_spool=True)
+            self.assertIsNone(conn.execute("SELECT 1 FROM blobs WHERE id = ?", (aid,)).fetchone())
+
 
 class Phase5RetrievalPruneReachTests(_RepoBase):
     def test_entropy_prune_keeps_keystones_and_collapses_noise(self) -> None:
@@ -435,3 +624,31 @@ class Phase5RetrievalPruneReachTests(_RepoBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HomonymHierarchyTests(unittest.TestCase):
+    def test_homonymous_bases_are_not_merged(self) -> None:
+        files = {
+            "a/models.py": "class Base:\n    pass\n\n\nclass ChildA(Base):\n    pass\n",
+            "b/models.py": "class Base:\n    pass\n\n\nclass ChildB(Base):\n    pass\n",
+            "c/use.py": "class Orphan(Base):\n    pass\n",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = {"TERSER_HOME": str(tmp / "state"), "TERSER_INDEX_PATH": str(tmp / "index")}
+            repo_dir = tmp / "proj"
+            for rel, body in files.items():
+                p = repo_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+            repo = index_mcp.index_folder(str(repo_dir), env=env)["repo"]
+            res = index_mcp.dispatch_action("get_class_hierarchy", {"repo": repo, "symbol": "Base"}, env=env)
+            self.assertTrue(res.get("ambiguous"), res)
+            self.assertEqual(len(res["candidates"]), 2)
+            one = index_mcp.dispatch_action("get_class_hierarchy", {"repo": repo, "symbol": "Base", "file": "a/models.py"}, env=env)
+            self.assertEqual([d["name"] for d in one["descendants"]], ["ChildA"])
+            impl = index_mcp.dispatch_action("find_implementations", {"repo": repo, "symbol": "Base", "file": "b/models.py"}, env=env)
+            joined = " ".join(impl["implementations"])
+            self.assertIn("ChildB", joined)
+            self.assertNotIn("ChildA", joined)
+            self.assertNotIn("Orphan", joined)

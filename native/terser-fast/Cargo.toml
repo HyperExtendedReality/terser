@@ -17,9 +17,24 @@ path = "src/main.rs"
 name = "terser-exec"
 path = "src/bin/terser_exec.rs"
 
+[[bin]]
+name = "terser-pressure"
+path = "src/bin/terser_pressure.rs"
+
+[[bin]]
+name = "terser-snapshot"
+path = "src/bin/terser_snapshot.rs"
+required-features = ["snapshot"]
+
+[features]
+# Opt-in: bounded SQLite snapshot library + CLI. Off by default so the hook hot path stays small.
+snapshot = ["dep:rusqlite", "dep:zstd"]
+
 [dependencies]
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+zstd = { version = "0.13", optional = true }
 
 [profile.release]
 opt-level = 3

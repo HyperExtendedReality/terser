@@ -58,7 +58,8 @@ pub fn run(argv: &[OsString], session: Option<&str>) -> i32 {
             .unwrap_or_default()
     });
     let mut stdout = output.stdout;
-    if output.status.success()
+    if !crate::config::load_config().sensitive_persistence_guard
+        && output.status.success()
         && output.stderr.is_empty()
         && !session.is_empty()
         && program

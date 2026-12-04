@@ -46,6 +46,18 @@ def _atlas_db_path(repo_root: str | Path) -> Path:
     return d / f"{_repo_slug(repo_root)}.db"
 
 
+from contextlib import closing, contextmanager
+
+@contextmanager
+def _atlas_conn(repo_root):
+    conn = _open_atlas_db(repo_root)
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _open_atlas_db(repo_root: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(_atlas_db_path(repo_root)), timeout=1.5)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -167,7 +179,7 @@ def build_repo_atlas(
 
     if not force and cache_sig:
         try:
-            with _open_atlas_db(root) as aconn:
+            with _atlas_conn(root) as aconn:
                 row = aconn.execute("SELECT v FROM meta WHERE k = 'atlas_l0_v1'").fetchone()
                 if row:
                     cached = json.loads(row[0])
@@ -185,7 +197,7 @@ def build_repo_atlas(
     if idx_db and idx_db.is_file():
         source = "code_index"
         try:
-            with sqlite3.connect(f"file:{idx_db}?mode=ro", uri=True, timeout=1.0) as iconn:
+            with closing(sqlite3.connect(idx_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as iconn:
                 file_rows = [r[0] for r in iconn.execute("SELECT path FROM files")]
                 mod_names: set[str] = set()
                 for fpath in file_rows:
@@ -204,6 +216,10 @@ def build_repo_atlas(
                         edges[(src_m, tok_head)] += 1
         except sqlite3.Error:
             source = "filesystem"
+            mod_files.clear()
+            mod_symbols.clear()
+            entrypoints.clear()
+            edges.clear()
 
     if source == "filesystem":
         for dirpath, dirnames, filenames in os.walk(root):
@@ -233,7 +249,7 @@ def build_repo_atlas(
         "_sig": cache_sig,
     }
     try:
-        with _open_atlas_db(root) as aconn:
+        with _atlas_conn(root) as aconn:
             aconn.execute(
                 "INSERT OR REPLACE INTO meta(k, v) VALUES ('atlas_l0_v1', ?)",
                 (json.dumps(atlas, separators=(",", ":")),),
@@ -263,7 +279,7 @@ def build_module_surface(
     prefix = "" if mod in ("", "(root)") else f"{mod}/"
 
     try:
-        with sqlite3.connect(f"file:{idx_db}?mode=ro", uri=True, timeout=1.0) as iconn:
+        with closing(sqlite3.connect(idx_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)) as iconn:
             for name, kind, fpath, start_line, sig in iconn.execute(
                 "SELECT name, kind, file, start_line, signature FROM symbols ORDER BY file, start_line"
             ):
@@ -345,7 +361,7 @@ def refresh_git_cochange(repo_root: str | Path, *, max_commits: int = 120) -> in
     if not head:
         return 0
     try:
-        with _open_atlas_db(root) as conn:
+        with _atlas_conn(root) as conn:
             row = conn.execute("SELECT v FROM meta WHERE k = 'cochange_head'").fetchone()
             if row and row[0] == head:
                 return 0
@@ -366,7 +382,7 @@ def refresh_git_cochange(repo_root: str | Path, *, max_commits: int = 120) -> in
 
     now = time.time()
     try:
-        with _open_atlas_db(root) as conn:
+        with _atlas_conn(root) as conn:
             conn.execute("UPDATE cochange_edges SET git_weight = 0.0")
             for (a, b), cnt in pair_counts.items():
                 conn.execute(
@@ -392,7 +408,7 @@ def record_session_coaccess(repo_root: str | Path, files: list[str]) -> int:
     now = time.time()
     updated = 0
     try:
-        with _open_atlas_db(root) as conn:
+        with _atlas_conn(root) as conn:
             for i in range(len(clean)):
                 for j in range(i + 1, len(clean)):
                     conn.execute(
@@ -427,7 +443,7 @@ def query_hot_neighbors(
         return []
     scores: dict[str, dict[str, float]] = defaultdict(lambda: {"git": 0.0, "session": 0.0, "score": 0.0})
     try:
-        with _open_atlas_db(root) as conn:
+        with _atlas_conn(root) as conn:
             for t in targets:
                 for src, dst, gw, sw in conn.execute(
                     "SELECT src, dst, git_weight, session_weight FROM cochange_edges WHERE src = ? OR dst = ?",
@@ -466,7 +482,7 @@ def record_project_fact(repo_root: str | Path, key: str, value: str, kind: str =
     if not k or not v:
         return False
     try:
-        with _open_atlas_db(repo_root) as conn:
+        with _atlas_conn(repo_root) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO project_facts(key, value, kind, updated_at) VALUES (?, ?, ?, ?)",
                 (k, v, kind.strip()[:24] or "invariant", time.time()),
@@ -512,7 +528,7 @@ def build_project_factsheet(repo_root: str | Path, *, max_chars: int = 360) -> l
         lines.append(line)
 
     try:
-        with _open_atlas_db(root) as conn:
+        with _atlas_conn(root) as conn:
             rows = conn.execute(
                 "SELECT key, value FROM project_facts ORDER BY key ASC LIMIT 6"
             ).fetchall()
@@ -557,7 +573,7 @@ def session_git_delta(
     prev_head = ""
     prev_dirty: list[str] = []
     try:
-        with _open_atlas_db(root) as conn:
+        with _atlas_conn(root) as conn:
             row = conn.execute("SELECT head_sha, dirty_json FROM session_cursor WHERE id = 1").fetchone()
             if row:
                 prev_head = str(row[0] or "")

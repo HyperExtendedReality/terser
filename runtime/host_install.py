@@ -61,6 +61,16 @@ def cursor_home(env: dict[str, str] | None = None) -> Path:
     return Path(os.path.expanduser(raw)) if raw else Path.home() / ".cursor"
 
 
+def kiro_home(env: dict[str, str] | None = None) -> Path:
+    env = os.environ if env is None else env
+    raw = env.get("KIRO_USER_DIR") or ""
+    return Path(os.path.expanduser(raw)) if raw else Path.home() / ".kiro"
+
+
+def kiro_mcp_path(env: dict[str, str] | None = None) -> Path:
+    return kiro_home(env) / "settings" / "mcp.json"
+
+
 def _hook_script(root: Path) -> str:
     return str(root / "runtime" / "unified_hook.py")
 
@@ -225,6 +235,51 @@ def merge_cursor_mcp(doc: dict[str, Any], python_exe: str, root: Path = PLUGIN_R
     return out
 
 
+def merge_kiro_mcp(doc: dict[str, Any], python_exe: str, root: Path = PLUGIN_ROOT, *, remove: bool = False) -> dict[str, Any]:
+    """Merge the terser-index server into Kiro's settings/mcp.json.
+
+    Kiro reads stdio MCP servers from ``~/.kiro/settings/mcp.json`` under
+    ``mcpServers`` with ``command``/``args``/``env``. Only the terser-owned
+    entry is touched; every other server stays untouched.
+    """
+    out = dict(doc)
+    servers = dict(out.get("mcpServers") or {})
+    if remove:
+        servers.pop("terser-index", None)
+    else:
+        servers["terser-index"] = {
+            "command": python_exe,
+            "args": ["-E", "-s", "-X", "utf8", _index_script(root)],
+            "env": {"TERSER_CLIENT_ID": "kiro", "TERSER_TOOL_SURFACE": "counter"},
+            "disabled": False,
+            "autoApproval": False,
+        }
+    out["mcpServers"] = servers
+    return out
+
+
+def install_kiro(python_exe: str, *, dry_run: bool = False, env: dict[str, str] | None = None) -> Path:
+    mcp_path = kiro_mcp_path(env)
+    print(f"[Kiro] MCP settings: {mcp_path}")
+    if dry_run:
+        print("  (dry-run) Would merge the terser-index MCP server entry")
+        return mcp_path
+    merged = merge_kiro_mcp(_load_json(mcp_path), python_exe)
+    _write_json(mcp_path, merged)
+    print("  Installed. Restart Kiro (or reopen the MCP servers list) to load it.")
+    return mcp_path
+
+
+def uninstall_kiro(*, dry_run: bool = False, env: dict[str, str] | None = None) -> None:
+    mcp_path = kiro_mcp_path(env)
+    if dry_run:
+        print(f"[Kiro] (dry-run) Would remove the terser-index entry from {mcp_path}")
+        return
+    if mcp_path.is_file():
+        _write_json(mcp_path, merge_kiro_mcp(_load_json(mcp_path), "", remove=True))
+    print(f"[Kiro] Removed terser entries from {mcp_path}")
+
+
 def install_cursor(
     python_exe: str, *, dry_run: bool = False, env: dict[str, str] | None = None, use_native: bool = True,
 ) -> Path:
@@ -234,10 +289,22 @@ def install_cursor(
     if dry_run:
         print(f"  (dry-run) Would merge {len(CURSOR_EVENTS)} terser hooks and the terser-index MCP server")
         return hooks_path
+    from runtime import install_safety
+    problems = install_safety.preflight([hooks_path, mcp_path])
+    if problems:
+        raise RuntimeError("install preflight failed: " + "; ".join(problems))
     hooks = merge_cursor_hooks(_load_json(hooks_path), python_exe, use_native=use_native)
     mcp = merge_cursor_mcp(_load_json(mcp_path), python_exe)
-    _write_json(hooks_path, hooks)
-    _write_json(mcp_path, mcp)
+    with install_safety.install_lock(env), install_safety.transaction() as tx:
+        for path, doc in ((hooks_path, hooks), (mcp_path, mcp)):
+            text = json.dumps(doc, indent=2) + "\n"
+            tx.write(path, text, validate=lambda t: isinstance(json.loads(t), dict))
+    try:
+        from runtime import __version__
+        for path in (hooks_path, mcp_path):
+            install_safety.record_ownership(path, __version__, env, host="cursor")
+    except Exception:
+        pass
     print("  Installed. Cursor reloads hooks.json on save. Restart it to pick up the MCP server.")
     return hooks_path
 
@@ -266,10 +333,17 @@ def _probe_hook(python_exe: str, host: str, event: str, payload: dict[str, Any])
             state = Path(work) / "state"
             from runtime.config import no_window_kwargs
 
+            # The probe must not inherit the user's Terser configuration, index
+            # paths, or disable switch: it runs in disposable state and measures
+            # the bundled hook, not the current host's configured behavior.
+            probe_env = {key: value for key, value in os.environ.items()
+                         if not key.upper().startswith("TERSER_")}
+            probe_env.update(TERSER_HOME=str(state), TERSER_INDEX_PATH=str(Path(work) / "index"),
+                             TERSER_PYTHON_WORKER="0")
             res = subprocess.run(
                 [python_exe, "-E", "-s", "-X", "utf8", _hook_script(PLUGIN_ROOT), "--host", host, "--event", event],
                 input=json.dumps(dict(payload, cwd=work)), capture_output=True, encoding="utf-8", timeout=10,
-                cwd=work, env={**os.environ, "TERSER_HOME": str(state), "TERSER_PYTHON_WORKER": "0"},
+                cwd=work, env=probe_env,
                 **no_window_kwargs(),
             )
             if res.returncode or (state / "errors.jsonl").is_file() or (state / "errors.log").is_file():
@@ -332,6 +406,18 @@ def doctor(host: str, python_exe: str, env: dict[str, str] | None = None) -> boo
                                  {"hook_event_name": "preToolUse", "conversation_id": "terser-doctor",
                                   "tool_name": "Shell", "tool_input": {"command": "echo ok"}})
         checks.append((ok and '"permission"' in detail, f"hook round-trip: {detail}"))
+    elif host == "kiro":
+        mcp_path = kiro_mcp_path(env)
+        try:
+            config = (_load_json(mcp_path).get("mcpServers") or {}).get("terser-index")
+            expected = merge_kiro_mcp({}, python_exe)["mcpServers"]["terser-index"]
+            if not isinstance(config, dict) or any(config.get(key) != value for key, value in expected.items()):
+                raise ValueError("terser-index config differs from the installed entry")
+            with tempfile.TemporaryDirectory(prefix="terser-mcp-doctor-") as work:
+                tools = probe_mcp([config["command"], *config["args"]], config["env"], work)
+            checks.append((True, f"MCP handshake: {tools} tools"))
+        except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+            checks.append((False, f"{mcp_path}: {exc}"))
     else:
         print(f"[doctor] Unknown host {host!r}")
         return False

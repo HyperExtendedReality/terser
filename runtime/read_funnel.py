@@ -33,6 +33,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from runtime.redaction import contains_private_marker
+
 from runtime.config import (
     atomic_write_json,
     ensure_vendor_paths,
@@ -110,6 +112,11 @@ def _load_cached_outline(sha: str, env: dict[str, str] | None = None) -> str | N
 
 
 def _save_cached_outline(sha: str, outline: str, env: dict[str, str] | None = None) -> None:
+    from runtime.redaction import blocks_sensitive_persistence
+    if blocks_sensitive_persistence(outline, env=env):
+        return
+    if contains_private_marker(outline):
+        return
     if not sha or not outline:
         return
     p = _outline_cache_path(sha, env)
@@ -246,6 +253,11 @@ def _load_store(session_id: str, env: dict[str, str] | None = None) -> dict[str,
 
 
 def _save_store(session_id: str, store: dict, now: float, env: dict[str, str] | None = None) -> None:
+    # Snapshots and search values can hold private content; do not externalize
+    # or persist any portion of a store containing a private marker.
+    from runtime.redaction import blocks_sensitive_persistence
+    if contains_private_marker(store) or blocks_sensitive_persistence(store, env=env):
+        return
     cdir = _cache_dir(env)
     _sweep_stale(cdir, now)
     for bucket_key in ("reads", "mcp", "searches"):
@@ -259,6 +271,42 @@ def _save_store(session_id: str, store: dict, now: float, env: dict[str, str] | 
             store[bucket_key] = dict(ordered)
     _externalize_snapshots(store, env)
     atomic_write_json(_cache_path(session_id, env), store)
+
+
+def _dedup_bypassed(cfg: dict[str, Any], env: dict[str, str] | None) -> bool:
+    """Config/env bypass of every reference-style answer (dedup, trim, delta, outline)."""
+    src = env if env is not None else os.environ
+    if str(src.get("TERSER_READ_DEDUP", "")).strip().lower() in ("0", "false", "off", "no"):
+        return True
+    return cfg.get("read_dedup", True) is False
+
+
+def request_bypass(session_id: str, file_path: str, env: dict[str, str] | None = None) -> bool:
+    """Per-call bypass: the next read of ``file_path`` in this session passes through untouched."""
+    if not session_id or not file_path:
+        return False
+    store = _load_store(session_id, env)
+    entry = store["reads"].setdefault(_norm_path(file_path), {"ts": time.time(), "intervals": []})
+    entry["bypass_next"] = True
+    _save_store(session_id, store, time.time(), env)
+    return True
+
+
+def _outline_ext_key(basename: str) -> str:
+    """Back-off bucket: the file extension, or the whole name for extension-less files."""
+    return (Path(basename).suffix or basename).lower()
+
+
+def _t0_reason(basename: str, rng: str, ref_tag: str, repeats: int, cfg: dict[str, Any]) -> str:
+    """Unchanged-reread answer; shorter and pointing at batched search once repeats pile up (throttle)."""
+    after = int(cfg.get("read_throttle_after", 3))
+    if cfg.get("read_throttle", True) and after > 0 and repeats >= after:
+        return (f"[Terser] `{basename}` ({rng}) unchanged, read {repeats + 1}x.{ref_tag} "
+                "Use `code_search_batch` for several lookups, or retry for the full text.")
+    return (
+        f"[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} "
+        "Reuse the content already in context, or retry to refresh (e.g. after /compact)."
+    )
 
 
 def clear_session_cache(session_id: str, env: dict[str, str] | None = None) -> None:
@@ -844,6 +892,17 @@ def check_read(
     store = _load_store(session_id, env)
     reads = store["reads"]
     prev = reads.get(key)
+    skip_t2 = False
+    if isinstance(prev, dict):
+        ttl = float(cfg.get("read_dedup_ttl_s", 7200))
+        delivered = float(prev.get("delivered_ts") or prev.get("ts") or now)
+        if prev.pop("bypass_next", False) or (ttl > 0 and now - delivered > ttl):
+            reads.pop(key, None)
+            prev = None
+            skip_t2 = True
+    if _dedup_bypassed(cfg, env):
+        prev = None
+        skip_t2 = True
 
     # Stat fastpath: if (mtime_ns, size) matches a previously cached non-outline read
     # covering the requested span, serve T0 immediately without reading or hashing the file.
@@ -863,10 +922,9 @@ def check_read(
             _save_store(session_id, store, now, env)
             rng = _format_range(start_line, end_line)
             ref_tag = f" [{slice_ref_tag(str(prev.get('sha') or ''), start_line, end_line)}]" if (start_line is not None or end_line is not None) else ""
-            reason = (
-                f"[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} "
-                "Reuse the content already in context, or retry to refresh (e.g. after /compact)."
-            )
+            prev["repeats"] = int(prev.get("repeats") or 0) + 1
+            _save_store(session_id, store, now, env)
+            reason = _t0_reason(basename, rng, ref_tag, int(prev["repeats"]), cfg)
             dedup_raw = _estimate_slice_bytes(target, st.st_size, start_line, end_line)
             record_savings("read_dedup", dedup_raw, len(reason), host=host, detail=basename, env=env)
             record_funnel_event("t0", "served", host=host, env=env)
@@ -914,6 +972,7 @@ def check_read(
             prev["intervals"] = _merge_intervals(None, start_line, end_line)
             prev["soft_denies"] = 0
             prev["ts"] = now
+            prev["delivered_ts"] = now
             if text_snapshot is not None:
                 prev["snapshot"] = text_snapshot
             total_lines_retry = raw_bytes.count(b"\n") + 1
@@ -922,6 +981,9 @@ def check_read(
             if (start_line is None and end_line is None) or (re_r - rs_r + 1) >= _LARGE_SLICE_MIN_LINES:
                 meta = store.setdefault("meta", {})
                 meta["outline_overrides"] = int(meta.get("outline_overrides") or 0) + 1
+                ext_key = _outline_ext_key(basename)
+                by_ext = meta.setdefault("ext_overrides", {})
+                by_ext[ext_key] = int(by_ext.get(ext_key) or 0) + 1
             _save_store(session_id, store, now, env)
             return None
 
@@ -934,10 +996,9 @@ def check_read(
                 _save_store(session_id, store, now, env)
                 rng = _format_range(start_line, end_line)
                 ref_tag = f" [{slice_ref_tag(sha, start_line, end_line)}]" if (start_line is not None or end_line is not None) else ""
-                reason = (
-                    f"[Terser] `{basename}` ({rng}) is unchanged since your earlier read.{ref_tag} "
-                    "Reuse the content already in context, or retry to refresh (e.g. after /compact)."
-                )
+                prev["repeats"] = int(prev.get("repeats") or 0) + 1
+                _save_store(session_id, store, now, env)
+                reason = _t0_reason(basename, rng, ref_tag, int(prev["repeats"]), cfg)
                 dedup_raw = _slice_bytes(raw_bytes, start_line, end_line)
                 record_savings("read_dedup", dedup_raw, len(reason), host=host, detail=basename, env=env)
                 record_funnel_event("t0", "served", host=host, env=env)
@@ -1047,12 +1108,14 @@ def check_read(
     # Tier 2: First unranged read (or huge first-time ranged slice >= 400L) of a LARGE code/doc/data file
     # -> inline line-numbered outline ONCE (auto-backs off after `outline_backoff_limit` overrides).
     backoff_limit = int(cfg.get("outline_backoff_limit", 2))
-    outline_overrides = int((store.get("meta") or {}).get("outline_overrides") or 0)
+    # Back-off is per extension (an agent that needs whole .json files is not told to outline .py ones).
+    outline_overrides = int(((store.get("meta") or {}).get("ext_overrides") or {}).get(_outline_ext_key(basename)) or 0)
     is_lockfile = bool(_LOCKFILE_NAME_RE.search(basename))
     is_unranged = start_line is None and end_line is None
     outline_min_bytes = int(cfg.get("outline_min_bytes", 10240))
     if (
         prev is None
+        and not skip_t2
         and cfg.get("outline_first", True)
         and not tier_backed_off("t2", host, env)
         and (backoff_limit <= 0 or outline_overrides < backoff_limit)
@@ -1073,7 +1136,7 @@ def check_read(
             outline = _load_cached_outline(sha, env=env)
             if not outline:
                 outline = build_code_outline(file_path, text_for_outline, env=env)
-                if outline:
+                if outline and not contains_private_marker(text_for_outline):
                     _save_cached_outline(sha, outline, env=env)
             if outline:
                 reads[key] = {
@@ -1126,6 +1189,7 @@ def check_read(
         "soft_denies": 0,
         "outline_only": False,
         "ts": now,
+        "delivered_ts": now,
     }
     if text_snapshot is not None:
         entry["snapshot"] = text_snapshot
@@ -1587,6 +1651,16 @@ def check_mcp_refetch(
             prev["soft_denies"] = soft_denies + 1
             _save_store(session_id, store, now, env)
             aid = str(prev.get("archive_id") or "").strip()
+            if aid:
+                try:  # an archive that can no longer be read must never be the only way back
+                    from runtime import context_sandbox
+
+                    if context_sandbox.read_stored_output(aid, env=env) is None:
+                        prev.pop("archive_id", None)
+                        _save_store(session_id, store, now, env)
+                        return None
+                except Exception:
+                    pass
             recover = (
                 f" Retrieve archived output via `expand_sandbox(archive_id={aid!r})` or `terse expand {aid}`."
                 if aid

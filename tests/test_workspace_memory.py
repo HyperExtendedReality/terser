@@ -25,6 +25,79 @@ class WorkspaceMemoryTests(unittest.TestCase):
         self.env = {"TERSER_HOME": str(self.base / "state")}
         self.memory = MemoryStore(str(self.workspace), self.env)
 
+    def test_governing_claims_reports_conflicts_unknown_and_workspace_scope(self):
+        first = self.memory.capture("Run integration tests", evidence="AGENTS.md")
+        second = self.memory.capture("Run unit tests", evidence="policy.md")
+        self.memory.set_claim(first["id"], "deploy", "integration")
+        self.memory.set_claim(second["id"], "deploy", "unit")
+        result = self.memory.governing_claims(["Deploy", "approval"])
+        self.assertEqual(result["conflicts"], ["deploy"])
+        self.assertEqual(result["missing"], ["approval"])
+        self.assertEqual(result["authorization"], "unknown")
+        self.assertEqual(len(result["topics"]["deploy"]), 2)
+        self.assertTrue(self.memory.governing_claims(["deploy"], limit=1)["truncated"])
+        self.assertEqual(MemoryStore(str(self.other), self.env).governing_claims(["deploy"])["missing"], ["deploy"])
+        self.memory.delete(first["id"])
+        self.assertEqual(self.memory.governing_claims(["deploy"])["conflicts"], [])
+
+    def test_governing_dependency_traversal_is_bounded_and_scoped(self):
+        link = self.memory.capture("Deploy requires release approval", evidence="AGENTS.md")
+        rule = self.memory.capture("Approval comes from release owner", evidence="release.md")
+        self.memory.set_claim(rule["id"], "approval", "release owner")
+        self.assertTrue(self.memory.set_topic_dependency(link["id"], "deploy", "approval"))
+        self.assertTrue(self.memory.set_topic_dependency(link["id"], "approval", "deploy"))
+        result = self.memory.governing_claims(["deploy"], depth=3)
+        self.assertEqual(result["topics"]["approval"][0]["id"], rule["id"])
+        self.assertEqual(len(result["dependencies"]), 3)  # Includes the sourced, automatically extracted edge.
+        self.assertEqual(result["authorization"], "unknown")
+        self.assertEqual(MemoryStore(str(self.other), self.env).governing_claims(["deploy"], depth=3)["dependencies"], [])
+        self.assertTrue(self.memory.delete(link["id"]))
+        self.assertEqual(self.memory.governing_claims(["deploy"], depth=3)["dependencies"], [])
+
+    def test_automatic_governing_context_and_revision_invalidation(self):
+        link = self.memory.capture("Deploy requires approval", evidence="release.md")
+        claim = self.memory.capture("Approval by owner", evidence="release.md")
+        self.memory.set_claim(claim["id"], "approval", "owner")
+        cfg = {"memory": True, "index_auto_init": False}
+        for host, payload in (("claude", {"prompt": "Please deploy the service"}),
+                              ("codex", {"prompt": "Please deploy the service"}),
+                              ("antigravity", {"lastUserInput": "Please deploy the service", "invocationNum": 2})):
+            payload.update(cwd=str(self.workspace), session_id="auto")
+            output = json.dumps(unified_hook.handle_pre_invocation(host, payload, cfg, self.env))
+            self.assertIn("approval", output)
+            self.assertIn("not authorization", output)
+        self.assertEqual(session_brief.automatic_governing_context(str(self.workspace), "deploy", {"memory": False}, self.env), "")
+        self.assertEqual(session_brief.automatic_governing_context(str(self.other), "deploy", cfg, self.env), "")
+        self.memory.edit(link["id"], "Deploy has changed")
+        self.assertEqual(self.memory.governing_claims(["deploy"], depth=2)["dependencies"], [])
+        unsourced = self.memory.capture("Publish requires testing")
+        self.assertIsNotNone(unsourced)
+        self.assertEqual(self.memory.governing_claims(["publish"], depth=2)["dependencies"], [])
+
+    def test_governing_dependency_depth_reports_incomplete_coverage(self):
+        link = self.memory.capture("Related rules", evidence="policies.md")
+        self.memory.set_topic_dependency(link["id"], "a", "b")
+        self.memory.set_topic_dependency(link["id"], "b", "c")
+        result = self.memory.governing_claims(["a"], depth=1)
+        self.assertEqual(result["dependency_coverage"], "truncated")
+        self.assertNotIn("c", result["topics"])
+
+    def test_multilingual_recall_normalizes_and_reports_substrings(self):
+        first = self.memory.capture("生产环境数据库需要备份", evidence="操作手册")
+        second = self.memory.capture("APIデータベースの設定", evidence="運用手順")
+        self.memory.capture("Database backup")
+        result = self.memory.recall("数据库", explain=True)
+        self.assertEqual([item["id"] for item in result], [first["id"]])
+        self.assertEqual(result[0]["recall_reason"]["approximate_substrings_text"], ["数据库"])
+        self.assertEqual(self.memory.recall("データベース")[0]["id"], second["id"])
+        self.assertEqual(self.memory.recall("操作手册")[0]["id"], first["id"])
+        normalized = self.memory.capture("Use ＡＰＩ for café")
+        self.assertEqual(self.memory.recall("api cafe\u0301")[0]["id"], normalized["id"])
+        # Recall stays functional when the optional FTS table is unavailable.
+        with self.memory._connect(write=True) as db:
+            db.execute("DROP TABLE IF EXISTS memories_fts")
+        self.assertEqual(self.memory.recall("数据库")[0]["id"], first["id"])
+
     def test_workspace_lifecycle_and_evidence_ranking(self):
         self.assertEqual(self.memory.recall(), [])
         self.assertFalse((Path(self.env["TERSER_HOME"]) / "memory").exists())
@@ -51,6 +124,72 @@ class WorkspaceMemoryTests(unittest.TestCase):
         self.assertTrue(reopened.delete(record["id"]))
         self.assertEqual(reopened.export(), [evidence_match])
 
+    def test_structured_provenance_and_explicit_conflicts(self):
+        first = self.memory.capture("Use Python 3.12", evidence="build log")
+        second = self.memory.capture("Use Python 3.13")
+        self.assertTrue(self.memory.add_provenance(first["id"], "file", "README.md password=secret-value"))
+        references = self.memory.provenance(first["id"])
+        self.assertEqual(references[0], {"source_type": "manual", "reference": "build log"})
+        self.assertNotIn("secret-value", json.dumps(references))
+        self.assertTrue(self.memory.set_claim(first["id"], "Python Version", "3.12"))
+        self.assertTrue(self.memory.set_claim(second["id"], "python version", "3.13"))
+        exported = next(item for item in self.memory.export(include_metadata=True) if item['id'] == first['id'])
+        self.assertEqual(exported['claims'], [{'topic': 'python version', 'value': '3.12'}])
+        self.assertEqual(exported['provenance'][0]['source_type'], 'file')
+        self.assertEqual({item["id"] for item in self.memory.conflicts("PYTHON VERSION")},
+                         {first["id"], second["id"]})
+        other = MemoryStore(str(self.other), self.env)
+        self.assertEqual(other.provenance(first["id"]), [])
+        self.assertEqual(other.conflicts("python version"), [])
+        self.assertFalse(other.set_claim(first["id"], "python version", "3.14"))
+        self.assertTrue(self.memory.delete(second["id"]))
+        self.assertEqual(self.memory.conflicts("python version"), [])
+        with self.memory._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM memory_claims WHERE memory_id=?", (second["id"],)).fetchone()[0], 0)
+
+        self.memory.edit(first['id'], 'Changed recommendation', evidence='new evidence')
+        self.assertEqual(self.memory.provenance(first['id']), [{'source_type': 'manual', 'reference': 'new evidence'}])
+        self.assertEqual(self.memory.export(include_metadata=True)[0]['claims'], [])
+
+    def test_remove_structured_provenance_is_workspace_scoped(self):
+        record = self.memory.capture("decision", evidence="primary")
+        self.assertTrue(self.memory.add_provenance(record["id"], "file", "notes.txt"))
+        self.assertTrue(self.memory.remove_provenance(record["id"], "file", "notes.txt"))
+        self.assertFalse(self.memory.remove_provenance(record["id"], "file", "notes.txt"))
+        self.assertEqual(self.memory.provenance(record["id"]), [{"source_type": "manual", "reference": "primary"}])
+
+    def test_claim_removal_requires_reviewed_value_and_workspace(self):
+        first = self.memory.capture("first")
+        second = self.memory.capture("second")
+        self.memory.set_claim(first['id'], 'Version', 'one')
+        self.memory.set_claim(second['id'], 'Version', 'two')
+        other = MemoryStore(str(self.other), self.env)
+        self.assertFalse(other.remove_claim(first['id'], 'version', expected_value='one'))
+        self.assertFalse(self.memory.remove_claim(first['id'], 'version', expected_value='stale'))
+        self.assertEqual(len(self.memory.conflicts('version')), 2)
+        self.assertTrue(self.memory.remove_claim(first['id'], 'VERSION', expected_value='one'))
+        self.assertEqual(self.memory.conflicts('version'), [])
+        self.assertTrue(self.memory.set_claim(first['id'], 'version', 'one'))
+        self.assertEqual(len(self.memory.conflicts('version')), 2)
+
+    def test_conflicts_preserve_case_sensitive_values(self):
+        first = self.memory.capture('first case-sensitive path')
+        second = self.memory.capture('second case-sensitive path')
+        self.memory.set_claim(first['id'], 'Asset', 'Assets/Tree.png')
+        self.memory.set_claim(second['id'], 'asset', 'assets/tree.png')
+        self.assertEqual({row['id'] for row in self.memory.conflicts('ASSET')}, {first['id'], second['id']})
+
+    def test_legacy_memory_store_lazily_upgrades_structured_evidence(self):
+        record = self.memory.capture("Original record", evidence="old evidence")
+        with self.memory._connect(write=True) as db:
+            db.execute("DROP TABLE memory_claims")
+            db.execute("DROP TABLE memory_provenance")
+        self.assertEqual(self.memory.provenance(record["id"]),
+                         [{"source_type": "manual", "reference": "old evidence"}])
+        self.assertEqual(self.memory.conflicts("legacy"), [])
+        self.assertTrue(self.memory.add_provenance(record["id"], "file", "notes.txt"))
+        self.assertTrue(self.memory.set_claim(record["id"], "legacy", "value"))
+
     def test_progressive_recall_is_scoped_and_bounded(self):
         first = self.memory.capture("renderer " + "x" * 300, evidence="local fixture")
         second = self.memory.capture("renderer regression")
@@ -63,6 +202,48 @@ class WorkspaceMemoryTests(unittest.TestCase):
         other = MemoryStore(str(self.other), self.env)
         self.assertEqual(other.details([first["id"]]), [])
         self.assertEqual(other.timeline(first["id"]), [])
+
+    def test_timeline_filters_and_session_relations(self):
+        first = self.memory.capture("first", source="hook", session_id="s1")
+        other = self.memory.capture("other", source="hook", session_id="s2")
+        anchor = self.memory.capture("anchor", source="manual", session_id="s1")
+        unknown = self.memory.capture("unknown", source="hook")
+        last = self.memory.capture("last", source="hook", session_id="s1")
+        with self.memory._connect(write=True) as db:
+            db.execute("UPDATE memories SET created_at=1")
+        # Equal timestamps still have a stable tie-breaker and do not duplicate records.
+        expected = sorted([first, other, anchor, unknown, last], key=lambda r: r["id"])
+        actual = self.memory.timeline(anchor["id"], before=10, after=10)
+        self.assertEqual([r["id"] for r in actual], [r["id"] for r in expected])
+        relations = {r["id"]: r["session_relation"] for r in actual}
+        self.assertEqual(relations[other["id"]], "different")
+        self.assertEqual(relations[unknown["id"]], "unknown")
+        filtered = self.memory.timeline(anchor["id"], before=10, after=10,
+                                        same_session=True, source="hook")
+        self.assertEqual({r["id"] for r in filtered}, {first["id"], anchor["id"], last["id"]})
+        with self.assertRaises(ValueError):
+            self.memory.timeline(unknown["id"], same_session=True)
+        self.memory.delete(anchor["id"])
+        self.assertEqual(self.memory.timeline(anchor["id"], same_session=True), [])
+
+    def test_explanation_and_retention_preserve_scope_and_tombstones(self):
+        note = self.memory.capture("renderer decision", evidence="integration test")
+        episode = self.memory.capture_episode("renderer failed", session_id="s1", evidence="test output")
+        other = MemoryStore(str(self.other), self.env)
+        other.capture("renderer in another workspace")
+        results = self.memory.recall("renderer test", explain=True)
+        matched = next(item for item in results if item["id"] == note["id"])
+        self.assertEqual(matched["recall_reason"]["matched_text"], ["renderer"])
+        self.assertEqual(matched["recall_reason"]["matched_evidence"], ["test"])
+        with self.memory._connect(write=True) as db:
+            db.execute("UPDATE memories SET updated_at=? WHERE id=?", (1, episode["id"]))
+        self.assertEqual(self.memory.prune(older_than_days=1)["matched"], 1)
+        self.assertEqual(len(self.memory.export()), 2)
+        self.assertEqual(self.memory.prune(older_than_days=1, kind="episode", apply=True)["deleted"], 1)
+        self.assertIsNone(self.memory.capture_episode("renderer failed", session_id="s1", evidence="test output"))
+        self.assertEqual(len(other.export()), 1)
+        with self.assertRaises(ValueError):
+            self.memory.prune(older_than_days=float("nan"))
 
     def test_episode_retries_respect_edits_and_deletion(self):
         text = "Investigate the renderer. password=private-example-value"

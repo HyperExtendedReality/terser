@@ -116,6 +116,76 @@ class IncrementalIndexTests(_Base):
         finally:
             index_mcp._extractor_tag = orig
 
+    def test_extractor_rollback_reparses_unchanged_files(self) -> None:
+        from unittest.mock import patch
+        repo = self._make_repo(2)
+        with patch.object(index_mcp, '_extractor_tag', return_value='parser-a'):
+            self.assertEqual(index_mcp.index_folder(str(repo), env=self.env)['reparsed'], 2)
+        with patch.object(index_mcp, '_extractor_tag', return_value='parser-b'):
+            self.assertEqual(index_mcp.index_folder(str(repo), env=self.env)['reparsed'], 2)
+        with patch.object(index_mcp, '_extractor_tag', return_value='parser-a'):
+            self.assertEqual(index_mcp.index_folder(str(repo), env=self.env)['reparsed'], 2)
+
+    def test_changed_extractor_during_refresh_never_publishes_new_tag(self) -> None:
+        from unittest.mock import patch
+        repo = self._make_repo(2)
+        with patch.object(index_mcp, '_extractor_tag', return_value='parser-a'):
+            slug = index_mcp.index_folder(str(repo), env=self.env)['repo']
+        jobs = index_mcp._run_parse_jobs
+        state = ['parser-b']
+        def change_during_parse(*args, **kwargs):
+            result = jobs(*args, **kwargs)
+            state[0] = 'parser-c'
+            return result
+        with patch.object(index_mcp, '_extractor_tag', side_effect=lambda: state[0]), \
+             patch.object(index_mcp, '_run_parse_jobs', side_effect=change_during_parse):
+            self.assertIn('error', index_mcp.index_folder(str(repo), env=self.env))
+        with closing(sqlite3.connect(str(index_mcp._db_path(slug, self.env)))) as conn:
+            self.assertEqual(conn.execute("SELECT v FROM meta WHERE k='extractor'").fetchone(), ('parser-a',))
+
+    def test_source_race_during_extractor_refresh_rolls_back(self) -> None:
+        from unittest.mock import patch
+        repo = self._make_repo(2)
+        with patch.object(index_mcp, '_extractor_tag', return_value='parser-a'):
+            slug = index_mcp.index_folder(str(repo), env=self.env)['repo']
+        jobs = index_mcp._run_parse_jobs
+        def edit_during_parse(*args, **kwargs):
+            result = jobs(*args, **kwargs)
+            target = repo / 'pkg' / 'mod_0.py'
+            target.write_text('def replacement():\n    pass\n', encoding='utf-8')
+            return result
+        with patch.object(index_mcp, '_extractor_tag', return_value='parser-b'), \
+             patch.object(index_mcp, '_run_parse_jobs', side_effect=edit_during_parse):
+            self.assertIn('error', index_mcp.index_folder(str(repo), env=self.env))
+        with closing(sqlite3.connect(str(index_mcp._db_path(slug, self.env)))) as conn:
+            self.assertEqual(conn.execute("SELECT v FROM meta WHERE k='extractor'").fetchone(), ('parser-a',))
+
+    def test_large_refresh_and_changed_parser_configuration(self) -> None:
+        repo = self._make_repo(21)
+        index_mcp.index_folder(str(repo), env=self.env)
+        index_mcp._TS_PARSERS['test-stale-entry'] = object()
+        orig = index_mcp._extractor_tag
+        index_mcp._extractor_tag = lambda: 'changed-parser-configuration'
+        try:
+            result = index_mcp.index_folder(str(repo), env=self.env)
+            self.assertEqual(result['reparsed'], 21)
+            self.assertNotIn('test-stale-entry', index_mcp._TS_PARSERS)
+        finally:
+            index_mcp._extractor_tag = orig
+
+    def test_partial_refresh_invalidates_parser_cache(self) -> None:
+        repo = self._make_repo(2)
+        slug = index_mcp.index_folder(str(repo), env=self.env)["repo"]
+        index_mcp._TS_PARSERS['test-stale-entry'] = object()
+        original = index_mcp._extractor_tag
+        index_mcp._extractor_tag = lambda: 'partial-refresh-new-parser'
+        try:
+            changed = index_mcp.reindex_files(slug, [str(repo / 'pkg' / 'mod_0.py')], env=self.env)
+            self.assertTrue(changed)
+            self.assertNotIn('test-stale-entry', index_mcp._TS_PARSERS)
+        finally:
+            index_mcp._extractor_tag = original
+
     def test_search_text_prefilter_is_identical_to_full_scan(self) -> None:
         repo = self._make_repo()
         res = index_mcp.index_folder(str(repo), env=self.env)
@@ -137,12 +207,45 @@ class IncrementalIndexTests(_Base):
             full = index_mcp.dispatch_action("search_text", {"repo": res["repo"], "query": q}, env=self.env)
             self.assertEqual(with_fts[q], full, q)
 
+    def test_same_size_rewrite_with_restored_timestamp_is_detected(self) -> None:
+        repo = self._make_repo(1)
+        result = index_mcp.index_folder(str(repo), env=self.env)
+        target = repo / "pkg" / "mod_0.py"
+        before = target.stat()
+        original = target.read_bytes()
+        changed = original.replace(b"func_0", b"func_x").replace(b"needle_0", b"marker_x")
+        self.assertEqual(len(original), len(changed))
+        target.write_bytes(changed)
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        matches = index_mcp.dispatch_action("search_text", {"repo": result["repo"], "query": "marker_x"}, env=self.env)
+        self.assertEqual(matches["matches"][0]["file"], "pkg/mod_0.py")
+        refreshed = index_mcp.index_folder(str(repo), env=self.env)
+        self.assertEqual(refreshed["reparsed"], 1)
+        self.assertTrue(any(row[1] == "func_x" for row in self._symbol_rows(result["repo"])))
+
     def test_candidates_skip_only_verified_non_matching_files(self) -> None:
         repo = self._make_repo(3)
         res = index_mcp.index_folder(str(repo), env=self.env)
         files = index_mcp._list_source_files(repo)
         self.assertEqual(index_mcp._text_candidates(res["repo"], repo, files, "needle_2", env=self.env), ["pkg/mod_2.py"])
         self.assertEqual(index_mcp._text_candidates(res["repo"], repo, files, "xy", env=self.env), files)
+
+    def test_atomic_replacement_with_restored_timestamp_is_detected(self) -> None:
+        repo = self._make_repo(1)
+        result = index_mcp.index_folder(str(repo), env=self.env)
+        target = repo / "pkg" / "mod_0.py"
+        stat = target.stat()
+        original = target.read_bytes()
+        replacement = target.with_suffix(".pending")
+        replacement.write_bytes(original.replace(b"func_0", b"func_z").replace(b"needle_0", b"marker_z"))
+        self.assertEqual(replacement.stat().st_size, stat.st_size)
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        os.replace(replacement, target)
+        matches = index_mcp.dispatch_action("search_text", {"repo": result["repo"], "query": "marker_z"}, env=self.env)
+        self.assertEqual(matches["matches"][0]["file"], "pkg/mod_0.py")
+        refreshed = index_mcp.index_folder(str(repo), env=self.env)
+        self.assertEqual(refreshed["reparsed"], 1)
+        self.assertTrue(any(row[1] == "func_z" for row in self._symbol_rows(result["repo"])))
 
 
 class _FakeNode:

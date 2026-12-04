@@ -1,0 +1,47 @@
+make[1]: Entering directory '/src/mod0'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod0.c -o mod0.o
+make[1]: Leaving directory '/src/mod0'
+make[1]: Entering directory '/src/mod1'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod1.c -o mod1.o
+make[1]: Leaving directory '/src/mod1'
+make[1]: Entering directory '/src/mod2'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod2.c -o mod2.o
+make[1]: Leaving directory '/src/mod2'
+make[1]: Entering directory '/src/mod3'
+mod3.c:41:9: warning: unused variable 'tmp' [-Wunused-variable]
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod3.c -o mod3.o
+make[1]: Leaving directory '/src/mod3'
+make[1]: Entering directory '/src/mod4'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod4.c -o mod4.o
+make[1]: Leaving directory '/src/mod4'
+make[1]: Entering directory '/src/mod5'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod5.c -o mod5.o
+make[1]: Leaving directory '/src/mod5'
+make[1]: Entering directory '/src/mod6'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod6.c -o mod6.o
+make[1]: Leaving directory '/src/mod6'
+make[1]: Entering directory '/src/mod7'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod7.c -o mod7.o
+make[1]: Leaving directory '/src/mod7'
+make[1]: Entering directory '/src/mod8'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod8.c -o mod8.o
+make[1]: Leaving directory '/src/mod8'
+make[1]: Entering directory '/src/mod9'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod9.c -o mod9.o
+make[1]: Leaving directory '/src/mod9'
+make[1]: Entering directory '/src/mod10'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod10.c -o mod10.o
+make[1]: Leaving directory '/src/mod10'
+make[1]: Entering directory '/src/mod11'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod11.c -o mod11.o
+make[1]: Leaving directory '/src/mod11'
+make[1]: Entering directory '/src/mod12'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod12.c -o mod12.o
+make[1]: Leaving directory '/src/mod12'
+make[1]: Entering directory '/src/mod13'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod13.c -o mod13.o
+make[1]: Leaving directory '/src/mod13'
+make[1]: Entering directory '/src/mod14'
+gcc -O2 -Wall -Wextra -Werror=format -I../include -c mod14.c -o mod14.o
+make[1]: Leaving directory '/src/mod14'
+ar rcs libmods.a mod0.o mod1.o

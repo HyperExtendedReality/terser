@@ -1,0 +1,27 @@
+configmap/app-config-0 unchanged
+configmap/app-config-1 unchanged
+configmap/app-config-2 unchanged
+configmap/app-config-3 unchanged
+configmap/app-config-4 unchanged
+configmap/app-config-5 unchanged
+configmap/app-config-6 unchanged
+configmap/app-config-7 unchanged
+deployment.apps/svc-0 unchanged
+deployment.apps/svc-1 unchanged
+deployment.apps/svc-2 unchanged
+deployment.apps/svc-3 unchanged
+deployment.apps/svc-4 unchanged
+deployment.apps/svc-5 unchanged
+deployment.apps/svc-6 unchanged
+deployment.apps/svc-7 unchanged
+service/svc-0 unchanged
+service/svc-1 unchanged
+service/svc-2 unchanged
+service/svc-3 unchanged
+service/svc-4 unchanged
+service/svc-5 unchanged
+service/svc-6 unchanged
+service/svc-7 unchanged
+deployment.apps/web configured
+service/new-api created
+Warning: resource ingresses/web is missing the kubectl.kubernetes.io/last-applied-configuration annotation

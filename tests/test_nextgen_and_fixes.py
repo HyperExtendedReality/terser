@@ -67,9 +67,8 @@ def test_mcp_deferred_bm25_synonyms_batch_hydration_and_wildcard_select() -> Non
     batch_res = mcp_deferred.search(catalog, {"tools": ["delete_issue", "list_issues"]})
     parsed = json.loads(batch_res["content"][0]["text"])
     assert len(parsed) == 2
-    assert "$schema" not in parsed[0]["inputSchema"]
-    assert "title" not in parsed[0]["inputSchema"]["properties"]["issue_id"]
-    assert len(parsed[0]["inputSchema"]["properties"]["issue_id"]["description"]) <= 160
+    assert parsed[0] == catalog["delete_issue"]
+    assert parsed[1] == catalog["list_issues"]
 
     # Wildcard & multi-pointer projection
     raw_resp = {

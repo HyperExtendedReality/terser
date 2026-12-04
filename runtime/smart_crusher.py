@@ -120,10 +120,27 @@ def _flatten_uniform_nested(items: list[dict[str, Any]]) -> list[dict[str, Any]]
     return flat
 
 
-def _factor_and_columnize(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _same_json_value(left: Any, right: Any) -> bool:
+    """Compare JSON values without equating booleans with numbers at any depth."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json_value(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json_value(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _factor_and_columnize(items: list[dict[str, Any]], *, lossy: bool = False) -> dict[str, Any] | None:
     if not items:
         return None
+    # Column factoring cannot represent absent keys. Constant empty values
+    # are retained in lossless mode rather than being confused with absence.
+    if not lossy and any(item.keys() != items[0].keys() for item in items[1:]):
+        return None
     items = _flatten_uniform_nested(items)
+    if not lossy and any(item.keys() != items[0].keys() for item in items[1:]):
+        return None
     keys: list[str] = []
     seen: set[str] = set()
     for item in items:
@@ -140,8 +157,8 @@ def _factor_and_columnize(items: list[dict[str, Any]]) -> dict[str, Any] | None:
     var_keys: list[str] = []
     for k in keys:
         first = items[0].get(k)
-        if all(it.get(k) == first for it in items):
-            if first not in (None, "", [], {}):
+        if all(_same_json_value(it.get(k), first) for it in items):
+            if not lossy or first not in (None, "", [], {}):
                 consts[k] = first
         else:
             var_keys.append(k)
@@ -342,7 +359,7 @@ def _crush_item_list(
 
     kept_indices = sorted(keep)
     sampled = [items[i] for i in kept_indices]
-    crushed = _factor_and_columnize(sampled)
+    crushed = _factor_and_columnize(sampled, lossy=True)
     if crushed is None:
         return None
     aid = context_sandbox.store_output(raw_for_archive, command=command or "json_payload", env=env)

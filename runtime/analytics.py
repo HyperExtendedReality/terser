@@ -132,6 +132,8 @@ class SessionStats:
     decisions: list = field(default_factory=list)
     # Token-mix attribution & per-turn tool-call counts for N-centric billed-cost analysis.
     thinking_tokens: int = 0
+    # Provider-reported thinking tokens (deduped by message id, max kept); None = not reported (unknown, not zero).
+    thinking_reported_tokens: int | None = None
     tool_use_tokens: int = 0
     tool_result_tokens: int = 0
     text_tokens: int = 0
@@ -254,6 +256,15 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                 out = int(usage.get("output_tokens") or 0)
                 entry = (model, ts, inp, cr, cw, cw1h, out)
                 msg_id = _private_key(str(msg.get("id") or ""), resume)
+                _det = usage.get("output_tokens_details")
+                _rep = (_det.get("thinking_tokens") if isinstance(_det, dict) else None)
+                _rep = _rep if _rep is not None else usage.get("thinking_tokens")
+                if isinstance(_rep, (int, float)) and not isinstance(_rep, bool) and _rep >= 0:
+                    _tk = msg_id or f"anon{len(state.setdefault('thinking_anon', []))}"
+                    if not msg_id:
+                        state["thinking_anon"].append(int(_rep))
+                    else:
+                        state.setdefault("thinking_by_id", {})[_tk] = max(int(_rep), state.get("thinking_by_id", {}).get(_tk, 0))
                 if msg_id:
                     old = usage_by_id.get(msg_id)
                     if old:
@@ -335,6 +346,8 @@ def parse_claude_transcript(path: Path, *, records=None, resume: dict | None = N
                     tool = tool_names.get(tool_id, "tool")
                     st.errors.append(f"{tool}: {_short(text, 120)}")
     st.request_usage = [*usage_no_id, *usage_by_id.values()]
+    _rep_all = [*state.get("thinking_by_id", {}).values(), *state.get("thinking_anon", [])]
+    st.thinking_reported_tokens = sum(_rep_all) if _rep_all else None
     st.turn_tool_counts = [*turn_tools_no_id, *(c for c in turn_tools_by_id.values() if c > 0)]
     st.turns = st.input_tokens = st.cache_read = st.cache_write = st.cache_write_1h = st.output_tokens = st.peak_context = 0
     for _, _, inp, cr, cw, cw1h, out in st.request_usage:
@@ -1384,8 +1397,13 @@ def compact_instructions(payload: dict[str, Any]) -> str:
     return text
 
 
-def attribute_cache_misses(st: SessionStats) -> dict[str, int]:
-    """Classify prompt-cache drops across model switches, timing cliffs, retries, and compactions."""
+def attribute_cache_misses(st: SessionStats, mutation_events: list[dict[str, Any]] | None = None) -> dict[str, int]:
+    """Classify prompt-cache drops across model switches, timing cliffs, retries, and compactions.
+
+    With ``mutation_events`` (Terser prefix-mutating actions: tool pruning, deferral toggles, brief changes),
+    adds ``terserCausedMiss`` and ``terserCoincidentMiss`` (inferred: another cause coincides) counts.
+    Without them the result keeps its original keys.
+    """
     counts = {
         "modelSwitch": 0,
         "errorRetry": 0,
@@ -1414,6 +1432,12 @@ def attribute_cache_misses(st: SessionStats) -> dict[str, int]:
         prev = row
     if st.tool_errors > 0 and sum(counts.values()) == 0 and st.cache_write > st.cache_read:
         counts["errorRetry"] = min(st.tool_errors, 3)
+    if mutation_events is not None:
+        from runtime import accounting_evidence
+
+        tm = accounting_evidence.terser_caused_misses(st.request_usage, mutation_events)
+        counts["terserCausedMiss"] = tm["terserCausedMiss"]
+        counts["terserCoincidentMiss"] = tm["inferred_coincident"]
     return counts
 
 
@@ -1485,31 +1509,69 @@ def holdout_report(sessions: list[SessionStats], *, rate: float = 0.10, env: dic
 def billed_cost_breakdown(st: SessionStats, price: dict[str, float]) -> dict[str, Any]:
     """Attribute billed cost across fresh input, cache read/write, output, and per-turn marginal cost."""
     m = 1_000_000.0
-    p_in = float(price.get("input", 0.0))
-    p_cr = float(price.get("cache_read", p_in * 0.1))
-    p_cw = float(price.get("cache_write", p_in * 1.25))
-    p_cw1h = float(price.get("cache_write_1h", p_in * 2.0))
-    p_out = float(price.get("output", p_in * 5.0))
+    # Accept the canonical pricing() schema as well as explicit per-class rates.
+    # Missing prices are unknown, not zero-priced usage.
+    p_in = price.get("input", price.get("price_input_per_mtok"))
+    p_out = price.get("output", price.get("price_output_per_mtok"))
+    def cache_rate(key: str, multiplier: str) -> float | None:
+        if key in price:
+            return float(price[key])
+        if p_in is not None and multiplier in price:
+            return float(p_in) * float(price[multiplier])
+        return None
+    p_cr = cache_rate("cache_read", "cache_read_mult")
+    p_cw = cache_rate("cache_write", "cache_write_mult")
+    p_cw1h = cache_rate("cache_write_1h", "cache_write_1h_mult")
     cw_5m = max(0, st.cache_write - st.cache_write_1h)
-    fresh_usd = st.input_tokens * p_in / m
-    cr_usd = st.cache_read * p_cr / m
-    cw_usd = (cw_5m * p_cw + st.cache_write_1h * p_cw1h) / m
-    out_usd = st.output_tokens * p_out / m
-    total_usd = fresh_usd + cr_usd + cw_usd + out_usd
+    def charge(tokens: int, rate: float | None) -> float | None:
+        return 0.0 if not tokens else (tokens * float(rate) / m if rate is not None else None)
+    fresh_usd = charge(st.input_tokens, p_in)
+    cr_usd = charge(st.cache_read, p_cr)
+    cw_parts = (charge(cw_5m, p_cw), charge(st.cache_write_1h, p_cw1h))
+    cw_usd = sum(cw_parts) if all(x is not None for x in cw_parts) else None
+    out_usd = charge(st.output_tokens, p_out)
+    parts = (fresh_usd, cr_usd, cw_usd, out_usd)
+    total_usd = sum(parts) if all(x is not None for x in parts) else None
     turns = max(1, st.turns)
+    # Evidence quality (P1 D3): name what is priced, what is unpriced
+    # usage, where the prices came from, and how input/cache tokens relate
+    # so a reader cannot mistake a modeled number for a measured bill.
+    from runtime import model_catalog
+    usage = (("fresh_input", st.input_tokens, p_in), ("cache_read", st.cache_read, p_cr),
+             ("cache_write", st.cache_write, p_cw), ("output", st.output_tokens, p_out))
+    unpriced = [name for name, tokens, rate in usage if tokens and rate is None]
+    priced = [name for name, tokens, rate in usage if tokens and rate is not None]
+    host = getattr(st, "host", "") or ""
     return {
         "turns": st.turns,
-        "fresh_input_usd": round(fresh_usd, 6),
-        "cache_read_usd": round(cr_usd, 6),
-        "cache_write_usd": round(cw_usd, 6),
-        "output_usd": round(out_usd, 6),
-        "total_usd": round(total_usd, 6),
-        "marginal_turn_cost_usd": round(total_usd / turns, 6),
+        "fresh_input_usd": round(fresh_usd, 6) if fresh_usd is not None else None,
+        "cache_read_usd": round(cr_usd, 6) if cr_usd is not None else None,
+        "cache_write_usd": round(cw_usd, 6) if cw_usd is not None else None,
+        "output_usd": round(out_usd, 6) if out_usd is not None else None,
+        "total_usd": round(total_usd, 6) if total_usd is not None else None,
+        "marginal_turn_cost_usd": round(total_usd / turns, 6) if total_usd is not None and st.turns else None,
+        "cost_basis": "modeled_from_reported_usage",
+        "partial": total_usd is None or bool(unpriced),
+        "evidence": {
+            "usage_source": "provider-reported" if getattr(st, "request_usage", None) else "session-estimates",
+            "token_counts_are": "provider-reported" if getattr(st, "request_usage", None) else "locally-estimated",
+            "pricing_verified": model_catalog.VERIFIED,
+            "pricing_source": model_catalog.SOURCES.get(host) or "unverified-defaults",
+            "priced_components": priced,
+            "unpriced_components": unpriced,
+            # Cache reads are priced as a separate class; a total double
+            # counts only if input_tokens also contains cached tokens. That
+            # exclusion is verified for claude-style usage records only.
+            "input_excludes_cache_reads": "verified" if host in ("claude", "claude-code") else "unverified",
+            "missing_rates_mean": "unknown price, not zero cost",
+        },
         "token_mix": {
             "thinking": st.thinking_tokens,
             "tool_use": st.tool_use_tokens,
             "tool_result": st.tool_result_tokens,
             "text": st.text_tokens,
+            "thinking_reported": st.thinking_reported_tokens,
+            "thinking_basis": "provider-reported" if st.thinking_reported_tokens is not None else "estimated-from-text (reported value unavailable)",
         },
     }
 

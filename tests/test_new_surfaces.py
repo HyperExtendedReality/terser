@@ -108,6 +108,7 @@ class CommandFilterTests(_Home):
         proj = self.ws / ".terser"
         proj.mkdir()
         (proj / "command-filters.toml").write_text('[[filter]]\nmatch = "^runtests"\nhandler = "pytest"\n', encoding="utf-8")
+        self.assertTrue(user_filters.trust_project_filters(str(self.ws), self.env, assume_yes=True)["ok"])
         text = "\n".join([f"tests/test_a.py::test_{i} PASSED" for i in range(40)] + ["1 failed, 40 passed"])
         out = user_filters.apply_filters("runtests -q", text, workspace=str(self.ws), env=self.env)
         self.assertLess(len(out), len(text))
@@ -237,8 +238,9 @@ class WebArchiveTests(_Home):
             def __exit__(self, *a):
                 return False
 
-        with mock.patch("urllib.request.urlopen", return_value=_Resp(html.encode())):
-            res = web_fetch.fetch_and_index({"url": "https://ex.test/p", "query": "pip install"}, env=self.env)
+        with mock.patch("runtime.web_fetch._resolve", return_value=["93.184.216.34"]),                 mock.patch("runtime.web_fetch_policy.open_hop", return_value=_Resp(html.encode())):
+            res = web_fetch.fetch_and_index({"url": "https://ex.test/p", "query": "pip install"},
+                                            env={**self.env, "TERSER_WEB_FETCH_BACKEND": "urllib"})
         self.assertNotIn("error", res)
         text = web_fetch.format_response(res)
         self.assertIn("pip install widget", text)
@@ -298,6 +300,61 @@ class LanguageTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_GIT, "git required")
 class RepoTests(_Home):
+    def test_untested_lexical_matches_are_not_coverage(self) -> None:
+        class Context:
+            root = Path('.')
+            files = ['tests/test_refs.py', 'src/app.py']
+            symbols = [{'file': 'src/app.py', 'kind': 'function', 'name': name,
+                        'start_line': line} for line, name in enumerate(
+                            ['commented', 'quoted', 'homonym', 'aliased', 'indirect'], 1)]
+
+            def text(self, rel):
+                return '# commented\nmessage = "quoted"\nhomonym = 1\nfrom app import aliased as alias\nalias()\n' if rel == 'tests/test_refs.py' else ''
+
+        result = index_analysis.get_untested_symbols(Context(), {})
+        names = result['untested'][0]['symbols']
+        self.assertEqual(names, ['indirect L5'])
+        self.assertEqual(result['evidence']['type'], 'lexical_simple_name')
+        self.assertIn('comments, strings', result['evidence']['limitations'])
+        self.assertIn('not coverage', index_mcp._ACTIONS_MENU['get_untested_symbols']['desc'])
+
+    def test_untested_reports_missing_test_files(self) -> None:
+        class Context:
+            root = Path('.')
+            files = ['src/app.py']
+            symbols = []
+
+        self.assertIn('No test files', index_analysis.get_untested_symbols(Context(), {})['error'])
+
+    def test_untested_evidence_handles_empty_and_unreadable_tests(self) -> None:
+        class Context:
+            root = Path('.')
+            files = ['tests/test_empty.py', 'tests/test_missing.py', 'src/app.py']
+            symbols = [{'file': 'src/app.py', 'kind': 'function', 'name': 'work', 'start_line': 1}]
+
+            def text(self, rel):
+                return {'tests/test_empty.py': '', 'tests/test_missing.py': None}.get(rel)
+
+        result = index_analysis.get_untested_symbols(Context(), {})
+        self.assertEqual(result['untested_count'], 1)
+        self.assertEqual(result['evidence']['unavailable_test_files'], ['tests/test_missing.py'])
+        self.assertIn('not execution or coverage', result['evidence']['limitations'])
+
+    def test_untested_result_limit_applies_within_a_file(self) -> None:
+        class Context:
+            root = Path('.')
+            files = ['tests/test_empty.py', 'src/app.py']
+            symbols = [{'file': 'src/app.py', 'kind': 'function', 'name': f'work{i}',
+                        'start_line': i + 1} for i in range(4)]
+
+            def text(self, rel):
+                return ''
+
+        result = index_analysis.get_untested_symbols(Context(), {'limit': 2})
+        self.assertEqual(sum(len(row['symbols']) for row in result['untested']), 2)
+        self.assertEqual(result['untested_count'], 4)
+        self.assertTrue(result['truncated'])
+
     def setUp(self) -> None:
         super().setUp()
         r = self.ws
@@ -360,6 +417,11 @@ class RepoTests(_Home):
         untested = self.text("get_untested_symbols")
         self.assertIn("helper_one", untested)
         self.assertNotIn("Square L", untested)
+        self.assertIn("lexical evidence, not test coverage", untested)
+        self.assertIn("comments, strings", untested)
+        evidence = self.act("get_untested_symbols")["evidence"]
+        self.assertEqual(evidence["type"], "lexical_simple_name")
+        self.assertIn("tests/test_shapes.py", evidence["test_files"])
         self.assertIn("Square", self.text("get_class_hierarchy", symbol="Shape"))
         self.assertIn("Square", self.text("find_implementations", symbol="Shape"))
         sim = self.text("find_similar_symbols", threshold=0.5, min_lines=5)

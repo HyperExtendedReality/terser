@@ -5,7 +5,7 @@ returns a compact text answer, so the agent gets a conclusion instead of raw fil
 
 get_hotspots            Files ranked by recent churn x size (git log), the usual bug nests
 get_symbol_history      Commits that touched one symbol's lines (git log -L)
-get_untested_symbols    Functions/classes whose name never appears in any test file
+get_untested_symbols    Functions/classes without a lexical name match in indexed test files
 get_class_hierarchy     Ancestors and descendants of a class/interface/trait
 find_implementations    Every class or impl that extends/implements a type
 find_similar_symbols    Near-duplicate functions (MinHash over token shingles)
@@ -31,22 +31,23 @@ Stdlib only. SCIP is decoded with a minimal protobuf wire reader.
 from __future__ import annotations
 
 import fnmatch
+import ast
 import hashlib
 import keyword
 import math
 import re
 import sqlite3
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from runtime import index_graph
-from runtime.index_frameworks import get_framework_routes
+from runtime.index_frameworks import get_framework_routes, find_cross_repo_contracts
 
 ANALYSIS_ACTIONS = frozenset({
     "get_hotspots", "get_symbol_history", "get_untested_symbols", "get_class_hierarchy",
     "find_implementations", "find_similar_symbols", "get_symbol_diff", "get_pr_risk_profile",
-    "get_layer_violations", "list_workspaces", "import_scip", "preview_rename", "get_framework_routes",
+    "get_layer_violations", "list_workspaces", "import_scip", "preview_rename", "get_framework_routes", "find_cross_repo_contracts",
 }) | index_graph.ACTIONS.keys()
 
 _CALLABLE_KINDS = frozenset({
@@ -63,6 +64,42 @@ _ROWS = _MINHASH_N // _BANDS
 _MERSENNE = (1 << 61) - 1
 
 _cfg_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
+def _python_decorators(root: Path, rel: str) -> dict[tuple[int, str], tuple[list[str], bool]] | None:
+    """Read bounded Python decorator syntax; None means evidence is unavailable."""
+    if not rel.endswith('.py'):
+        return None
+    try:
+        base = root.resolve()
+        path = (base / rel).resolve()
+        if not path.is_relative_to(base) or path.stat().st_size > 1_000_000:
+            return None
+        with path.open('rb') as stream:
+            data = stream.read(1_000_001)
+        if len(data) > 1_000_000:
+            return None
+        tree = ast.parse(data)
+    except (OSError, ValueError, SyntaxError, UnicodeError, RecursionError, MemoryError):
+        return None
+    result = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        names = []
+        complete = True
+        for dec in node.decorator_list:
+            expr = dec.func if isinstance(dec, ast.Call) else dec
+            parts = []
+            while isinstance(expr, ast.Attribute):
+                parts.append(expr.attr)
+                expr = expr.value
+            if isinstance(expr, ast.Name):
+                names.append('.'.join([expr.id, *reversed(parts)]))
+            else:
+                complete = False
+        result[(node.lineno, node.name)] = (names, complete)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -154,11 +191,16 @@ def _git(root: Path, argv: list[str], timeout: int = 20) -> str | None:
 def _find_symbol(ctx: Any, ref: str) -> dict[str, Any] | None:
     from runtime import index_mcp
 
-    for s in ctx.symbols:
-        if s.get("id") == ref or s.get("qualified_name") == ref:
-            return s
+    exact_id = [s for s in ctx.symbols if s.get("id") == ref]
+    if len(exact_id) == 1:
+        return exact_id[0]
+    qualified = [s for s in ctx.symbols if s.get("qualified_name") == ref]
     name = index_mcp._simple_name(ref)
-    named = ctx.defs_named(name) if name else []
+    named = exact_id or qualified or (ctx.defs_named(name) if name else [])
+    if len(named) > 1:
+        candidates = sorted(str(s.get("id") or s.get("qualified_name") or s.get("file")) for s in named)
+        raise ValueError(f"Ambiguous symbol `{ref}`; use an exact symbol ID: "
+                         + ", ".join(candidates[:20]) + (" (more omitted)" if len(candidates) > 20 else ""))
     return named[0] if named else None
 
 
@@ -222,15 +264,86 @@ def get_symbol_history(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     return {"symbol": sym["id"], "commits": commits}
 
 
+def _code_identifiers(rel: str, text: str) -> set[str]:
+    """Identifiers in code positions only (Python via tokenize; others by stripping comments/strings)."""
+    if rel.endswith(".py"):
+        import io
+        import tokenize
+
+        try:
+            return {t.string for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type == tokenize.NAME}
+        except (tokenize.TokenError, IndentationError, SyntaxError):
+            pass
+    pattern = r"/\*.*?\*/|//[^\n]*|#[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
+    return set(re.findall(r"[A-Za-z_$][\w$]*", re.sub(pattern, " ", text, flags=re.S)))
+
+
+def _coverage_lookup(ctx: Any, raw: Any) -> dict[str, Any] | None:
+    """Optional LCOV/Cobertura import (never runs tests).  Returns per-file line hits or an error."""
+    if not raw:
+        return None
+    path = Path(str(raw))
+    if not path.is_absolute():
+        path = Path(ctx.root) / path
+    try:
+        root = Path(ctx.root).resolve()
+        hits: dict[str, dict[int, int]] = {}
+        for source, number, count in index_graph._coverage_rows(path):
+            sp = Path(source.replace("\\", "/"))
+            try:
+                key = sp.resolve().relative_to(root).as_posix() if sp.is_absolute() else sp.as_posix()
+            except ValueError:
+                continue
+            per = hits.setdefault(key, {})
+            per[number] = max(count, per.get(number, 0))
+        report_mtime = path.stat().st_mtime
+        stale = any((root / f).is_file() and (root / f).stat().st_mtime > report_mtime for f in hits)
+        return {"path": str(path), "hits": hits, "stale": stale}
+    except Exception as exc:
+        return {"error": f"could not read coverage report: {type(exc).__name__}"}
+
+
+def _coverage_verdict(cov: dict[str, Any], rel: str, sym: dict[str, Any]) -> str:
+    per = cov["hits"].get(rel)
+    if not per:
+        return "no_data"
+    lo = int(sym.get("start_line") or 0)
+    hi = int(sym.get("end_line") or lo)
+    lines = [n for n in per if lo <= n <= hi]
+    if not lines:
+        return "no_data"
+    return ("covered" if any(per[n] > 0 for n in lines) else "uncovered") + ("_stale_report" if cov["stale"] else "")
+
+
 def get_untested_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     from runtime import index_mcp
 
     include_private = args.get("include_private") is True
     limit = max(1, min(500, int(args.get("limit") or 80)))
     globs = _test_globs(ctx)
-    words = _test_words(ctx)
-    if not words:
+    test_files = sorted(rel for rel in ctx.files if _is_test(rel, globs))
+    if not test_files:
         return {"error": "No test files found in the index (test_*.py, *_test.go, *.spec.ts, tests/ ...)."}
+    words: set[str] = set()
+    unavailable: list[str] = []
+    for rel in test_files:
+        content = ctx.text(rel)
+        if content is None:
+            unavailable.append(rel)
+        else:
+            words.update(index_mcp._IDENT_RE.findall(content))
+    code_words: set[str] = set()
+    for rel in test_files:
+        content = ctx.text(rel)
+        if content is not None:
+            code_words.update(_code_identifiers(rel, content))
+    name_counts: dict[str, int] = {}
+    for s in ctx.symbols:
+        n = index_mcp._simple_name(str(s.get("name") or ""))
+        name_counts[n] = name_counts.get(n, 0) + 1
+    cov = _coverage_lookup(ctx, args.get("coverage_path"))
+    mention_only: list[str] = []
+    cov_rows: list[str] = []
     total = untested = 0
     by_file: dict[str, list[str]] = {}
     for s in ctx.symbols:
@@ -241,16 +354,40 @@ def get_untested_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         if not name or name in index_mcp._DEAD_SKIP_NAMES or (name.startswith("_") and not include_private) or name.startswith("__"):
             continue
         total += 1
+        if cov is not None and not cov.get("error"):
+            verdict = _coverage_verdict(cov, rel, s)
+            if verdict != "no_data":
+                cov_rows.append(f"{name}:{verdict}")
         if name in words:
+            if name not in code_words and len(mention_only) < 50:
+                mention_only.append(f"{name} L{s.get('start_line')}")
             continue
         untested += 1
         by_file.setdefault(rel, []).append(f"{name} L{s.get('start_line')}")
     rows = []
+    remaining = limit
     for rel, names in sorted(by_file.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        rows.append({"file": rel, "symbols": names})
-        if sum(len(r["symbols"]) for r in rows) >= limit:
+        selected = names[:remaining]
+        rows.append({"file": rel, "symbols": selected})
+        remaining -= len(selected)
+        if not remaining:
             break
-    return {"untested": rows, "checked": total, "untested_count": untested}
+    return {"untested": rows, "checked": total, "untested_count": untested,
+            "truncated": untested > limit,
+            "lexical_mentions_only_in_comments_or_strings": mention_only,
+            "ambiguous_symbol_names": sum(1 for n, c in name_counts.items() if c > 1 and n in words),
+            **({"coverage_report": ({"error": cov["error"]} if cov.get("error") else
+                                    {"path": cov["path"], "stale_vs_source": cov["stale"], "classified": cov_rows[:100],
+                                     "note": "Measured line hits from an imported report; not run by Terser and "
+                                             "only as current as the report."})} if cov is not None else {}),
+            "evidence": {"type": "lexical_simple_name", "test_files": test_files,
+                         "classes": {"no_lexical_evidence": "name absent from test identifiers (not proof of untested)",
+                                     "lexical_reference": "name present in test code (not coverage)",
+                                     "mention_only": "name only in comments/strings"},
+                         "unavailable_test_files": unavailable,
+                         "limitations": "Names in comments, strings, or unrelated symbols count as matches. "
+                         "Aliases, indirect calls, dynamic dispatch, and unindexed tests may be missed. "
+                         "This is not execution or coverage data; absence of a match does not prove a symbol is untested."}}
 
 
 _PY_BASES_RE = re.compile(r"^\s*class\s+(\w+)\s*\(([^)]*)\)")
@@ -323,38 +460,123 @@ def _edges(ctx: Any) -> list[tuple[str, str, str]]:
     return out
 
 
-def get_class_hierarchy(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+def _class_defs(ctx: Any) -> dict[str, list[dict[str, Any]]]:
     from runtime import index_mcp
 
-    name = index_mcp._simple_name(str(args.get("symbol") or args.get("name") or ""))
+    defs: dict[str, list[dict[str, Any]]] = {}
+    for s in ctx.symbols:
+        if str(s.get("kind", "")).lower() in _CLASS_KINDS:
+            defs.setdefault(index_mcp._simple_name(str(s.get("name") or "")), []).append(s)
+    return defs
+
+
+def _ident(sym: dict[str, Any]) -> str:
+    return str(sym.get("id") or f"{sym.get('file')}::{sym.get('name')}")
+
+
+def _resolve_base(ctx: Any, child_file: str, base: str, defs: dict[str, list[dict[str, Any]]]) -> tuple[str, Any]:
+    """Resolve a base name to a definition using explicit channels, never by first match.
+
+    Returns (channel, symbol) when resolved, ("ambiguous", [symbols]) or ("unresolved", None).
+    Channels: same_file, import (candidate module stem imported by the child file), same_dir, unique_name.
+    """
+    cands = defs.get(base, [])
+    if not cands:
+        return "unresolved", None
+    if len(cands) == 1:
+        return "unique_name", cands[0]
+    same = [c for c in cands if c.get("file") == child_file]
+    if len(same) == 1:
+        return "same_file", same[0]
+    try:
+        tokens = ctx.imports().get(child_file, set())
+    except Exception:
+        tokens = set()
+    by_import = [c for c in cands if PurePosixPath(str(c.get("file"))).stem in tokens]
+    if len(by_import) == 1:
+        return "import", by_import[0]
+    here = PurePosixPath(child_file).parent
+    near = [c for c in cands if PurePosixPath(str(c.get("file"))).parent == here]
+    if len(near) == 1:
+        return "same_dir", near[0]
+    return "ambiguous", cands
+
+
+def _hierarchy_graph(ctx: Any):
+    defs = _class_defs(ctx)
+    parents: dict[str, list[tuple[str, str]]] = {}
+    children: dict[str, list[tuple[str, str]]] = {}
+    ambiguous: list[dict[str, Any]] = []
+    unresolved: list[dict[str, Any]] = []
+    nodes: dict[str, dict[str, Any]] = {_ident(s): s for ss in defs.values() for s in ss}
+    for child, base, rel in _edges(ctx):
+        kids = [c for c in defs.get(child, []) if c.get("file") == rel] or defs.get(child, [])[:1]
+        if not kids:
+            continue
+        kid = kids[0]
+        channel, target = _resolve_base(ctx, rel, base, defs)
+        if channel == "unresolved":
+            unresolved.append({"child": _ident(kid), "base": base, "file": rel})
+        elif channel == "ambiguous":
+            ambiguous.append({"child": _ident(kid), "base": base, "file": rel,
+                              "candidates": sorted(_ident(c) for c in target)[:10]})
+        else:
+            parents.setdefault(_ident(kid), []).append((_ident(target), channel))
+            children.setdefault(_ident(target), []).append((_ident(kid), channel))
+    return defs, nodes, parents, children, ambiguous, unresolved
+
+
+def get_class_hierarchy(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    """Ancestors/descendants over qualified identities (file + name), not simple names.
+
+    Homonymous queries need `symbol_id` or `file`; bases that match several definitions without a
+    deciding channel are reported under `ambiguous_edges` rather than linked.  Bases with no
+    indexed definition are `unresolved_bases` (external or generated); coverage is class headers only.
+    """
+    from runtime import index_mcp
+
+    ref = str(args.get("symbol_id") or args.get("symbol") or args.get("name") or "")
+    name = index_mcp._simple_name(ref)
     if not name:
         return {"error": "Provide `symbol` (class, interface, or trait name)."}
     depth = max(1, min(6, int(args.get("depth") or 3)))
-    edges = _edges(ctx)
-    parents: dict[str, set[str]] = {}
-    children: dict[str, set[str]] = {}
-    where: dict[str, str] = {}
-    for c, p, rel in edges:
-        parents.setdefault(c, set()).add(p)
-        children.setdefault(p, set()).add(c)
-        where.setdefault(c, rel)
-    for s in ctx.symbols:
-        where.setdefault(index_mcp._simple_name(str(s.get("name") or "")), str(s.get("file") or ""))
+    defs, nodes, parents, children, ambiguous, unresolved = _hierarchy_graph(ctx)
+    cands = [s for s in defs.get(name, []) if _ident(s) == ref] or defs.get(name, [])
+    want_file = str(args.get("file") or "").replace("\\", "/")
+    if want_file:
+        cands = [s for s in cands if s.get("file") == want_file]
+    if len(cands) > 1:
+        return {"symbol": name, "ambiguous": True, "file": "",
+                "candidates": sorted(_ident(c) for c in cands)[:20],
+                "error": f"Ambiguous class `{name}`; pass `symbol_id` or `file`."}
+    root = _ident(cands[0]) if cands else None
 
-    def walk(n: str, graph: dict[str, set[str]], d: int, seen: set[str]) -> list[dict[str, Any]]:
+    def label(node_id: str) -> tuple[str, str]:
+        sym = nodes.get(node_id)
+        return (index_mcp._simple_name(str(sym.get("name") or "")), str(sym.get("file") or "")) if sym else (node_id, "(external)")
+
+    def walk(n: str, graph: dict[str, list[tuple[str, str]]], d: int, seen: frozenset) -> list[dict[str, Any]]:
         if d > depth:
             return []
         out = []
-        for m in sorted(graph.get(n, ())):
+        for m, channel in sorted(set(graph.get(n, ()))):
             if m in seen:
                 continue
-            out.append({"name": m, "file": where.get(m, "(external)"), "children": walk(m, graph, d + 1, seen | {m})})
+            nm, fl = label(m)
+            out.append({"name": nm, "file": fl, "id": m, "resolution": channel, "source": "class_header",
+                        "children": walk(m, graph, d + 1, seen | {m})})
         return out
 
+    mine = (lambda items: [x for x in items if root and x["child"] == root])
     return {
-        "symbol": name, "file": where.get(name, ""),
-        "ancestors": walk(name, parents, 1, {name}),
-        "descendants": walk(name, children, 1, {name}),
+        "symbol": name, "file": label(root)[1] if root else "", "id": root,
+        "ancestors": walk(root, parents, 1, frozenset({root})) if root else [],
+        "descendants": walk(root, children, 1, frozenset({root})) if root else [],
+        "unresolved_bases": [{k: v for k, v in x.items() if k != "child"} for x in mine(unresolved)][:20],
+        "ambiguous_edges": mine(ambiguous)[:20],
+        "ambiguous_edges_elsewhere": len(ambiguous) - len(mine(ambiguous)),
+        "coverage": "Class-header text only (extends/implements/bases); decorators, dynamic bases, aliases and "
+                    "generated classes are not resolved. A missing relation is unknown, not absent.",
     }
 
 
@@ -370,7 +592,9 @@ def find_implementations(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             collect(n["children"], indent + 1)
 
     collect(res["descendants"], 0)
-    return {"symbol": res["symbol"], "implementations": flat}
+    return {"symbol": res["symbol"], "implementations": flat, "id": res.get("id"),
+            "ambiguous_edges": res.get("ambiguous_edges", []), "unresolved_bases": res.get("unresolved_bases", []),
+            "coverage": res["coverage"]}
 
 
 def _shingles(body: str, structural: bool, k: int = 5) -> set[int]:
@@ -1004,11 +1228,35 @@ def scip_references(ctx: Any, name: str) -> list[dict[str, Any]] | None:
 
 def winnow_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     """Multi-axis constrained symbol winnowing (text_match, fan_in, churn, fan_out, is_test)."""
+    # Predicates are deliberately restricted to indexed values. Missing values are
+    # unknown, not negative evidence, and are counted separately in the result.
+    predicates = args.get("filters", [])
+    if not isinstance(predicates, list) or len(predicates) > 20:
+        return {"error": "filters must be a list of at most 20 predicates"}
+    numeric_ops = {"eq", "neq", "gt", "gte", "lt", "lte"}
+    text_ops = {"eq", "neq", "contains", "not_contains"}
+    numeric_fields = {"complexity", "fan_in", "fan_out", "churn", "lines"}
+    allowed = {"kind": text_ops, "name": text_ops, "path": text_ops | {"prefix"},
+               "complexity": numeric_ops, "fan_in": numeric_ops, "fan_out": numeric_ops,
+               "churn": numeric_ops, "lines": numeric_ops,
+               "direct_call": {"eq"}, "decorator": {"eq", "contains"}}
+    for predicate in predicates:
+        if not isinstance(predicate, dict):
+            return {"error": "each filter must be an object with field, op and value"}
+        field, op, value = predicate.get("field"), predicate.get("op"), predicate.get("value")
+        if not isinstance(field, str) or not isinstance(op, str) or field not in allowed or op not in allowed[field]:
+            return {"error": "unsupported filter field or operator"}
+        if field in numeric_fields:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return {"error": f"{field} filter value must be numeric"}
+        elif not isinstance(value, str) or not value or len(value) > 256:
+            return {"error": "text filter value must be a nonempty string of at most 256 characters"}
     query = str(args.get("query") or "").strip().lower()
     terms = [t for t in re.split(r"\s+", query) if t]
     is_test_filter = args.get("is_test")  # True | False | None
     limit = max(1, min(100, int(args.get("limit") or 20)))
     prefix = str(args.get("path_prefix") or "").replace("\\", "/").lstrip("./")
+    max_scan = max(1, min(200000, int(args.get("max_scan") or 50000)))
 
     churn_map = _churn(ctx, int(args.get("days") or 90))
     max_churn = max(churn_map.values(), default=1) or 1
@@ -1022,8 +1270,21 @@ def winnow_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     max_fi = max(fan_in.values(), default=1) or 1
     max_fo = max(fan_out.values(), default=1) or 1
 
+    # A call edge is positive evidence, but its absence is not proof: graph
+    # extraction omits unresolved and dynamic calls. Decorator metadata is
+    # similarly optional and must not be guessed from a signature.
+    by_id = {str(sym.get("id") or ""): sym for sym in ctx.symbols}
+    calls: dict[str, list[Any]] = {}
+    for edge in edges:
+        if edge.kind == "calls":
+            calls.setdefault(edge.source, []).append(edge)
+
     scored: list[tuple[float, dict[str, Any]]] = []
-    for sym in ctx.symbols:
+    unknown = 0
+    decorator_cache: dict[str, Any] = {}
+    decorator_scan_limited = False
+    scan_truncated = len(ctx.symbols) > max_scan
+    for sym in ctx.symbols[:max_scan]:
         rel = str(sym.get("file") or "")
         if prefix and not rel.startswith(prefix):
             continue
@@ -1031,6 +1292,84 @@ def winnow_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         if is_test_filter is True and not is_t:
             continue
         if is_test_filter is False and is_t:
+            continue
+        matched = True
+        missing = False
+        filter_evidence: list[dict[str, Any]] = []
+        for predicate in predicates:
+            field, op, value = predicate["field"], predicate["op"], predicate["value"]
+            if field == "direct_call":
+                candidates = calls.get(str(sym.get("id") or ""), [])
+                matching_edges = [edge for edge in candidates if value.casefold() in {
+                    str(edge.target).casefold(),
+                    str(by_id.get(edge.target, {}).get("name") or "").casefold(),
+                    str(by_id.get(edge.target, {}).get("qualified_name") or "").casefold()}]
+                if matching_edges:
+                    filter_evidence.extend({"field": "direct_call", "target": edge.target,
+                                            "file": edge.file, "line": edge.line,
+                                            "source": edge.provenance}
+                                           for edge in sorted(matching_edges)[:10])
+                    continue
+                missing = True
+                matched = False
+                break
+            if field == "decorator":
+                decorators = sym.get("decorators")
+                complete = True
+                live = False
+                if decorators is None and rel.endswith('.py'):
+                    if rel not in decorator_cache:
+                        if len(decorator_cache) >= 32:
+                            decorator_scan_limited = True
+                            decorator_cache[rel] = None
+                        else:
+                            decorator_cache[rel] = _python_decorators(Path(ctx.root), rel)
+                    source = decorator_cache[rel]
+                    item = source.get((sym.get('start_line'), sym.get('name'))) if source is not None else None
+                    if item is not None:
+                        decorators, complete = item
+                        live = True
+                if not isinstance(decorators, (list, tuple)) or any(not isinstance(x, str) for x in decorators):
+                    missing = True
+                    matched = False
+                    break
+                folded = {x.casefold() for x in decorators}
+                if not (value.casefold() in folded if op == "eq" else any(value.casefold() in x for x in folded)):
+                    if not complete:
+                        missing = True
+                    matched = False
+                    break
+                if live:
+                    filter_evidence.append({"field": "decorator", "file": rel,
+                                            "line": sym.get("start_line"), "source": "live-python-ast"})
+                continue
+            if field == "fan_in":
+                actual = fan_in.get(str(sym.get("id") or ""), 0)  # inferred edges: a floor, not a proof
+            elif field == "fan_out":
+                actual = fan_out.get(str(sym.get("id") or ""), 0)
+            elif field == "churn":
+                actual = churn_map.get(rel) if churn_map else None  # no git history -> unknown
+            elif field == "lines":
+                lo, hi = sym.get("start_line"), sym.get("end_line")
+                actual = (int(hi) - int(lo) + 1) if isinstance(lo, int) and isinstance(hi, int) else None
+            else:
+                actual = rel if field == "path" else sym.get(field)
+            if actual is None or (field in numeric_fields and (isinstance(actual, bool) or not isinstance(actual, (int, float)))):
+                missing = True
+                matched = False
+                break
+            if field in numeric_fields:
+                ok = {"eq": actual == value, "neq": actual != value, "gt": actual > value, "gte": actual >= value,
+                      "lt": actual < value, "lte": actual <= value}[op]
+            else:
+                actual, value = str(actual).casefold(), value.casefold()
+                ok = {"eq": actual == value, "neq": actual != value, "prefix": actual.startswith(value),
+                      "contains": value in actual, "not_contains": value not in actual}[op]
+            if not ok:
+                matched = False
+                break
+        if not matched:
+            unknown += int(missing)
             continue
         hay = f"{sym.get('name', '')} {sym.get('qualified_name', '')} {sym.get('signature', '')} {rel}".lower()
         if terms:
@@ -1050,6 +1389,7 @@ def winnow_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             {
                 "id": sid,
                 "name": sym.get("name"),
+                "kind": sym.get("kind"),
                 "file": rel,
                 "start_line": sym.get("start_line"),
                 "end_line": sym.get("end_line"),
@@ -1058,10 +1398,15 @@ def winnow_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                 "fan_in": fan_in.get(sid, 0),
                 "fan_out": fan_out.get(sid, 0),
                 "churn": churn_map.get(rel, 0),
+                "filter_evidence": filter_evidence,
             },
         ))
     scored.sort(key=lambda x: (-x[0], str(x[1].get("file") or ""), int(x[1].get("start_line") or 0)))
-    return {"repo": ctx.slug, "symbols": [r for _, r in scored[:limit]]}
+    return {"repo": ctx.slug, "symbols": [r for _, r in scored[:limit]],
+            "matched_count": len(scored), "truncated": len(scored) > limit,
+            "unknown_filter_values": unknown, "scan_truncated": scan_truncated, "scanned_symbols": min(len(ctx.symbols), max_scan),
+            "decorator_scan_limited": decorator_scan_limited,
+            "evidence": "Filters are conjunctive over indexed fields (kind, name, path, complexity, lines, decorator) and inferred ones: direct_call, fan_in, fan_out come from inferred graph edges and are floors that may be incomplete (missing call edges are unknown, not absent); churn needs git history and is unknown without it. Decorators may come from bounded live Python syntax; live source may differ from the index. Symbols with an unavailable value never match a filter and are counted in unknown_filter_values."}
 
 
 _HANDLERS = {
@@ -1071,16 +1416,16 @@ _HANDLERS = {
     "get_symbol_diff": get_symbol_diff, "get_pr_risk_profile": get_pr_risk_profile,
     "get_layer_violations": get_layer_violations, "list_workspaces": list_workspaces,
     "import_scip": import_scip, "preview_rename": preview_rename,
-    "get_framework_routes": get_framework_routes, "winnow_symbols": winnow_symbols,
+    "get_framework_routes": get_framework_routes, "find_cross_repo_contracts": find_cross_repo_contracts, "winnow_symbols": winnow_symbols,
     **index_graph.ACTIONS,
 }
 
 
 def dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
-    ctx = _ctx(args, env)
-    if isinstance(ctx, dict):
-        return ctx
     try:
+        ctx = _ctx(args, env)
+        if isinstance(ctx, dict):
+            return ctx
         return _HANDLERS[action](ctx, args)
     except (ValueError, TypeError) as exc:
         return {"error": f"{action}: {exc}"}
@@ -1103,18 +1448,28 @@ def format_response(action: str, p: dict[str, Any]) -> str | None:
     if action == "get_symbol_history":
         return f"{p['symbol']} history:\n" + "\n".join(p["commits"] or ["(no commits found)"])
     if action == "get_untested_symbols":
-        lines = [f"{p['untested_count']} of {p['checked']} symbols are never named in a test file:"]
+        lines = [f"{p['untested_count']} of {p['checked']} symbols have no simple-name match in readable indexed test files (lexical evidence, not test coverage):"]
         for r in p["untested"]:
             lines.append(f"{r['file']}: " + ", ".join(r["symbols"]))
+        lines.append(p["evidence"]["limitations"])
+        if p["evidence"]["unavailable_test_files"]:
+            lines.append("Unavailable test files: " + ", ".join(p["evidence"]["unavailable_test_files"]))
         return "\n".join(lines)
     if action == "get_class_hierarchy":
         lines = [f"{p['symbol']} ({p['file'] or 'not indexed'})", "ancestors:"]
         lines += _tree(p["ancestors"]) or ["  (none)"]
         lines.append("descendants:")
         lines += _tree(p["descendants"]) or ["  (none)"]
+        for u in p.get("unresolved_bases") or []:
+            lines.append(f"unresolved base: {u['base']} ({u['file']})")
+        for a in p.get("ambiguous_edges") or []:
+            lines.append(f"ambiguous base: {a['base']} -> {', '.join(a['candidates'])}")
+        if p.get("candidates"):
+            lines.append("candidates: " + ", ".join(p["candidates"]))
         return "\n".join(lines)
     if action == "find_implementations":
-        return f"Implementations of {p['symbol']} ({len(p['implementations'])}):\n" + "\n".join(p["implementations"] or ["(none)"])
+        extra = [f"ambiguous base: {a['base']} -> {', '.join(a['candidates'])}" for a in p.get("ambiguous_edges") or []]
+        return f"Implementations of {p['symbol']} ({len(p['implementations'])}):\n" + "\n".join((p["implementations"] or ["(none)"]) + extra)
     if action == "find_similar_symbols":
         rows = [f"{r['similarity']:.2f}  {r['a']}\n      {r['b']}" for r in p["pairs"]]
         return f"Similar symbols (Jaccard >= {p['threshold']}, {p['compared']} compared):\n" + "\n".join(rows or ["(none)"])

@@ -116,6 +116,7 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
     lifetime, groups = hud_cache.savings()
     l_events, l_saved, l_cats = hud_cache.savings_totals(lifetime, groups)
     out: dict[str, Any] = {
+        "schema_version": 1,
         "version": __version__,
         "generated_at": time.time(),
         "host": effective_host,
@@ -126,6 +127,7 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             "output_per_mtok": price["price_output_per_mtok"],
             "cache_write_mult": price["cache_write_mult"],
             "cache_read_mult": price["cache_read_mult"],
+            "basis": "configured reference rate",
         },
         "lifetime": {
             "saved_tok": l_saved,
@@ -177,6 +179,12 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             if live:
                 window = live.get("max_context_tokens") or window
             fill = live["context_fill"] if live else autopilot.context_fill(transcript, effective_host)
+            raw_window = window
+            try:
+                from runtime import hud_window
+                win = hud_window.resolve(raw_window if isinstance(raw_window, int) else None, cwd=cwd) if effective_host == "claude" else None
+            except Exception:
+                win = None
             # The savings ledger does not carry per-event model usage. Use the
             # latest matching request as the reference rate for avoided input.
             latest = max((r for r in st.request_usage if r[0] == st.model),
@@ -189,7 +197,8 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
                 out["price"].update(input_per_mtok=session_price["price_input_per_mtok"],
                                     output_per_mtok=session_price["price_output_per_mtok"],
                                     cache_read_mult=session_price["cache_read_mult"],
-                                    cache_write_mult=session_price["cache_write_mult"])
+                                    cache_write_mult=session_price["cache_write_mult"],
+                                    basis="configured rate" if cfg.get("price_input_per_mtok") is not None else "model catalog estimate")
             cost = analytics.hud_session_cost(st, cfg, session_price)
             sess.update(
                 session_id=st.session_id or session_id,
@@ -201,8 +210,15 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
                 cache_write_tok=st.cache_write,
                 cost_usd=cost,
                 cost_basis="standard API estimate" if cost is not None else None,
+                cost_evidence=analytics.billed_cost_breakdown(st, session_price)["evidence"]
+                if cost is not None and session_price is not None else {"usage_source": "unavailable"},
+                cost_partial=True if cost is None else None,
                 ctx_fill=round(fill, 4) if fill is not None else None,
                 ctx_window=window,
+                ctx_effective_window=win["window"] if win else (window if effective_host != "claude" else None),
+                ctx_window_source=win["source"] if win else ("model window" if window and effective_host != "claude" else "unknown"),
+                ctx_effective_fill=hud_window.effective_fill(fill, raw_window if isinstance(raw_window, int) else None, win)
+                if win else (round(fill, 4) if fill is not None and effective_host != "claude" else None),
                 peak_ctx=st.peak_context,
                 tool_calls=st.total_calls,
                 tool_errors=st.tool_errors,
@@ -219,14 +235,19 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             prompt = st.input_tokens + st.cache_read + st.cache_write
             sess["cache_hit"] = round(st.cache_read / prompt, 4) if prompt else None
             liveness = analytics.provider_cache_liveness(st)
-            sess["cache_warm"] = bool(liveness["warm"])
-            sess["cache_warmth_remaining_s"] = int(liveness["remaining_s"])
-            sess["cache_ttl_s"] = int(liveness["ttl_s"])
+            # This is a TTL-based estimate, not a provider-reported expiry.
+            # Without a recent observed cache operation, expiry is unknown.
+            observed = (st.cache_read > 0 or st.cache_write > 0) and 0 < liveness["last_activity_ts"] <= time.time()
+            sess["cache_warm"] = bool(liveness["warm"]) if observed else None
+            sess["cache_warmth_remaining_s"] = int(liveness["remaining_s"]) if observed else None
+            sess["cache_ttl_s"] = int(liveness["ttl_s"]) if observed else None
+            sess["cache_expiry_basis"] = "estimated TTL" if observed else None
             sess["cache_misses"] = analytics.attribute_cache_misses(st)
-            if fill is not None and fill >= 0.85:
+            effective_fill = sess["ctx_effective_fill"]
+            if effective_fill is not None and effective_fill >= 0.85:
                 sess["urgent_action"] = "Context >=85% full: run /compact or start a fresh thread soon."
-            elif liveness["warm"] and 0 < liveness["remaining_s"] <= 25 and (sess.get("cache_hit") or 0) >= 0.30:
-                sess["urgent_action"] = f"Prompt cache expires in {liveness['remaining_s']}s: keep active or avoid long idle gaps."
+            elif observed and liveness["warm"] and 0 < liveness["remaining_s"] <= 25 and (sess.get("cache_hit") or 0) >= 0.30:
+                sess["urgent_action"] = f"Estimated prompt cache TTL may expire in {liveness['remaining_s']}s."
             elif st.tool_errors >= 3:
                 sess["urgent_action"] = f"{st.tool_errors} tool errors recorded: inspect the root failure before retrying."
             elif st.quick_reruns >= 2:
@@ -237,16 +258,21 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
             sess["error"] = f"transcript: {exc.__class__.__name__}"
     if session_id:
         s_events, s_saved, s_cats = hud_cache.savings_totals(lifetime, groups, session_id)
-        eff_price = session_price or price
-        s_usd = s_saved * eff_price["price_input_per_mtok"] / 1_000_000
+        eff_price = session_price
+        s_usd = s_saved * eff_price["price_input_per_mtok"] / 1_000_000 if eff_price is not None else None
         resend_turns = max(0, min(max(0, int(sess.get("turns") or 1) - 1), analytics.DEFAULT_REREAD_TURNS))
-        s_usd_eff = analytics.saved_cost(s_saved, eff_price, resend_turns=resend_turns)
+        s_usd_eff = analytics.saved_cost(s_saved, eff_price, resend_turns=resend_turns) if eff_price is not None else None
         sess.update(
             session_id=session_id,
             started_at=started,
             saved_tok=s_saved,
             saved_usd=s_usd,
             saved_usd_effective=s_usd_eff,
+            # Savings dollars are modeled from the input rate times saved
+            # tokens; they are never a provider-reported credit, and an
+            # unknown price yields "unpriced", not zero.
+            saved_usd_basis="modeled: saved_tokens x input_rate",
+            saved_usd_quality="estimated" if s_usd is not None else "unpriced",
             events=s_events,
             by_cat=_cats(s_cats),
         )
@@ -358,6 +384,15 @@ def status_text(data: dict[str, Any]) -> str:
 
 
 def main(argv: list[str]) -> int:
+    if "--selftest" in argv:
+        from runtime import hud_diag
+        return hud_diag.run_selftest()
+    if "--log-action" in argv:
+        from runtime import hud_diag
+        k = argv.index("--log-action")
+        detail = argv[argv.index("--detail") + 1] if "--detail" in argv[:-1] else ""
+        hud_diag.log_action(argv[k + 1] if k + 1 < len(argv) else "unknown", "--failed" not in argv, detail)
+        return 0
     transcript = session_id = cwd = host = ""
     interval = 5
     i = 0

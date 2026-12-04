@@ -81,7 +81,8 @@ def _serve(text: str, *, label: str, intent: str, limit: int, env: dict[str, str
         aid = context_sandbox.store_output(text, command=label, env=env)
         matched = context_sandbox.query_output(aid, intent, limit=limit, env=env, require_hit=True) if aid else None
         if matched and len(matched) < len(text):
-            return matched, aid, True
+            hint = context_sandbox.retrieval_hint(aid, "raw", env=env)
+            return matched + f"\n[Full archived output (credentials redacted): {hint}]", aid, True
     served, stats = output_compressor.compress_output(
         text, command=label, max_chars=_SERVE_MAX_CHARS, host="code-mode", env=env,
     )
@@ -253,6 +254,14 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
     if not root.is_dir():
         return {"error": f"Working directory not found: {root}"}
     apply = args.get("apply") is True
+    isolation = str(args.get("isolation") or "trusted-local").strip().lower()
+    if isolation not in ("trusted-local", "isolated"):
+        return {"error": "isolation must be `trusted-local` (default, not a sandbox) or `isolated`."}
+    if isolation == "isolated" and apply:
+        return {"error": "isolation=isolated runs are dry runs; apply=true needs trusted-local."}
+    isolation_info: dict[str, Any] = {
+        "mode": "trusted-local", "label": "trusted-local (plain subprocess; NOT sandboxed)",
+    }
     timeout = max(1, min(120, int(args.get("timeout") or 30)))
     intent = str(args.get("intent") or "").strip()
     limit = max(1, min(15, int(args.get("limit") or 6)))
@@ -272,10 +281,32 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
             argv = [*interp, str(script)]
         child_env.update({"PYTHONIOENCODING": "utf-8", "TERSER_CODE_MODE_ROOT": str(root)})
         try:
-            proc = subprocess.run(
-                argv, cwd=str(root), stdin=subprocess.DEVNULL, capture_output=True, text=False,
-                timeout=timeout, env=child_env, **no_window_kwargs(),
-            )
+            if isolation == "isolated":
+                from runtime import code_sandbox
+
+                try:
+                    sbx = code_sandbox.run(
+                        argv, cwd=str(root), env=child_env,
+                        limits=code_sandbox.SandboxLimits(wall_seconds=timeout, cpu_seconds=timeout),
+                        mode="isolated", allow_env=("PYTHONIOENCODING", "TERSER_CODE_MODE_ROOT"),
+                    )
+                except code_sandbox.SandboxUnavailable as exc:
+                    return {"error": f"Isolated execution unavailable (failing closed): {exc}"}
+                isolation_info = {"mode": "isolated", "label": sbx.label(), "enforcement": sbx.enforcement,
+                                  "fully_confined": sbx.fully_confined}
+                if sbx.killed_reason == "timeout":
+                    return {"error": f"Script timed out after {timeout}s.", "isolation": isolation_info,
+                            "stdout": decode_windows_output(sbx.stdout)[-4000:],
+                            "stderr": decode_windows_output(sbx.stderr)[-4000:]}
+                proc = subprocess.CompletedProcess(argv, sbx.returncode if sbx.returncode is not None else -1,
+                                                   sbx.stdout, sbx.stderr)
+                if sbx.killed_reason:
+                    isolation_info["killed_reason"] = sbx.killed_reason
+            else:
+                proc = subprocess.run(
+                    argv, cwd=str(root), stdin=subprocess.DEVNULL, capture_output=True, text=False,
+                    timeout=timeout, env=child_env, **no_window_kwargs(),
+                )
         except subprocess.TimeoutExpired as exc:
             record_failure(host, sid, "run_script", "timeout", env=env)
             out = decode_windows_output(exc.stdout) if isinstance(exc.stdout, bytes) else (exc.stdout or "")
@@ -294,7 +325,8 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
     read_bytes = int(m_read.group(1)) if m_read else 0
     stdout = _READ_RE.sub("", stdout).rstrip() + ("\n" if stdout.strip() else "")
     label = f"code_mode:{language}"
-    result: dict[str, Any] = {"returncode": proc.returncode, "language": language, "root": str(root)}
+    result: dict[str, Any] = {"returncode": proc.returncode, "language": language, "root": str(root),
+                              "isolation": isolation_info}
     if edited:
         _refresh_edited(edited, env)
         result["edited"] = edited
@@ -306,8 +338,10 @@ def run_script(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
         both = stdout + ("\n--- stderr ---\n" + stderr if stderr else "")
         if len(both) > _FAIL_MAX_CHARS:
             aid = context_sandbox.store_output(both, command=label, env=env)
-            result["archive_id"] = aid
-            both = both[:_FAIL_MAX_CHARS // 2] + "\n... [middle omitted] ...\n" + both[-_FAIL_MAX_CHARS // 2:]
+            if aid:
+                result["archive_id"] = aid
+                hint = context_sandbox.retrieval_hint(aid, "raw", env=env)
+                both = both[:_FAIL_MAX_CHARS // 2] + f"\n... [middle omitted; archived output (credentials redacted): {hint}] ...\n" + both[-_FAIL_MAX_CHARS // 2:]
         result["output"] = both
         return result
     served, aid, filtered = _serve(stdout, label=label, intent=intent, limit=limit, env=env)
@@ -451,8 +485,8 @@ def code_edit(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dic
     buf = io.StringIO()
     try:
         edited = t._finish(buf)
-    except t.CodeModeError as exc:
-        return {"error": f"{exc}. Nothing was written."}
+    except (t.CodeModeError, OSError) as exc:
+        return {"error": str(exc)}
     text = _READ_RE.sub("", buf.getvalue()).strip()
     if edited:
         _refresh_edited(edited, env)
@@ -466,6 +500,19 @@ def code_edit(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dic
     elif profiles:
         result["code_edit"] += "\n\nVerification runs with apply=true."
     return result
+
+
+def code_edit_recover(args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Resolve interrupted multi-file edit batches left by dead processes (see edit_journal)."""
+    if not _enabled(env):
+        return {"error": "Code Mode is off."}
+    from runtime import edit_journal
+    from runtime.config import state_home
+
+    reports = edit_journal.recover(state_home(env) / "edit-journal", include_live=args.get("include_live") is True)
+    lines = [f"{r['txid']}: {r['state']} rolled_back={r.get('rolled_back', [])} unresolved={r.get('unresolved', [])}"
+             + (f" ({r['skipped']})" if r.get("skipped") else "") for r in reports]
+    return {"code_edit_recover": "\n".join(lines) or "No interrupted edit batches.", "reports": reports}
 
 
 def _walk(node: Any, parts: list[str]) -> Iterator[tuple[str, Any]]:
@@ -696,10 +743,21 @@ def slice_file(args: dict[str, Any], *, env: dict[str, str] | None = None) -> di
 
 
 def dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any] | None:
+    from runtime import index_mcp
+
+    try:
+        return _dispatch(action, args, env=env)
+    except index_mcp.AmbiguousRepositoryError as exc:
+        return {"error": str(exc)}
+
+
+def _dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any] | None:
     if action == "run_script":
         return run_script(args, env=env)
     if action == "code_search":
         return code_search(args, env=env)
+    if action == "code_edit_recover":
+        return code_edit_recover(args, env=env)
     if action == "code_edit":
         return code_edit(args, env=env)
     if action == "code_query":
@@ -739,7 +797,7 @@ def format_response(action: str, payload: dict[str, Any]) -> str | None:
         if payload.get("stderr"):
             parts.append("--- stderr ---\n" + str(payload["stderr"]).rstrip())
         return "\n".join(p for p in parts if p)
-    for key in ("code_search", "code_edit", "code_query", "slice_file", "code_search_batch", "code_outline", "run_checks"):
+    for key in ("code_search", "code_edit", "code_edit_recover", "code_query", "slice_file", "code_search_batch", "code_outline", "run_checks"):
         if action == key and key in payload:
             return str(payload[key])
     return None

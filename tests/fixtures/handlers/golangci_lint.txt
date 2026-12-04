@@ -1,0 +1,32 @@
+internal/svc/handler0.go:20:2: Error return value of `f.Close` is not checked (errcheck)
+	defer f.Close()
+	      ^
+internal/svc/handler1.go:21:2: Error return value of `f.Close` is not checked (errcheck)
+	defer f.Close()
+	      ^
+internal/svc/handler2.go:22:2: Error return value of `f.Close` is not checked (errcheck)
+	defer f.Close()
+	      ^
+internal/svc/handler3.go:23:2: Error return value of `f.Close` is not checked (errcheck)
+	defer f.Close()
+	      ^
+internal/svc/handler4.go:24:2: Error return value of `f.Close` is not checked (errcheck)
+	defer f.Close()
+	      ^
+internal/svc/handler5.go:25:2: Error return value of `f.Close` is not checked (errcheck)
+	defer f.Close()
+	      ^
+internal/svc/handler6.go:26:2: Error return value of `f.Close` is not checked (errcheck)
+	defer f.Close()
+	      ^
+internal/svc/handler7.go:27:2: Error return value of `f.Close` is not checked (errcheck)
+	defer f.Close()
+	      ^
+internal/svc/handler8.go:28:2: Error return value of `f.Close` is not checked (errcheck)
+	defer f.Close()
+	      ^
+internal/svc/handler9.go:29:2: Error return value of `f.Close` is not checked (errcheck)
+	defer f.Close()
+	      ^
+internal/svc/x.go:5:1: S1000: should use a simple channel send/receive instead of select with a single case (gosimple)
+	select {

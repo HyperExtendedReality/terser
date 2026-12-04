@@ -31,12 +31,23 @@ async function setup(
   on: any,
   argvs: string[][] = [],
   result: { exitCode: number; stdout: string; stderr: string } = { exitCode: 0, stdout: JSON.stringify(FEED), stderr: '' },
+  saves: unknown[] = [],
+  commands: string[] = [],
+  discover = false,
 ) {
   on('clock.every', () => ({ value: null }))
   on('ui.toast', () => ({ value: null }))
   on('command.register', () => ({ value: { command: 'terser-hud' } }))
+  on('store.get', () => ({ value: undefined }))
+  on('store.set', (_: unknown, e: unknown) => { saves.push(e); return { value: null } })
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('env.get', () => ({ value: undefined }))
+  on('env.get', (_: unknown, e: { name: string }) => ({ value: e.name === 'TERSER_ROOT' && !discover ? 'C:/terser' : e.name === 'HOME' ? 'C:/home' : undefined }))
+  on('fs.read', () => ({ value: JSON.stringify({ plugins: { 'terser@test': [
+    { installPath: 'C:/old', lastUpdated: '2025-01-01' },
+    { installPath: 'C:/missing', lastUpdated: '2026-01-01' },
+  ] } }) }))
+  on('fs.stat', (_: unknown, e: { path: string }) => ({ value: e.path?.includes('C:/old/') ? { kind: 'file', size: 10, mtimeMs: 1 } : null }))
+  on('session.usage', () => ({ value: { rateLimits: [{ kind: 'five_hour', percentUsed: 92, resetsAt: null }] } }))
   on('session.info', () => ({ value: { transcriptPath: 'C:/t/abc.jsonl' } }))
   on('session.cwd', () => ({ value: 'C:/repo' }))
   on('process.run', (_: unknown, e: { argv: readonly string[] }) => {
@@ -44,7 +55,7 @@ async function setup(
     return { value: { isStdoutTruncated: false, isStderrTruncated: false, ...result } }
   })
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
-  on('command.run', () => ({ text: '' }))
+  on('command.run', (_: unknown, e: { command: string }) => { commands.push(e.command); return { text: '' } })
   await $.session.start({ cwd: 'C:/repo', surface: 'desktop', isInteractive: true })
   await $.command.run({ command: 'terser-hud' })
 }
@@ -126,5 +137,64 @@ test('a Python failure names the file and line', async ($, on) => {
   })
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await pane.find({ type: 'Text', text: /cli\.py:235/ })).toBeDefined()
+  await pane.unmount()
+})
+
+
+test('host limits are visible and slim mode reduces the band', async ($, on) => {
+  await setup($, on)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await band.find({ type: 'Text', text: /5-hour limit 92% used/ })).toBeDefined()
+  await band.press({ key: 'size' })
+  expect(await band.find({ key: 'size', label: 'Expand' })).toBeDefined()
+  await band.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await pane.find({ type: 'Text', text: /92% used/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /Unavailable/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('rejects malformed feed instead of showing a live snapshot', async ($, on) => {
+  await setup($, on, [], { exitCode: 0, stdout: '[]', stderr: '' })
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await pane.find({ type: 'Text', text: /bad feed output/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('shows the reason reported by an error-only feed', async ($, on) => {
+  await setup($, on, [], { exitCode: 0, stdout: JSON.stringify({ error: 'ValueError: snapshot failed' }), stderr: '' })
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await pane.find({ type: 'Text', text: /ValueError: snapshot failed/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('rejects malformed nested metrics and future schema versions', async ($, on) => {
+  await setup($, on, [], { exitCode: 0, stdout: JSON.stringify({ ...FEED, schema_version: 2 }), stderr: '' })
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await pane.find({ type: 'Text', text: /unsupported schema version/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('rejects invalid category arrays before rendering', async ($, on) => {
+  await setup($, on, [], { exitCode: 0, stdout: JSON.stringify({ ...FEED, session: { ...FEED.session, by_cat: [null] } }), stderr: '' })
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await pane.find({ type: 'Text', text: /bad feed output/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('size selection is persisted and dashboard and compact actions are available', async ($, on) => {
+  const argvs: string[][] = []
+  const saves: unknown[] = []
+  const commands: string[] = []
+  await setup($, on, argvs, undefined, saves, commands)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'size' })
+  expect(saves.length).toBe(1)
+  await band.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'dashboard' })
+  await pane.press({ key: 'compact' })
+  expect(argvs.some(argv => argv.includes('dashboard'))).toBe(true)
+  expect(commands).toContain('compact')
   await pane.unmount()
 })

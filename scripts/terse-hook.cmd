@@ -17,11 +17,11 @@ if exist "%FAST_BIN%" (
   if defined TERSER_PYTHON (
     if exist "%TERSER_PYTHON%" (
       "%FAST_BIN%" --python "%TERSER_PYTHON%" --script "%HOOK_PY%" %*
-      exit /b 0
+      call exit /b %%errorlevel%%
     )
   )
   "%FAST_BIN%" --script "%HOOK_PY%" %*
-  exit /b 0
+  call exit /b %%errorlevel%%
 )
 
 set "PY_BIN="
@@ -41,13 +41,13 @@ if not defined PY_BIN (
 
 if defined PY_BIN (
   "%PY_BIN%" -E -s -X utf8 "%HOOK_PY%" %*
-  exit /b 0
+  call exit /b %%errorlevel%%
 )
 
 where py.exe >nul 2>&1
 if not errorlevel 1 (
   py -3 -E -s -X utf8 "%HOOK_PY%" %*
-  exit /b 0
+  call exit /b %%errorlevel%%
 )
 
 exit /b 0

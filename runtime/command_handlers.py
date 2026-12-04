@@ -494,7 +494,12 @@ def _pick(argv: list[str]) -> tuple[str, Callable[[str], str]] | None:
         exe in ("python", "python3", "py") and len(rest) >= 2 and rest[0] == "-m" and rest[1] in ("mypy", "ruff", "pyright")
     ):
         return "linter", _linter_diag
-    return None
+    try:
+        from runtime import filter_handlers
+
+        return filter_handlers.pick(argv)
+    except Exception:
+        return None
 
 
 HANDLERS.update({
@@ -505,6 +510,12 @@ HANDLERS.update({
     "xcodebuild": _xcodebuild, "xcodebuild-test": _xcodebuild, "logcat": _logcat,
     "linter": _linter_diag,
 })
+try:  # extra handlers (kubectl, helm, gh, make, golangci-lint, curl -i, psql, aws)
+    from runtime import filter_handlers as _extra_handlers
+
+    HANDLERS.update(_extra_handlers.HANDLERS)
+except Exception:  # pragma: no cover - fail open
+    pass
 
 
 def compress(command: str, text: str, returncode: int = 0, stderr: str = "") -> str:

@@ -473,6 +473,9 @@ def _record_form_repair_gate(
             "home": str(e.get("HOME") or ""),
             "has": bool(candidates),
         }
+        if candidates:
+            # Lets the native hook apply the exact same ordered (bad, good) rewrites without Python.
+            entry["repairs"] = [[bad, good] for bad, good in candidates]
         key = f"{host}|{cwd}"
         prev = gate.get(key)
         if (

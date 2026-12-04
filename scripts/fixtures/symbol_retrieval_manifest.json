@@ -1,0 +1,9 @@
+{
+  "tokenizer": {"name": "chars4-estimate", "version": "1"},
+  "response_overhead_tokens": {"grep_read": 40, "symbol_index": 60},
+  "repos": [{"id": "synthetic-demo", "url": "synthetic://demo", "revision": "synthetic", "synthetic": true}],
+  "queries": [
+    {"id": "q1", "repo": "synthetic-demo", "query": "find def parse_config", "expected_evidence": ["def parse_config"], "state": "cold"},
+    {"id": "q2", "repo": "synthetic-demo", "query": "find class Cache", "expected_evidence": ["class Cache"], "state": "warm"}
+  ]
+}

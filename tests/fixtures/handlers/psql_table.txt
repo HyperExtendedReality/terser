@@ -1,0 +1,43 @@
+  id   |   name    |        email         |     created_at     
+-------+-----------+----------------------+--------------------
+ 1000  | user000    | user000@example.com    | 2024-11-01 10:00:00  
+ 1001  | user001    | user001@example.com    | 2024-11-02 10:00:00  
+ 1002  | user002    | user002@example.com    | 2024-11-03 10:00:00  
+ 1003  | user003    | user003@example.com    | 2024-11-04 10:00:00  
+ 1004  | user004    | user004@example.com    | 2024-11-05 10:00:00  
+ 1005  | user005    | user005@example.com    | 2024-11-06 10:00:00  
+ 1006  | user006    | user006@example.com    | 2024-11-07 10:00:00  
+ 1007  | user007    | user007@example.com    | 2024-11-08 10:00:00  
+ 1008  | user008    | user008@example.com    | 2024-11-09 10:00:00  
+ 1009  | user009    | user009@example.com    | 2024-11-10 10:00:00  
+ 1010  | user010    | user010@example.com    | 2024-11-11 10:00:00  
+ 1011  | user011    | user011@example.com    | 2024-11-12 10:00:00  
+ 1012  | user012    | user012@example.com    | 2024-11-13 10:00:00  
+ 1013  | user013    | user013@example.com    | 2024-11-14 10:00:00  
+ 1014  | user014    | user014@example.com    | 2024-11-15 10:00:00  
+ 1015  | user015    | user015@example.com    | 2024-11-16 10:00:00  
+ 1016  | user016    | user016@example.com    | 2024-11-17 10:00:00  
+ 1017  | user017    | user017@example.com    | 2024-11-18 10:00:00  
+ 1018  | user018    | user018@example.com    | 2024-11-19 10:00:00  
+ 1019  | user019    | user019@example.com    | 2024-11-20 10:00:00  
+ 1020  | user020    | user020@example.com    | 2024-11-21 10:00:00  
+ 1021  | user021    | user021@example.com    | 2024-11-22 10:00:00  
+ 1022  | user022    | user022@example.com    | 2024-11-23 10:00:00  
+ 1023  | user023    | user023@example.com    | 2024-11-24 10:00:00  
+ 1024  | user024    | user024@example.com    | 2024-11-25 10:00:00  
+ 1025  | user025    | user025@example.com    | 2024-11-26 10:00:00  
+ 1026  | user026    | user026@example.com    | 2024-11-27 10:00:00  
+ 1027  | user027    | user027@example.com    | 2024-11-28 10:00:00  
+ 1028  | user028    | user028@example.com    | 2024-11-01 10:00:00  
+ 1029  | user029    | user029@example.com    | 2024-11-02 10:00:00  
+ 1030  | user030    | user030@example.com    | 2024-11-03 10:00:00  
+ 1031  | user031    | user031@example.com    | 2024-11-04 10:00:00  
+ 1032  | user032    | user032@example.com    | 2024-11-05 10:00:00  
+ 1033  | user033    | user033@example.com    | 2024-11-06 10:00:00  
+ 1034  | user034    | user034@example.com    | 2024-11-07 10:00:00  
+ 1035  | user035    | user035@example.com    | 2024-11-08 10:00:00  
+ 1036  | user036    | user036@example.com    | 2024-11-09 10:00:00  
+ 1037  | user037    | user037@example.com    | 2024-11-10 10:00:00  
+ 1038  | user038    | user038@example.com    | 2024-11-11 10:00:00  
+ 1039  | user039    | user039@example.com    | 2024-11-12 10:00:00  
+(40 rows)

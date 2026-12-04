@@ -1,4 +1,7 @@
 {
+  "modules": [
+    "../mods/terser-hud/hooks/register.tsx"
+  ],
   "description": "Terser: unified single-process hooks for 4-tier read funnel, index-backed Grep, FormRepair, lossless output compression, auto-reindex, micro-skills, tool pruning, continuity, and loop guard.",
   "hooks": {
     "SessionStart": [

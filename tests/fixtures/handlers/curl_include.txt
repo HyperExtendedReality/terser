@@ -1,0 +1,17 @@
+HTTP/2 200 
+date: Tue, 03 Dec 2024 09:00:00 GMT
+content-type: application/json; charset=utf-8
+content-length: 27
+server: nginx/1.25.3
+strict-transport-security: max-age=63072000; includeSubDomains
+x-request-id: 8f1c2d3e4a5b
+x-frame-options: DENY
+x-content-type-options: nosniff
+referrer-policy: no-referrer
+cache-control: no-store
+via: 1.1 varnish
+x-cache: MISS
+set-cookie: session=abcdef123456; Path=/; HttpOnly
+alt-svc: h3=":443"; ma=86400
+
+{"status":"ok","count":3}

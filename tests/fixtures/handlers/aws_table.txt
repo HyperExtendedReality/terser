@@ -1,0 +1,31 @@
+-------------------------------------------------------------------
+|                        DescribeInstances                         |
++----------------+---------------+-------------+-----------------+
+|  InstanceId    |  State        |  Type       |  AZ             |
++----------------+---------------+-------------+-----------------+
+|  i-0abc00000  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00001  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00002  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00003  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00004  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00005  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00006  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00007  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00008  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00009  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00010  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00011  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00012  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00013  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00014  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00015  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00016  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00017  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00018  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00019  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00020  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00021  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00022  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00023  |  running      |  t3.medium  |  us-east-1a     |
+|  i-0abc00024  |  running      |  t3.medium  |  us-east-1a     |
++----------------+---------------+-------------+-----------------+

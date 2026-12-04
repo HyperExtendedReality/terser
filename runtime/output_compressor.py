@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import time
@@ -234,6 +235,42 @@ def collapse_duplicate_lines(text: str, min_run: int = 3) -> str:
     return "\n".join(out)
 
 
+_LOG_VOLATILE_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b"
+    r"|\b0x[0-9a-fA-F]{6,}\b|\b\d{8,}\b"
+    r"|(?<!\w)(?:[A-Za-z]:[\\/]|/)(?:[^\s:]+[\\/])*[^\s:]+"
+)
+
+
+def collapse_nonadjacent_log_lines(text: str, min_bytes: int = 8192) -> str:
+    """Return a lossy log view, retaining the first line and last source line number.
+
+    This is intentionally opt-in at the caller: normalized identifiers may carry
+    meaning. Error and other signal lines are never merged.
+    """
+    if len(text.encode("utf-8", errors="replace")) < min_bytes:
+        return text
+    lines = text.splitlines()
+    groups: dict[str, list[int]] = {}
+    for index, line in enumerate(lines):
+        if not line.strip() or _is_signal_for_collapse(line):
+            continue
+        key = _LOG_VOLATILE_RE.sub("<value>", _TS_NORM_RE.sub("<time>", line.strip()))
+        groups.setdefault(key, []).append(index)
+    duplicates = {i: positions for positions in groups.values() if len(positions) >= 3 for i in positions}
+    if not duplicates:
+        return text
+    out = []
+    for index, line in enumerate(lines):
+        positions = duplicates.get(index)
+        if positions is None:
+            out.append(line)
+        elif index == positions[0]:
+            out.append(f"{line} [x{len(positions)}, last seen line {positions[-1] + 1}]")
+    result = "\n".join(out)
+    return result if len(result) < len(text) else text
+
+
 def fold_uniform_json(text: str) -> str | None:
     """Fold a large JSON array of uniform flat objects into lossless columnar JSON."""
     stripped = text.strip()
@@ -246,6 +283,9 @@ def fold_uniform_json(text: str) -> str | None:
     if not isinstance(data, list) or len(data) < 5:
         return None
     if not all(isinstance(item, dict) for item in data):
+        return None
+    # Missing keys and explicit nulls are distinct JSON values.
+    if any(item.keys() != data[0].keys() for item in data[1:]):
         return None
     # Collect union of keys in insertion order; only fold if keys are reasonably uniform
     keys: list[str] = []
@@ -267,6 +307,9 @@ def fold_uniform_json(text: str) -> str | None:
 
 def _archive_full_output(raw_text: str, command: str = "", env: dict[str, str] | None = None) -> str | None:
     """Index full raw output into SQLite FTS5 sandbox (fallback: flat archive file)."""
+    from runtime.redaction import blocks_sensitive_persistence
+    if blocks_sensitive_persistence({"output": raw_text, "command": command}, env=env):
+        return None
     try:
         from runtime import context_sandbox
 
@@ -290,16 +333,41 @@ def _archive_full_output(raw_text: str, command: str = "", env: dict[str, str] |
         from runtime.config import _mkstemp
 
         safe = context_sandbox.redact_text(raw_text, is_command=False).encode("utf-8", errors="replace")
-        aid = hashlib.sha256(safe).hexdigest()[:12]
+        # The flat fallback uses a separate, longer ID from SQLite's 12-byte
+        # hexadecimal prefix, so a collision in the primary store cannot
+        # silently alias its recovery result.
+        aid = hashlib.sha256(safe).hexdigest()[:32]
+        dbp = context_sandbox._db_path(env)
+        if dbp.is_file():
+            from contextlib import closing
+
+            # If the database cannot be checked, fail closed; returning an ID
+            # that resolves to a different DB record would lose the output.
+            with closing(sqlite3.connect(dbp.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+                row = conn.execute("SELECT content FROM blobs WHERE id = ?", (aid,)).fetchone()
+                if row is not None and row[0].encode("utf-8", errors="replace") != safe:
+                    return None
+        raw = context_sandbox._raw_archives_dir(env) / f"{aid}.txt"
+        if raw.exists() and raw.read_bytes() != safe:
+            return None
         fd, temporary = _mkstemp(prefix=".archive.", suffix=".tmp", dir=str(adir))
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(safe)
-            os.replace(temporary, adir / f"{aid}.txt")
+            destination = adir / f"{aid}.txt"
+            try:
+                if os.name == "nt":
+                    # Windows rename refuses to replace an existing target.
+                    os.rename(temporary, destination)
+                else:
+                    os.link(temporary, destination)
+            except FileExistsError:
+                if destination.read_bytes() != safe:
+                    return None
         finally:
             Path(temporary).unlink(missing_ok=True)
         return aid
-    except OSError:
+    except (OSError, sqlite3.Error):
         return None
 
 
@@ -1079,6 +1147,22 @@ def prune_json_lossy(text: str) -> str | None:
     return pruned if len(pruned) < int(len(stripped) * 0.9) else None
 
 
+def _opt_setting(config_key: str, env_key: str, env: dict[str, str] | None, default: str = "off") -> str:
+    """Opt-in string setting: env var first, then config.json; ``default`` (off) when unset."""
+    e = env if env is not None else os.environ
+    raw = str(e.get(env_key) or "").strip().lower()
+    if not raw:
+        try:
+            from runtime.config import load_config
+
+            raw = str(load_config(e).get(config_key, default) or default).strip().lower()
+        except Exception:
+            raw = default
+    if raw in ("1", "true", "yes", "on"):
+        return "on"
+    return "off" if raw in ("0", "false", "no", "off", "") else raw
+
+
 def is_scoped_read(command: str) -> bool:
     """True when the command already selects a line range; those lines are not elided below 40 KB."""
     return bool(command) and bool(_SCOPED_READ_RE.search(command))
@@ -1110,6 +1194,10 @@ def compress_output(
         return "", {"raw_chars": 0, "served_chars": 0, "archive_id": None}
 
     raw_len = len(text)
+    from runtime.redaction import blocks_sensitive_persistence
+    if blocks_sensitive_persistence({"output": text, "command": command, "stderr": stderr}, env=env):
+        return text, {"raw_chars": raw_len, "served_chars": raw_len, "archive_id": None,
+                      "sensitive_persistence_guard": True}
     user_filters = None
     if command:
         try:
@@ -1119,6 +1207,17 @@ def compress_output(
         if user_filters is not None and user_filters.is_excluded(command, workspace, env):
             return text, {"raw_chars": raw_len, "served_chars": raw_len, "archive_id": None, "excluded": True}
     cur = strip_ansi_and_progress(text) if enhanced else text
+
+    # Normalization can merge distinct values, so keep it optional and recoverable.
+    log_aid: str | None = None
+    settings = os.environ if env is None else env
+    if (enhanced and not lossless_only and returncode == 0
+            and settings.get("TERSER_LOG_DEDUP", "").lower() in ("1", "true", "yes", "on")):
+        deduped = collapse_nonadjacent_log_lines(cur)
+        if deduped != cur:
+            log_aid = _archive_full_output(text, command=command, env=env)
+            if log_aid:
+                cur = deduped + f"\n[terser: lossy log deduplication; original: {_retrieval_hint(log_aid)}]"
 
     # Stage 1b: opt-in lossy JSON pruning (`json_lossy=true`); the raw payload is archived first.
     lossy_aid: str | None = None
@@ -1131,8 +1230,28 @@ def compress_output(
                 hint = f"\n[terser: lossy JSON view (nulls, empties, trace ids, long strings cut); original: {_retrieval_hint(lossy_aid)}]"
                 cur = pruned + hint
 
+    # Stage 1c: opt-in JSON structure view / bookkeeping projection (`json_view=structure|project`, lossy, archived)
+    if enhanced and not lossless_only and lossy_aid is None:
+        view_mode = _opt_setting("json_view", "TERSER_JSON_VIEW", env)
+        if view_mode in ("structure", "project"):
+            try:
+                from runtime import filter_transforms
+
+                probe_hint = "terser-index action=output_query"
+                if view_mode == "structure":
+                    view = filter_transforms.json_structure_view(cur, archive_hint=probe_hint)
+                else:
+                    got = filter_transforms.project_bookkeeping(cur, archive_hint=probe_hint)
+                    view = got[0] if got else None
+                if view is not None:
+                    lossy_aid = _archive_full_output(text, command=command, env=env)
+                    if lossy_aid:
+                        cur = view.replace(probe_hint, _retrieval_hint(lossy_aid))
+            except Exception:
+                pass
+
     # Stage 2: lockfile diff elision + framework stack folding + compiler note dedup + base64 + web/table compaction + filters
-    archive_id: str | None = lossy_aid
+    archive_id: str | None = lossy_aid or log_aid
     if enhanced:
         if not lossless_only:
             cur = elide_lockfile_diffs(cur)
@@ -1180,6 +1299,18 @@ def compress_output(
             cur = group_grep_output(cur)
             if not lossless_only:
                 cur = collapse_duplicate_lines(cur)
+                if _opt_setting("log_dedupe", "TERSER_LOG_DEDUPE", env) == "on":
+                    try:
+                        from runtime import filter_transforms
+
+                        deduped, dstats = filter_transforms.dedupe_log_lines(cur)
+                        if dstats.get("applied"):
+                            if archive_id is None:
+                                archive_id = _archive_full_output(text, command=command, env=env)
+                            if archive_id:
+                                cur = deduped + f"\n[terser: deduplicated (lossy); original: {_retrieval_hint(archive_id)}]"
+                    except Exception:
+                        pass
 
     window = max(max_chars, _SCOPED_READ_MAX) if is_scoped_read(command) else max_chars
     host_cap = host_inline_max_bytes(host)
@@ -1205,6 +1336,8 @@ def compress_output(
         else:
             cur = text
 
+    token_info: str | None = None
+    token_fallback = False
     # Two-pass post-compression invariant check: if critical signal/protected lines were lost, fall back safely.
     if not lossless_only:
         try:
@@ -1214,11 +1347,36 @@ def compress_output(
             verifier_ok = bool(verdict.get("ok", True))
         except Exception:
             verifier_ok = _verify_signal_preserved(text, cur, returncode=returncode)
-        if not verifier_ok or not _verify_signal_preserved(text, cur, returncode=returncode):
+        token_ok = True
+        try:
+            tv = compression_verifier.verify_critical_tokens(text, cur, archive_ref=archive_id)
+            token_ok = bool(tv.get("ok", True))
+            token_info = tv.get("via")
+        except Exception:
+            token_info = "error"
+        if not token_ok:
+            token_fallback = True
+        if not verifier_ok or not token_ok or not _verify_signal_preserved(text, cur, returncode=returncode):
             if archive_id is None and len(text) > window:
                 archive_id = _archive_full_output(text, command=command, env=env)
             safe_base = strip_ansi_and_progress(text) if enhanced else text
             cur = _error_pinned_window(safe_base, max_chars=window, archive_id=archive_id) if archive_id and len(safe_base) > window else safe_base
+
+    budget_report: dict[str, Any] | None = None
+    if not lossless_only:
+        try:
+            from runtime import filter_budget
+
+            budget, overhead = filter_budget.resolve_inline_budget(host, env)
+            if budget and len(cur.encode("utf-8", errors="replace")) > budget - overhead:
+                if archive_id is None:
+                    archive_id = _archive_full_output(text, command=command, env=env)
+                cur, budget_report = filter_budget.fit_inline_budget(
+                    cur, budget, wrapper_overhead=overhead,
+                    recovery_ref=_retrieval_hint(archive_id) if archive_id else None,
+                )
+        except Exception:
+            budget_report = None
 
     if len(cur) < raw_len:
         record_savings(
@@ -1229,7 +1387,12 @@ def compress_output(
             detail=command[:60] or "output",
             env=env,
         )
-    return cur, {"raw_chars": raw_len, "served_chars": len(cur), "archive_id": archive_id}
+    stats: dict[str, Any] = {"raw_chars": raw_len, "served_chars": len(cur), "archive_id": archive_id}
+    if token_info is not None:
+        stats["token_verify"] = "fallback" if token_fallback else token_info
+    if budget_report is not None:
+        stats["inline_budget"] = budget_report
+    return cur, stats
 
 
 def _recheck_safe_argv(argv: list[str]) -> bool:

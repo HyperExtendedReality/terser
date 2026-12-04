@@ -95,6 +95,17 @@ from runtime.hook_protocol import (
     _workspace,
 )
 
+from runtime import hook_budget, hook_lostbet, hook_nudges, hook_pressure, hook_verify
+
+
+def _safe(fn: Any, *args: Any, default: Any = None, **kwargs: Any) -> Any:
+    """Call an optional lifecycle helper; any failure returns ``default`` (hooks fail open)."""
+    try:
+        return fn(*args, **kwargs)
+    except Exception:
+        return default
+
+
 _VOLATILE_RESULT_KEY_RE = re.compile(r"(?i)duration|elapsed|took|timing|^ms$|timestamp")
 _ROLLUP_LEASE_SECONDS = 30.0
 
@@ -108,6 +119,15 @@ _SUBAGENT_BRIEF_CC = (
     "batch parallel reads; scope CLI output; return a concise summary with exact file paths and line spans; quote code verbatim only when the task asks for it."
 )
 _SKIP_AG_SUBAGENT_TYPES = frozenset({"browser", "image-generator"})
+_READ_ONLY_BRIEF = ("[Terser Subagent] For repository research, use available index search or bounded reads; "
+                    "return concise findings with exact paths and line numbers.")
+
+def _subagent_brief(agent_type: str, full: str) -> str:
+    agent_type = agent_type.strip().lower().replace("_", "-")
+    if agent_type in _SKIP_AG_SUBAGENT_TYPES:
+        return ""
+    return _READ_ONLY_BRIEF if agent_type in {"explore", "plan"} else full
+
 _HEREDOC_RECOVERY = ("[Terser] Shell rejected a heredoc or here-string. Use the host's file-edit tool for literal "
                      "content, or Terser `order` with `run_script` and pass the full script as `code`.")
 
@@ -202,6 +222,38 @@ _STATEFUL_OR_INTERACTIVE_CMDS = (
 _CD_HOIST_RE = re.compile(r"^\s*(cd\s+(?:\"[^\"]+\"|'[^']+'|\S+))\s*&&\s*(.+)$")
 
 
+def _is_archive_recovery(tool: str, args: Any) -> bool:
+    """Conservatively exempt explicit archive expansion from output rewriting.
+
+    Shell matching intentionally accepts nested wrappers; false positives only skip
+    an optimization and do not grant permissions or alter the command.
+    """
+    if not isinstance(args, dict):
+        return False
+    try:
+        from runtime import archive_recovery as _ar
+
+        cmd_arg = next((args.get(k) for k in ("command", "cmd", "CommandLine") if isinstance(args.get(k), str)), "")
+        if _ar.is_recovery_tool_call(tool, args) or (cmd_arg and _ar.is_recovery_command(cmd_arg)):
+            return True
+        if _ar.dedup_bypass_requested(args, cmd_arg):
+            return True
+    except Exception:
+        pass
+    name = tool.lower()
+    if "terser" in name and (
+        "expand_sandbox" in name or "search_sandbox" in name
+        or str(args.get("action", "")).lower() in ("expand_sandbox", "search_sandbox")
+    ):
+        return True
+    command = next((args.get(k) for k in ("command", "cmd", "CommandLine") if isinstance(args.get(k), str)), "")
+    return bool(re.search(
+        r"(?i)(?:\bterse(?:\.cmd|\.py|\.exe|\.ps1)?|\bcli\.py|"
+        r"\bpython(?:3(?:\.\d+)?)?(?:\.exe)?\s+-m\s+runtime\.cli)"
+        r"[\"']?\s+(?:expand|query|search-archives)\b", command,
+    ))
+
+
 def wrap_posix_exit_marker(inner_cmd: str, pipe_cmd: str) -> str:
     """Wrap a POSIX command preserving its exit code across a compressor pipe."""
     return (
@@ -219,7 +271,11 @@ def _wrap_command_for_compression(
 
     Returns ``(rewritten_command_or_None, is_auto_approvable_readonly)``.
     """
-    if not cfg.get("bash_compress", True) or cfg.get("shadow") or "\n" in command or "\r" in command:
+    # Native command wrappers can archive without consulting the Python guard.
+    # Leave commands untouched while it is active, including compound commands.
+    if (_is_archive_recovery("shell", {"command": command}) or
+            not cfg.get("bash_compress", True) or cfg.get("shadow") or
+            cfg.get("sensitive_persistence_guard", False) or "\n" in command or "\r" in command):
         return None, False
 
     stripped_cmd = command.lstrip()
@@ -551,7 +607,7 @@ def _ag_system_step(text: str, *, user_markdown: str | None = None) -> dict[str,
 # Detached Background Rollup & Experience Folding (Stop / SessionEnd)
 # ---------------------------------------------------------------------------
 
-def _spawn_detached(cmd: list[str], env: dict[str, str]) -> None:
+def _spawn_detached(cmd: list[str], env: dict[str, str]) -> bool:
     from runtime.config import detached_spawn_kwargs, windowless_python
 
     launch_cmd = list(cmd)
@@ -567,12 +623,14 @@ def _spawn_detached(cmd: list[str], env: dict[str, str]) -> None:
     }
     try:
         subprocess.Popen(launch_cmd, **base_kwargs, **detached_spawn_kwargs(breakaway=True))
+        return True
     except OSError:
         # Windows job objects may forbid CREATE_BREAKAWAY_FROM_JOB; retry without it
         try:
             subprocess.Popen(launch_cmd, **base_kwargs, **detached_spawn_kwargs(breakaway=False))
+            return True
         except Exception:
-            pass
+            return False
     except Exception:
         pass
 
@@ -591,6 +649,11 @@ def _touch_lease(name: str, env: dict[str, str]) -> bool:
 
 def _trigger_background_fold(host: str, payload: dict[str, Any], env: dict[str, str]) -> None:
     """Debounce rollups separately from completed-session learning."""
+    # Never spool recognized private material or credentials in background jobs.
+    # Check before taking a lease so the next eligible hook can still run.
+    from runtime.redaction import blocks_sensitive_persistence, contains_sensitive_data
+    if contains_sensitive_data(payload) or blocks_sensitive_persistence(payload, env=env):
+        return
     event = str(payload.get("hook_event_name") or "").lower()
     rollup_due = event != "sessionstart" and _touch_lease(f"rollup-{host}", env)
     if event == "sessionstart" or (not rollup_due and (event == "sessionend" or host == "antigravity" and event == "stop")):
@@ -619,11 +682,16 @@ def _trigger_background_fold(host: str, payload: dict[str, Any], env: dict[str, 
     child_env = dict(env)
     child_env["PYTHONUTF8"] = "1"
     child_env["PYTHONIOENCODING"] = "utf-8"
-    _spawn_detached(
+    spawned = _spawn_detached(
         [sys.executable, "-E", "-s", str(_THIS_DIR / "unified_hook.py"),
          "--host", host, "--event", "_background_fold", "--job", str(job_file)],
         child_env,
     )
+    if not spawned:
+        try:
+            job_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _run_background_fold(host: str, job_path: str, env: dict[str, str]) -> None:
@@ -702,8 +770,13 @@ def handle_session_start(host: str, payload: dict[str, Any], cfg: dict[str, Any]
         if source == "compact" or payload.get("is_compact"):
             _set_flag(sid, "recall_pending", env, _RECALL_PROMPTS)
         read_funnel.clear_session_cache(sid, env)
+        _safe(hook_lostbet.clear, sid, env)
         if host == "codex":
             codex_hooks.remove_refetch_state(sid, env)
+    elif source == "startup" and sid:
+        # A fresh process starts with an empty context: stale references from an earlier run must not answer reads.
+        read_funnel.clear_session_cache(sid, env)
+        _safe(hook_lostbet.clear, sid, env)
 
     if sid and _has_flag(sid, "brief_sent", env) and source == "startup":
         return {}
@@ -722,7 +795,7 @@ def handle_session_start(host: str, payload: dict[str, Any], cfg: dict[str, Any]
             host_compat.write_model_hint(ws, model_name, host=host, session_id=sid, env=env)
         except Exception:
             pass
-    if cfg.get("health_check", True) and not cfg.get("shadow"):
+    if cfg.get("health_check", True) and not cfg.get("shadow") and hook_budget.allow("session_health_check"):
         try:
             from runtime import autopilot
 
@@ -731,14 +804,18 @@ def handle_session_start(host: str, payload: dict[str, Any], cfg: dict[str, Any]
                 extra_notices.append(bad)
         except Exception:
             pass
-    if cfg.get("index_auto_init", True) and not cfg.get("shadow") and ws:
+    brief_index = session_brief._INDEX_NOT_CHECKED
+    if cfg.get("index_auto_init", True) and not cfg.get("shadow") and ws and hook_budget.allow("session_index_start"):
         try:
             _set_flag(sid, "index_refresh_checked", env, time.time())
             known = index_bridge.workspace_index_summary(ws, env=env)
+            brief_index = known
             started_index = index_bridge.spawn_auto_index(
                 ws, max_files=int(cfg.get("index_auto_init_max_files", 5000)), env=env, refresh=True,
             )
             if not known and started_index:
+                # The background build could finish before the brief is generated.
+                brief_index = session_brief._INDEX_NOT_CHECKED
                 _set_flag(sid, "auto_index_pending", env, ws)
                 extra_notices.append("indexing repo in background")
         except Exception:
@@ -747,6 +824,7 @@ def handle_session_start(host: str, payload: dict[str, Any], cfg: dict[str, Any]
     brief, notice = session_brief.build_session_brief(
         ws, host=host, cfg=cfg, env=env,
         instruction_lines=codex_hooks.instruction_lines(payload.get("transcript_path")) if host == "codex" else (),
+        index_summary=brief_index,
     )
     if sid and brief:
         _set_flag(sid, "brief_sent", env)
@@ -823,6 +901,9 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
 
     if host == "antigravity":
         steps: list[dict[str, Any]] = []
+        memory_context = session_brief.automatic_governing_context(ws, str(payload.get("lastUserInput") or ""), cfg, env)
+        if memory_context:
+            steps.append(_ag_system_step(memory_context))
         try:
             inv_num = int(payload.get("invocationNum") or 0)
         except (TypeError, ValueError):
@@ -938,7 +1019,13 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
         return {"injectSteps": steps} if steps else {}
 
     # Claude Code / Codex UserPromptSubmit
+    if host == "claude" and cfg.get("verify_replacements", True) and hook_budget.allow("verify_replacements"):
+        _safe(hook_verify.verify_pending, sid, payload.get("transcript_path"), env=env)
     parts: list[str] = []
+    tagged: list[tuple[str, str]] = []  # (text, injection class) for context-pressure gating
+    memory_context = session_brief.automatic_governing_context(ws, str(payload.get("prompt") or ""), cfg, env)
+    if memory_context:
+        tagged.append((memory_context, hook_pressure.ESSENTIAL))
     te_prompt_note = loop_guard.record_economizer_turn_event(
         "UserPromptSubmit", payload, ws, sid, host, cfg=cfg, env=env,
     )
@@ -948,17 +1035,44 @@ def handle_pre_invocation(host: str, payload: dict[str, Any], cfg: dict[str, Any
         else loop_guard.pop_pending_nudge(sid, cfg=cfg, env=env)
     )
     if nudge:
-        parts.append(nudge)
+        tagged.append((nudge, hook_pressure.ESSENTIAL))
+        _safe(hook_nudges.log_nudge, sid, nudge, env=env)
     elif te_prompt_note:
-        parts.append(te_prompt_note)
+        tagged.append((te_prompt_note, hook_pressure.ESSENTIAL))
+    pending_recall = _get_flag(sid, "recall_pending", env)
     recall = _post_compact_recall(sid, payload, cfg, env)
     if recall:
-        parts.append(recall)
+        tagged.append((recall, hook_pressure.ESSENTIAL))
     if not cfg.get("shadow"):
+        if cfg.get("pin_redelivery", False) and sid:
+            from runtime import hook_pins
+
+            _safe(hook_pins.accept_prompt, sid, str(payload.get("prompt") or ""), env=env)
+            pin_text = _safe(
+                hook_pins.redeliver, sid, ws, cfg,
+                post_compact=isinstance(pending_recall, int) and pending_recall >= _RECALL_PROMPTS, env=env,
+            )
+            if pin_text:
+                tagged.append((pin_text, hook_pressure.ESSENTIAL))
+        if hook_budget.allow("autopilot_context"):
+            try:
+                tagged.extend((t, hook_pressure.classify_autopilot(t)) for t in _autopilot_prompt_context(host, sid, payload, cfg, env))
+            except Exception:
+                pass
+    if any(k != hook_pressure.ESSENTIAL for _, k in tagged):
+        fill = None
         try:
-            parts.extend(_autopilot_prompt_context(host, sid, payload, cfg, env))
+            from runtime import autopilot as _apfill
+
+            fill = _apfill.context_fill(payload.get("transcript_path"), host)
         except Exception:
-            pass
+            fill = None
+        _safe(hook_pressure.remember_fill, sid, fill, env, _set_flag)
+        parts, shed_n = hook_pressure.shed(tagged, fill, cfg)
+        for _ in range(shed_n):
+            _safe(hook_budget.record_raw_reason, "pressure_shed", "other", host=host, env=env)
+    else:
+        parts = [t for t, _ in tagged]
     if parts:
         return {
             "hookSpecificOutput": {
@@ -1006,6 +1120,20 @@ def _autopilot_prompt_context(
                 _set_flag(sid, "fill_70", env)
                 out.append(autopilot.FILL_70)
     return out
+
+
+def _is_archive_file(fp: str, env: dict[str, str]) -> bool:
+    """True for files under Terser's own state dir archive/spool locations (recovery reads)."""
+    if not fp:
+        return False
+    try:
+        root = os.path.normcase(str(state_home(env).resolve()))
+        target = os.path.normcase(str(Path(fp).resolve()))
+        return target.startswith(root + os.sep) and any(
+            part in target[len(root):].split(os.sep) for part in ("archive", "archives", "sandbox", "raw-archives", "line-recovery")
+        )
+    except (OSError, ValueError):
+        return False
 
 
 def _contextignore_reason(fp: str, ws: str, cfg: dict[str, Any], env: dict[str, str]) -> str | None:
@@ -1073,6 +1201,8 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
             else:
                 disp = tool_name
                 inner_args = args
+            if _is_archive_recovery(disp, inner_args):
+                return None
             res = read_funnel.check_mcp_refetch(sid, disp, inner_args, cfg=cfg, host=host, env=env)
             if res and res.get("action") == "deny":
                 return {"decision": "deny", "reason": res["reason"]}
@@ -1082,6 +1212,8 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
         if tool_name == "run_command":
             cmd = args.get("CommandLine")
             if not isinstance(cmd, str) or not cmd.strip():
+                return None
+            if _is_archive_recovery(tool_name, args):
                 return None
             repaired_cmd, was_repaired = loop_guard.apply_form_repair(ws, cmd, cfg=cfg, host=host, env=env)
             wrapped, readonly_ok = _wrap_command_for_compression(repaired_cmd, cfg, session_id=sid)
@@ -1104,7 +1236,7 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
                     and "[Terser Subagent]" not in prompt
                 ):
                     overwrite: dict[str, Any] = {
-                        "Prompt": f"{prompt.rstrip()}\n\n{_SUBAGENT_BRIEF_AG}"
+                        "Prompt": f"{prompt.rstrip()}\n\n{_subagent_brief(type_name, _SUBAGENT_BRIEF_AG)}"
                     }
                     # Zero-cost complexity routing: downgrade clearly routine lookup subagents to the
                     # user's chosen Antigravity low-cost tier only when Model was omitted or `inherit`.
@@ -1202,6 +1334,8 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
             }
         if host == "codex":
             return None  # A proposed read alone is never evidence of delivery.
+        if _is_archive_file(fp, env):
+            return None  # Reading a Terser archive/recovery file is explicit recovery: never dedup or outline it.
         offset = read_funnel._parse_int(tool_input.get("offset"))
         limit = read_funnel._parse_int(tool_input.get("limit"))
         end_line = (offset + limit - 1) if (offset is not None and limit is not None) else limit
@@ -1217,6 +1351,19 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
                     "permissionDecisionReason": res["reason"],
                 }
             }
+        # Advisory-only additions (never a block): large-media notice, file-scoped memory preview.
+        notes: list[str] = []
+        if host == "claude" and not cfg.get("shadow") and hook_budget.allow("read_advisories"):
+            from runtime import hook_filectx, hook_media
+
+            media = _safe(hook_media.advisory, sid, fp, cfg, env)
+            if media:
+                notes.append(media)
+            mem_note = _safe(hook_filectx.preview, sid, ws, fp, cfg, env)
+            if mem_note:
+                notes.append(mem_note)
+        if notes:
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "\n\n".join(notes)}}
         return None
 
     # 2. Large Grep -> answer directly from fresh AST index once
@@ -1234,6 +1381,8 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
 
     # 3. Bash/Shell/PowerShell -> FormRepair via updatedInput (Claude & Codex)
     if tool_name in _SHELL_TOOL_NAMES:
+        if _is_archive_recovery(tool_name, tool_input):
+            return None
         if host == "codex" and (tool_name != "Bash" or not cfg.get("codex_form_repair")):
             return None
         is_ps = tool_name in _POWERSHELL_TOOL_NAMES
@@ -1257,6 +1406,8 @@ def handle_pre_tool_use(host: str, payload: dict[str, Any], cfg: dict[str, Any],
 
     # 4. Read-only MCP refetch guard
     if tool_name.startswith("mcp__"):
+        if _is_archive_recovery(tool_name, tool_input):
+            return None
         if host == "codex":
             return codex_hooks.mcp_refetch(sid, payload, cfg, env, completed=False)
         res = read_funnel.check_mcp_refetch(sid, tool_name, tool_input, cfg=cfg, host=host, env=env)
@@ -1375,6 +1526,39 @@ def _seed_reads_from_index_output(sid: str, ws: str, raw_text: str, env: dict[st
             seeded += 1
             if seeded >= 12:
                 break
+
+
+def _bash_gate(sid: str, tool_input: dict[str, Any], ws: str, cfg: dict[str, Any], env: dict[str, str], host: str) -> bool:
+    """False when shell output must stay raw: spent budget (deadline skip) or a lost bet (quick re-run)."""
+    if not hook_budget.allow("bash_compress"):
+        _safe(hook_budget.record_raw_reason, "deadline_skip", "bash", host=host, env=env)
+        return False
+    cmd = str(tool_input.get("command") or tool_input.get("cmd") or "")
+    if _safe(hook_lostbet.should_serve_raw, sid, cmd, workspace=ws, cfg=cfg, env=env, default=False):
+        _safe(hook_budget.record_raw_reason, "lost_bet", "bash", host=host, env=env)
+        return False
+    return True
+
+
+def _bash_outcome(sid: str, tool_input: dict[str, Any], tool_resp: Any, hso: dict[str, Any], is_err: bool,
+                  ws: str, cfg: dict[str, Any], env: dict[str, str], host: str) -> None:
+    """Record a replaced shell output as a (possible) bet, or why it stayed raw (no double counting)."""
+    cmd = str(tool_input.get("command") or tool_input.get("cmd") or "")
+    if hso.get("updatedToolOutput") is not None:
+        _safe(hook_lostbet.note_replaced, sid, cmd, workspace=ws, env=env)
+        return
+    if _is_archive_recovery("Bash", tool_input):
+        _safe(hook_budget.record_raw_reason, "recovery_bypass", "bash", host=host, env=env)
+        return
+    budget = hook_budget.current()
+    if budget is not None and "bash_compress" in budget.skipped:
+        return  # already counted as deadline_skip by _bash_gate
+    text = tool_resp if isinstance(tool_resp, str) else "\n".join(
+        v for v in (tool_resp.get("stdout"), tool_resp.get("stderr")) if isinstance(v, str)) if isinstance(tool_resp, dict) else ""
+    if _safe(hook_lostbet.stats, sid, env, default={}).get("lost") and len(text) > 300 and not is_err:
+        return  # possibly already counted as lost_bet by _bash_gate
+    _safe(hook_budget.record_raw_reason, "short" if len(text) <= 300 else "failed" if is_err else "no_gain",
+          "bash", host=host, env=env)
 
 
 def handle_post_tool_use(
@@ -1544,9 +1728,14 @@ def handle_post_tool_use(
                 context_sandbox.record_session_event(sid, ws_cl, "edit", Path(fp).name, env=env)
         if resolved_edits:
             index_bridge.spawn_reindex_files(resolved_edits, env=env)
+        if edited_paths and not is_err:
+            _safe(hook_lostbet.note_edit, sid, env)  # an edit makes a re-run progress, not a lost bet
 
     hso: dict[str, Any] = {}
     extra_context: list[str] = []
+    shedable: set[str] = set()  # token-saving (non-essential) PostToolUse texts
+    if not is_err and not is_failure_event and _safe(loop_guard._is_shell_edit, tool_name, tool_input, default=False):
+        _safe(hook_lostbet.note_edit, sid, env)
     if heredoc_failure and not cfg.get("shadow"):
         extra_context.append(_HEREDOC_RECOVERY)
 
@@ -1575,6 +1764,7 @@ def handle_post_tool_use(
             if found:
                 hint_fp, hint, shown = found
                 extra_context.append(hint)
+                shedable.add(hint)
                 if shown:
                     read_funnel.seed_read_interval(sid, hint_fp, shown[0], shown[1], env=env)
                 record_funnel_event("edit_hint", "served", host=host, env=env)
@@ -1585,9 +1775,11 @@ def handle_post_tool_use(
     if (
         host == "claude"
         and tool_name in _SHELL_TOOL_NAMES
+        and not _is_archive_recovery(tool_name, tool_input)
         and cfg.get("bash_compress", True)
         and not cfg.get("shadow")
         and isinstance(tool_resp, (dict, str))
+        and _bash_gate(sid, tool_input, _workspace(payload, env), cfg, env, host)
     ):
         cmd = str(tool_input.get("command") or tool_input.get("cmd") or "")
         ws_post = _workspace(payload, env)
@@ -1649,6 +1841,9 @@ def handle_post_tool_use(
                 hso["hookEventName"] = "PostToolUse"
                 hso["updatedToolOutput"] = updated_resp
 
+    if host == "claude" and tool_name in _SHELL_TOOL_NAMES and not cfg.get("shadow"):
+        _bash_outcome(sid, tool_input, tool_resp, hso, is_err, _workspace(payload, env), cfg, env, host)
+
     # Codex consumes the original result. Bookkeeping has no output rewrite.
     if host == "codex" and tool_name.startswith("mcp__"):
         if is_err and sid:
@@ -1660,6 +1855,7 @@ def handle_post_tool_use(
     if (
         host == "claude"
         and tool_name.startswith("mcp__")
+        and not _is_archive_recovery(tool_name, tool_input)
         and not cfg.get("shadow")
     ):
         raw_text = tool_resp if isinstance(tool_resp, str) else json.dumps(tool_resp, default=str) if tool_resp is not None else ""
@@ -1694,6 +1890,14 @@ def handle_post_tool_use(
                 hso["hookEventName"] = "PostToolUse"
                 hso["updatedMCPToolOutput"] = comp
 
+    if host == "claude" and tool_name.startswith("mcp__") and not cfg.get("shadow") and "updatedMCPToolOutput" not in hso:
+        if _is_archive_recovery(tool_name, tool_input):
+            _safe(hook_budget.record_raw_reason, "recovery_bypass", "mcp", host=host, env=env)
+        else:
+            raw_len = len(tool_resp) if isinstance(tool_resp, str) else len(json.dumps(tool_resp, default=str)) if tool_resp is not None else 0
+            _safe(hook_budget.record_raw_reason, "failed" if is_err else "short" if raw_len <= 1500 else "no_gain",
+                  "mcp", host=host, env=env)
+
     # 3a. WebFetch lossless HTML/Markdown boilerplate compaction (Claude Code)
     if (
         host == "claude"
@@ -1712,7 +1916,7 @@ def handle_post_tool_use(
             served_web = comp_web
             if cfg.get("web_archive", True) and not is_err:
                 archived = output_compressor.archive_web_page(
-                    comp_web, source=str(tool_input.get("url") or ""),
+                    raw_web, source=str(tool_input.get("url") or ""),
                     threshold=int(cfg.get("web_archive_threshold", 12000)), env=env,
                 )
                 if archived:
@@ -1767,7 +1971,9 @@ def handle_post_tool_use(
             aid = output_compressor._archive_full_output(raw_text, command=tool_name, env=env)
             from runtime import context_sandbox
 
-            ptr = f" ({context_sandbox.retrieval_hint(aid, env=env)})" if aid else ""
+            # Never discard search results when the archive could not be saved.
+            # The host already has the original output, so leave it untouched.
+            ptr = f" ({context_sandbox.retrieval_hint(aid, env=env)}; archive may be redacted)" if aid else ""
             kept: list[str] = []
             used_chars = 0
             truncated_lines = False
@@ -1787,11 +1993,19 @@ def handle_post_tool_use(
             else:
                 suffix = f"\n... [{tool_name} truncated to 12K chars{ptr}]"
             capped = "\n".join(kept) + suffix
-            hso["hookEventName"] = "PostToolUse"
-            hso["updatedToolOutput"] = capped
+            if aid:
+                hso["hookEventName"] = "PostToolUse"
+                hso["updatedToolOutput"] = capped
         elif raw_text and len(grouped) < int(len(raw_text) * 0.85):
-            hso["hookEventName"] = "PostToolUse"
-            hso["updatedToolOutput"] = grouped
+            aid = output_compressor._archive_full_output(raw_text, command=tool_name, env=env)
+            if aid:
+                from runtime import context_sandbox
+
+                hso["hookEventName"] = "PostToolUse"
+                hso["updatedToolOutput"] = (
+                    grouped + f"\n[Terser: original search output (may be redacted): "
+                    f"{context_sandbox.retrieval_hint(aid, env=env)}]"
+                )
 
     # 3c. Double check of a low-cost routed subagent (zero tokens unless it finds a problem)
     if (
@@ -1819,6 +2033,9 @@ def handle_post_tool_use(
             err_snip = context_sandbox.redact_text(str(payload.get("error") or ""), is_command=True)[:120]
             context_sandbox.record_session_event(sid, ws_err, "error", f"{tool_name}: {err_snip}", env=env)
     resp_out_text = tool_resp if isinstance(tool_resp, str) else json.dumps(tool_resp, default=str) if tool_resp is not None else ""
+    sig_pair = _safe(loop_guard._tool_signature, tool_name, tool_input)
+    sig_key = sig_pair[0] if sig_pair else None
+    _safe(hook_nudges.observe, sid, sig_key, env=env)
     lg_mode = str(cfg.get("loop_guard_mode", "hybrid")).lower()
     nudge = None
     if lg_mode != "economizer":
@@ -1836,8 +2053,19 @@ def handle_post_tool_use(
     )
     if nudge:
         extra_context.append(nudge)
+        _safe(hook_nudges.log_nudge, sid, nudge, sig_key, env=env)
     elif te_nudge:
         extra_context.append(te_nudge)
+    if shedable and extra_context:
+        fill = _safe(hook_pressure.known_fill, sid, env, _get_flag)
+        kept, shed_n = hook_pressure.shed(
+            [(t, hook_pressure.TOKEN_SAVING if t in shedable else hook_pressure.ESSENTIAL) for t in extra_context], fill, cfg)
+        if shed_n:
+            extra_context = kept
+            _safe(hook_budget.record_raw_reason, "pressure_shed", "other", host=host, env=env)
+    if hso.get("updatedToolOutput") is not None or hso.get("updatedMCPToolOutput") is not None:
+        served_val = hso.get("updatedToolOutput", hso.get("updatedMCPToolOutput"))
+        _safe(hook_verify.record_pending, sid, host, str(payload.get("tool_use_id") or ""), tool_resp, served_val, env=env)
     if extra_context:
         hso["hookEventName"] = "PostToolUseFailure" if is_failure_event and host != "codex" else "PostToolUse"
         hso["additionalContext"] = "\n\n".join(extra_context)
@@ -1850,6 +2078,7 @@ def handle_pre_compact(host: str, payload: dict[str, Any], cfg: dict[str, Any], 
     if str(payload.get("hook_event_name") or "").lower() in ("precompact", "postcompact", ""):
         _set_flag(sid, "recall_pending", env, _RECALL_PROMPTS)
     read_funnel.clear_session_cache(sid, env)
+    _safe(hook_lostbet.clear, sid, env)
     if host == "codex":
         codex_hooks.remove_refetch_state(sid, env)
     _trigger_background_fold(host, dict(payload, _terser_trigger="auto"), env)
@@ -1871,10 +2100,20 @@ def handle_subagent_start(host: str, payload: dict[str, Any], cfg: dict[str, Any
     """Inject a compact (~45-token) economy brief into spawned subagents (Claude & Codex)."""
     if cfg.get("shadow"):
         return {}
+    brief = _subagent_brief(str(payload.get("agent_type") or payload.get("subagent_type") or ""), _SUBAGENT_BRIEF_CC)
+    if brief:
+        try:
+            from runtime import hook_subagent
+
+            brief = hook_subagent.brief_for(payload, cfg, brief)  # read-only variant / tool-less skip
+        except Exception:
+            pass
+    if not brief:
+        return {}
     return {
         "hookSpecificOutput": {
             "hookEventName": "SubagentStart",
-            "additionalContext": _SUBAGENT_BRIEF_CC,
+            "additionalContext": brief,
         }
     }
 
@@ -1954,7 +2193,29 @@ def dispatch(
     host_hint: str | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Pure dispatch function (directly unit-testable with zero stdin/stdout I/O)."""
+    """Pure dispatch function (directly unit-testable with zero stdin/stdout I/O).
+
+    Runs under a cooperative per-event budget (``runtime.hook_budget``): optional steps that start after
+    the deadline are skipped and counted; essential steps and the host-protocol reply are never skipped.
+    """
+    env = env if env is not None else os.environ
+    try:
+        token = hook_budget.start(event or str(payload.get("hook_event_name") or ""), load_config(env), env)
+    except Exception:
+        return _dispatch_inner(event, payload, host_hint=host_hint, env=env)
+    try:
+        return _dispatch_inner(event, payload, host_hint=host_hint, env=env)
+    finally:
+        _safe(hook_budget.finish, token, env)
+
+
+def _dispatch_inner(
+    event: str,
+    payload: dict[str, Any],
+    *,
+    host_hint: str | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
     env = env if env is not None else os.environ
     if host_hint in ("opencode", "cursor"):
         # Foreign hosts: translate to the Claude-shaped contract, reuse the handlers below.
@@ -1991,6 +2252,7 @@ def dispatch(
         sid = _session_id(payload, host)
         codex_hooks.remove_refetch_state(sid, env)
         read_funnel.clear_session_cache(sid, env)
+        _safe(hook_lostbet.clear, sid, env)
         _set_flag(sid, "recall_pending", env, _RECALL_PROMPTS)
         _set_flag(sid, "index_recall_pending", env)
         return {}

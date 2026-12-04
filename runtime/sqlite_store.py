@@ -17,13 +17,33 @@ def journal_mode(version: tuple[int, ...] = sqlite3.sqlite_version_info) -> str:
 
 
 def configure_writer(connection: sqlite3.Connection, *, busy_ms: int = 250) -> None:
-    connection.execute(f"PRAGMA busy_timeout={max(50, int(busy_ms))}")
-    mode = journal_mode()
-    current = connection.execute("PRAGMA journal_mode").fetchone()[0]
-    if current.upper() != mode:
-        actual = connection.execute(f"PRAGMA journal_mode={mode}").fetchone()[0]
-        if actual.upper() != mode:
-            raise sqlite3.OperationalError(f"Could not select SQLite {mode} journaling")
+    timeout = max(50, int(busy_ms))
+    # Journal-mode probes and transitions can report SQLITE_BUSY immediately,
+    # even with busy_timeout set (notably while another process initializes the
+    # database). Retry only lock contention, within the original hook budget;
+    # never proceed in an unverified or unsafe journal mode.
+    connection.execute(f"PRAGMA busy_timeout={min(timeout, 25)}")
+    deadline = time.monotonic() + timeout / 1000
+    try:
+        mode = journal_mode()
+        while True:
+            try:
+                current = connection.execute("PRAGMA journal_mode").fetchone()[0]
+                if current.upper() != mode:
+                    actual = connection.execute(f"PRAGMA journal_mode={mode}").fetchone()[0]
+                    if actual.upper() != mode:
+                        raise sqlite3.OperationalError(f"Could not select SQLite {mode} journaling")
+                break
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if code is None or (code & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(0.005, remaining))
+    finally:
+        connection.execute(f"PRAGMA busy_timeout={timeout}")
     connection.execute("PRAGMA synchronous=NORMAL")
     connection.execute("PRAGMA temp_store=MEMORY")
 
@@ -95,7 +115,12 @@ def drain_spool(
             continue
         ok = False
         try:
-            raw = json.loads(claim.read_text(encoding="utf-8"))
+            try:
+                raw = json.loads(claim.read_text(encoding="utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                # Corrupt item: quarantine it so it cannot block every later item forever.
+                os.replace(str(claim), str(item.with_suffix(".corrupt")))
+                continue
             if isinstance(raw, dict):
                 ok = bool(handler(raw))
         except Exception:

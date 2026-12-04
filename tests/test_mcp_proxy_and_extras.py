@@ -10,12 +10,26 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from runtime import code_mode, context_sandbox, index_mcp, mcp_deferred, mcp_proxy  # noqa: E402
+
+
+class ProxyModeTests(unittest.TestCase):
+    def test_default_keeps_individual_tool_names(self):
+        with mock.patch.object(mcp_proxy, "_Proxy") as proxy:
+            proxy.return_value.run.return_value = 0
+            self.assertEqual(mcp_proxy.main(["--", "server"]), 0)
+            self.assertFalse(proxy.call_args.kwargs["defer_tools"])
+            self.assertTrue(proxy.call_args.kwargs["keep_desc"])
+            mcp_proxy.main(["--eager-tools", "--", "server"])
+            self.assertFalse(proxy.call_args.kwargs["keep_desc"])
+            mcp_proxy.main(["--defer-tools", "--", "server"])
+            self.assertTrue(proxy.call_args.kwargs["defer_tools"])
 
 _FAKE_SERVER = r'''
 import json, sys
@@ -132,10 +146,15 @@ class McpProxyTests(unittest.TestCase):
                 "name": mcp_deferred.SEARCH, "arguments": {"tool": "readItems"}}},
             {"id": "ping", "method": "ping"},
         ]
-        command = [sys.executable, str(ROOT / "runtime" / "mcp_proxy.py"), "--",
+        command = [sys.executable, str(ROOT / "runtime" / "mcp_proxy.py"), "--defer-tools", "--",
                    sys.executable, "-c", _PAGED_SERVER]
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        policy_path = Path(state.name) / "policy.json"
+        policy_path.write_text(json.dumps({"rules": [{"tool": "readItems", "decision": "allow"}]}), encoding="utf-8")
+        env = dict(os.environ, TERSER_HOME=state.name, TERSER_MCP_POLICY_FILE=str(policy_path))
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              encoding="utf-8") as proc:
+                              encoding="utf-8", env=env) as proc:
             received = queue.Queue()
 
             def read_replies() -> None:
@@ -158,9 +177,11 @@ class McpProxyTests(unittest.TestCase):
                     proc.kill()
                 reader.join(timeout=10)
         self.assertEqual(set(replies), {"list", "search", "call", "stale", "refresh", "ping"})
-        self.assertEqual([tool["name"] for tool in replies["list"]["tools"]], [mcp_deferred.SEARCH, mcp_deferred.CALL])
+        self.assertEqual([tool["name"] for tool in replies["list"]["tools"]], [mcp_deferred.SEARCH, mcp_deferred.CALL, mcp_deferred.WORKFLOW])
         self.assertEqual(json.loads(replies["search"]["content"][0]["text"])["inputSchema"]["required"], ["id"])
-        self.assertEqual(replies["call"], {"content": [{"type": "text", "text": "7"}]})
+        self.assertEqual(replies["call"]["content"][0], {"type": "text", "text": "7"})
+        self.assertIn("Full original tool result", replies["call"]["content"][1]["text"])
+        self.assertIn("archive_id", replies["call"]["_meta"]["terser"])
         self.assertTrue(replies["stale"]["isError"])
         self.assertIn("Load inventory v1.", replies["refresh"]["content"][0]["text"])
         self.assertEqual(replies["ping"], {"echo": "ping"})

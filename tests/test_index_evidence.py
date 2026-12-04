@@ -53,6 +53,96 @@ class EvidenceTests(unittest.TestCase):
     def action(self, action: str, **args):
         return index_mcp.dispatch_action(action, dict({"repo": self.repo}, **args), env=self.env)
 
+    def test_cross_repo_http_contracts_report_only_evidenced_candidates(self):
+        provider = self._index("provider", {"api.py": "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/users/{user_id}')\ndef user(user_id): pass\n"})
+        consumer = self._index("client", {"client.py": "import requests as r\nr.get('https://example.com/users/42?x=1')\nr.post('https://example.com/users/42')\nr.get(dynamic_url)\nr.get('http://[invalid')\n# r.get('https://example.com/users/42')\n"})
+        result = self.action("find_cross_repo_contracts", repo=provider, repos=[consumer, "missing-repo"])
+        self.assertEqual(result["checked_repos"], [consumer])
+        self.assertEqual(result["unavailable_repos"], ["missing-repo"])
+        self.assertEqual(len(result["matches"]), 1)
+        match = result["matches"][0]
+        self.assertEqual((match["provider"]["line"], match["consumer"]["line"]), (3, 2))
+        self.assertEqual(match["confidence"], "candidate")
+        self.assertFalse(result["truncated"])
+        self.assertIn("error", self.action("find_cross_repo_contracts", repo=provider, repos="bad"))
+
+    def test_cross_repo_javascript_fetch_literal_candidates(self):
+        provider = self._index('js_provider', {'api.py': "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/users/{id}')\ndef user(id): pass\n@app.post('/users/{id}')\ndef update(id): pass\n"})
+        consumer = self._index('js_client', {'client.ts': "// fetch('/users/5')\nconst s = \"fetch('/users/5')\";\nfetch('/users/5');\nfetch('/users/5', {method: 'POST'});\nfetch('/users/5', options);\nfetch(`/users/${id}`);\n"})
+        result = self.action('find_cross_repo_contracts', repo=provider, repos=[consumer])
+        self.assertNotIn('error', result, result)
+        self.assertEqual([(m['consumer']['line'], m['consumer']['method']) for m in result['matches']], [(3, 'GET'), (4, 'POST')])
+        self.assertTrue(all(m['consumer']['provenance'] == 'javascript-lexical' for m in result['matches']))
+
+    def test_cross_repo_router_prefixes_are_evidence_and_dynamic_prefixes_unresolved(self):
+        provider = self._index('prefix_provider', {'api.py': (
+            "from fastapi import APIRouter\nfrom flask import Blueprint\n"
+            "api = APIRouter(prefix='/v1')\n"
+            "@api.get('/users/{id}')\ndef get_user(id): pass\n"
+            "web = Blueprint('web', __name__, url_prefix='/site')\n"
+            "@web.route('/home')\ndef home(): pass\n"
+            "unknown = APIRouter(prefix=runtime_prefix)\n"
+            "@unknown.get('/users/{id}')\ndef dynamic(id): pass\n"
+            "kw = APIRouter(**settings)\n@kw.get('/users/{id}')\ndef kwargs(id): pass\n")})
+        consumer = self._index('prefix_client', {'client.py': (
+            "import requests\nrequests.get('https://host/v1/users/7')\n"
+            "requests.get('https://host/site/home')\nrequests.get('https://host/users/7')\n")})
+        result = self.action('find_cross_repo_contracts', repo=provider, repos=[consumer])
+        self.assertEqual([m['provider']['candidate_path'] for m in result['matches']],
+                         ['/v1/users/{id}', '/site/home'])
+        self.assertEqual([m['provider']['prefix_line'] for m in result['matches']], [3, 6])
+        self.assertEqual({item['handler'] for item in result['unresolved_prefixes']}, {'dynamic', 'kwargs'})
+        self.assertTrue(all(m['confidence'] == 'candidate' for m in result['matches']))
+
+    def test_cross_repo_scan_has_file_budget_even_without_matches(self):
+        from runtime import index_frameworks
+        ctx = Mock(slug='provider', root=self.root, files=[f'{i:04}.py' for i in range(2001)], env={})
+        with patch.object(index_frameworks, '_python_routes', return_value=()):
+            result = index_frameworks.find_cross_repo_contracts(ctx, {'repos': []})
+        self.assertTrue(result['truncated'])
+        self.assertEqual(result['files_scanned'], result['file_budget'])
+        self.assertEqual(result['matches'], [])
+
+    def test_cross_repo_reports_comparison_and_byte_limits(self):
+        from runtime import index_frameworks
+        provider = self._index('budget_provider', {'api.py': (
+            "from fastapi import FastAPI\napp = FastAPI()\n"
+            "@app.get('/a')\ndef a(): pass\n@app.get('/b')\ndef b(): pass\n")})
+        consumer = self._index('budget_client', {'client.py': "import requests\nrequests.get('/absent')\n"})
+        with patch.object(index_frameworks, '_CONTRACT_COMPARISON_BUDGET', 1):
+            result = self.action('find_cross_repo_contracts', repo=provider, repos=[consumer])
+        self.assertTrue(result['truncated'])
+        self.assertEqual(result['comparisons'], 1)
+        self.assertIn('comparison_budget', result['truncation_reasons'])
+        with patch.object(index_frameworks, '_CONTRACT_BYTE_BUDGET', 1):
+            result = self.action('find_cross_repo_contracts', repo=provider, repos=[consumer])
+        self.assertTrue(result['truncated'])
+        self.assertIn('byte_budget', result['truncation_reasons'])
+
+    def test_cross_repo_does_not_read_growth_after_admission(self):
+        from runtime import index_frameworks
+        provider = self._index('growing_provider', {'api.py': (
+            "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/a')\ndef a(): pass\n")})
+        source = self.root / 'growing_provider' / 'api.py'
+        original = index_frameworks._python_routes
+
+        def grow_then_parse(ctx, rel):
+            with source.open('a', encoding='utf-8') as stream:
+                stream.write('# grows after stat\n')
+            return original(ctx, rel)
+
+        with patch.object(index_frameworks, '_python_routes', side_effect=grow_then_parse):
+            result = self.action('find_cross_repo_contracts', repo=provider, repos=[])
+        self.assertTrue(result['truncated'])
+        self.assertIn('source_changed', result['truncation_reasons'])
+        self.assertEqual(result['matches'], [])
+
+    def test_javascript_fetch_ignores_invalid_indexed_path(self):
+        from runtime import index_frameworks
+        ctx = Mock(root=self.root)
+        self.assertEqual(list(index_frameworks._javascript_fetch_calls(ctx, '../outside.ts')), [])
+        ctx.text.assert_not_called()
+
     def test_graph_and_test_impact_follow_import_alias(self):
         graph = self.action("get_code_graph", symbol="alpha.py::run", direction="in")
         self.assertEqual([(edge["source"], edge["target"], edge["line"]) for edge in graph["edges"]], [

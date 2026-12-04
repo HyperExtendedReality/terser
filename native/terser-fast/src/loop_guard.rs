@@ -66,7 +66,7 @@ fn val_to_py_str(val: Option<&Value>) -> String {
     }
 }
 
-fn tool_signature(tool_name: &str, args: &Map<String, Value>) -> Option<(String, String)> {
+pub(crate) fn tool_signature(tool_name: &str, args: &Map<String, Value>) -> Option<(String, String)> {
     let low = tool_name.to_ascii_lowercase();
     if matches!(
         low.as_str(),
@@ -177,6 +177,25 @@ fn should_fire(count: i64, threshold: i64) -> bool {
     count >= threshold && ((count - threshold) % REPEAT_AFTER == 0)
 }
 
+fn reset_success(
+    tool_name: &str,
+    args: &Map<String, Value>,
+    key: &str,
+    failures: &mut Map<String, Value>,
+    burns: &mut Map<String, Value>,
+) {
+    let low_tool = tool_name.to_ascii_lowercase();
+    if matches!(low_tool.as_str(), "edit_file" | "write_file" | "edit" | "write" | "multiedit" | "apply_patch")
+        || is_shell_edit(tool_name, args)
+    {
+        failures.clear();
+        burns.clear();
+    } else {
+        failures.remove(key);
+        burns.remove(key);
+    }
+}
+
 pub fn record_tool_event(
     sid: &str,
     tool_name: &str,
@@ -222,21 +241,15 @@ pub fn record_tool_event(
         .cloned()
         .unwrap_or_default();
 
+    let mut burn_streaks = state.get("burn_streaks").and_then(Value::as_object).cloned().unwrap_or_default();
+    let heredoc_counts = state.get("heredoc_counts").and_then(Value::as_object).cloned().unwrap_or_default();
+
     let fail_count = if is_error {
         let c = fail_streaks.get(&key).and_then(|v| v.as_i64()).unwrap_or(0) + 1;
         fail_streaks.insert(key.clone(), json!(c));
         c
     } else {
-        let low_tool = tool_name.to_ascii_lowercase();
-        if matches!(
-            low_tool.as_str(),
-            "edit_file" | "write_file" | "edit" | "write" | "multiedit" | "apply_patch"
-        ) || is_shell_edit(tool_name, args)
-        {
-            fail_streaks.clear();
-        } else {
-            fail_streaks.remove(&key);
-        }
+        reset_success(tool_name, args, &key, &mut fail_streaks, &mut burn_streaks);
         0
     };
     while fail_streaks.len() > 50 {
@@ -247,6 +260,8 @@ pub fn record_tool_event(
         }
     }
     state.insert("fail_streaks".into(), Value::Object(fail_streaks));
+    state.insert("burn_streaks".into(), Value::Object(burn_streaks));
+    state.insert("heredoc_counts".into(), Value::Object(heredoc_counts));
 
     let last_nudge_ts = state
         .get("last_nudge_ts")
@@ -275,6 +290,29 @@ pub fn record_tool_event(
 
     atomic_write_json(&p, &Value::Object(state));
     nudge
+}
+
+#[cfg(test)]
+mod success_tests {
+    use super::*;
+
+    #[test]
+    fn successful_read_clears_only_matching_failure_and_burn() {
+        let mut fail = json!({"a": 2, "b": 3}).as_object().unwrap().clone();
+        let mut burn = json!({"a": {"count": 2}, "b": {"count": 3}}).as_object().unwrap().clone();
+        reset_success("Read", &Map::new(), "a", &mut fail, &mut burn);
+        assert_eq!(fail, json!({"b": 3}).as_object().unwrap().clone());
+        assert_eq!(burn, json!({"b": {"count": 3}}).as_object().unwrap().clone());
+    }
+
+    #[test]
+    fn successful_edit_clears_all_failure_and_burn_streaks() {
+        let mut fail = json!({"a": 2, "b": 3}).as_object().unwrap().clone();
+        let mut burn = json!({"a": {"count": 2}, "b": {"count": 3}}).as_object().unwrap().clone();
+        reset_success("Edit", &Map::new(), "a", &mut fail, &mut burn);
+        assert!(fail.is_empty());
+        assert!(burn.is_empty());
+    }
 }
 
 /// Pop and clear a pending loop-guard nudge for `sid`, matching `runtime/loop_guard.py::pop_pending_nudge`.

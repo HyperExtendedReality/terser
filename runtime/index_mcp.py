@@ -25,6 +25,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from collections import defaultdict
 from contextlib import closing
 from io import StringIO
@@ -43,6 +44,23 @@ from runtime.config import atomic_write_json, normalize_workspace, state_home
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "terser-index"
 SERVER_VERSION = "1.2.0"
+_IDENTITY_URI = "terser://runtime/identity"
+_IDENTITY_PID = os.getpid()
+_IDENTITY_INSTANCE = uuid.uuid4().hex
+
+
+def _runtime_identity() -> dict[str, Any]:
+    """Return process-scoped, non-identifying diagnostic metadata.
+
+    The OS process start time is intentionally unknown: module import time is
+    not a reliable substitute. Regenerate the identifier after a fork.
+    """
+    global _IDENTITY_PID, _IDENTITY_INSTANCE
+    if _IDENTITY_PID != os.getpid():
+        _IDENTITY_PID = os.getpid()
+        _IDENTITY_INSTANCE = uuid.uuid4().hex
+    return {"schema_version": 1, "product": SERVER_NAME, "version": SERVER_VERSION,
+            "transport": "stdio", "instance_id": _IDENTITY_INSTANCE, "started_at": None}
 
 _SKIP_DIRS = frozenset({
     ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env",
@@ -64,6 +82,7 @@ _GENERIC_SYM_RE = re.compile(
 _ACTIONS_MENU: dict[str, dict[str, str]] = {
     **index_live.ACTIONS,
     "index_folder": {"args": '{"path": "<abs-path>"}', "desc": "Index or refresh a local repository folder"},
+    "index_python_dependency": {"args": '{"site_packages": "<absolute site-packages>", "distribution": "<installed distribution>", "package": "<top-level package>"}', "desc": "Opt in to indexing an installed Python package's local source without importing it"},
     "list_repos": {"args": "{}", "desc": "List all indexed repositories"},
     "get_file_tree": {"args": '{"repo": "<name>"}', "desc": "List indexed source files in a repo"},
     "get_file_outline": {"args": '{"repo": "<name>", "file_path": "<rel-path>", "overlay_session": "<optional id>"}', "desc": "List symbols & line spans in a file"},
@@ -71,7 +90,7 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     "search_symbols": {"args": '{"repo": "<name>", "query": "<terms>"}', "desc": "Search functions, classes, structs, methods"},
     "get_symbol_source": {"args": '{"repo": "<name>", "symbol_id": "<id>", "start_line": 1, "end_line": 20}', "desc": "Fetch exact symbol source. In Codex order.args, reuse_visible_result=true permits reuse of a verified same-turn result"},
     "get_symbols": {"args": '{"repo": "<name>", "symbol_ids": ["<id>"]}', "desc": "Fetch exact source for multiple symbols"},
-    "search_text": {"args": '{"repo": "<name>", "query": "<text>", "path": "<relative path>", "glob": "<pattern>", "limit": 40, "regex": false, "live": false, "case_sensitive": false, "overlay_session": "<optional id>"}', "desc": "Search indexed files, or use live ripgrep with regex/glob"},
+    "search_text": {"args": '{"repo": "<name>", "query": "<text>", "path": "<relative path>", "glob": "<pattern>", "limit": 40, "regex": false, "live": false, "case_sensitive": false, "auto_glob_correction": true, "overlay_session": "<optional id>"}', "desc": "Search indexed files, or use live ripgrep with regex/glob; common glob mistakes are retried once and reported"},
     "hud": {"args": '{"session_id": "<optional session ID>", "cwd": "<workspace>"}', "desc": "Show Terser session savings and context usage"},
     "get_blast_radius": {"args": '{"repo": "<name>", "symbol": "<name>"}', "desc": "Find files referencing a symbol"},
     "assemble_task_context": {"args": '{"repo": "<name>", "task": "<desc>", "token_budget": 4000}', "desc": "Assemble top matching symbols within a token budget"},
@@ -108,7 +127,7 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     # Repository analysis (runtime/index_analysis.py); any graph/analysis action accepts path_prefix
     "get_hotspots": {"args": '{"repo": "<name>", "days": 90, "limit": 20}', "desc": "Files ranked by git churn x size"},
     "get_symbol_history": {"args": '{"repo": "<name>", "symbol": "<name|id>"}', "desc": "Commits that touched one symbol's lines"},
-    "get_untested_symbols": {"args": '{"repo": "<name>", "include_private": false}', "desc": "Functions/classes never named in any test file"},
+    "get_untested_symbols": {"args": '{"repo": "<name>", "include_private": false}', "desc": "Find functions/classes without a simple-name match in indexed test files (lexical evidence, not coverage)"},
     "get_class_hierarchy": {"args": '{"repo": "<name>", "symbol": "<class>"}', "desc": "Ancestors and descendants of a class, interface, or trait"},
     "find_implementations": {"args": '{"repo": "<name>", "symbol": "<interface|trait>"}', "desc": "Classes and impls that extend or implement a type"},
     "find_similar_symbols": {"args": '{"repo": "<name>", "threshold": 0.8, "symbol": "<optional name|id>", "structural": false}', "desc": "Near-duplicate functions (MinHash token shingles)"},
@@ -119,12 +138,13 @@ _ACTIONS_MENU: dict[str, dict[str, str]] = {
     "import_scip": {"args": '{"repo": "<name>", "path": "index.scip", "source_ref": "<optional compiler-input Git commit>", "position_encoding": "<optional utf-8|utf-16|utf-32 fallback>"}', "desc": "Load compiler occurrences and optionally associate them with the Git snapshot used to index"},
     "preview_rename": {"args": '{"repo": "<name>", "symbol": "<SCIP identity or indexed name>", "new_name": "<identifier>", "stage_session": "<optional unused overlay id>"}', "desc": "Plan a source-verified SCIP rename and optionally stage it in an overlay"},
     "get_framework_routes": {"args": '{"repo": "<name>", "framework": "<optional name>", "path_prefix": "<optional path>", "limit": 50}', "desc": "Identify framework route declarations with source and convention evidence"},
+    "find_cross_repo_contracts": {"args": '{"repo": "<provider>", "repos": ["<consumer>"], "limit": 50}', "desc": "Find candidate HTTP consumers of declared routes across indexed repositories"},
     "get_code_graph": {"args": '{"repo": "<name>", "symbol": "<id or path>", "direction": "both", "depth": 2}', "desc": "Traverse typed dependency edges with source locations and provenance"},
     "get_test_impact": {"args": '{"repo": "<name>", "symbol": "<id>", "depth": 4}', "desc": "Trace indexed tests to a symbol, file, or Git changes when no symbol is supplied"},
     "get_symbol_coverage": {"args": '{"repo": "<name>", "path": "lcov.info", "symbol": "<id>"}', "desc": "Intersect a symbol with line coverage from LCOV or Cobertura"},
     "find_structural_matches": {"args": '{"repo": "<name>", "kind": "call", "name": "<callee>", "language": "<optional parser name>"}', "desc": "Find structural nodes using Python AST or installed tree-sitter grammars"},
     "find_cross_repo_references": {"args": '{"repo": "<name>", "symbol": "<id>", "repos": ["<other>"]}', "desc": "Find references to the same global SCIP identity in other indexed repositories"},
-    "winnow_symbols": {"args": '{"repo": "<name>", "query": "<terms>", "is_test": false, "limit": 20}', "desc": "Multi-axis ranked symbols (text match, fan-in, churn, fan-out, test filter)"},
+    "winnow_symbols": {"args": '{"repo": "<name>", "query": "<terms>", "is_test": false, "filters": [{"field": "kind", "op": "eq", "value": "function"}], "limit": 20}', "desc": "Rank symbols and apply conjunctive typed filters (kind, name, path, complexity, direct_call, decorator); missing call evidence is unknown"},
     # Cross-session Repo Atlas & Co-Change Graph (runtime/repo_atlas.py)
     "repo_atlas": {"args": '{"path": "<optional folder>", "force": false}', "desc": "L0 cached module DAG, file/symbol counts, inter-module import edges, and entrypoints"},
     "module_surface": {"args": '{"module": "<dir>", "path": "<optional folder>", "limit": 40}', "desc": "L1 public API surface plus inbound/outbound cross-module import edges"},
@@ -140,10 +160,20 @@ _CODE_MODE_ACTIONS = frozenset({
 _ANALYSIS_ACTIONS = frozenset({
     "get_hotspots", "get_symbol_history", "get_untested_symbols", "get_class_hierarchy",
     "find_implementations", "find_similar_symbols", "get_symbol_diff", "get_pr_risk_profile",
-    "get_layer_violations", "list_workspaces", "import_scip", "preview_rename", "get_framework_routes",
+    "get_layer_violations", "list_workspaces", "import_scip", "preview_rename", "get_framework_routes", "find_cross_repo_contracts",
     "get_code_graph", "get_test_impact", "get_symbol_coverage",
     "find_structural_matches", "find_cross_repo_references", "winnow_symbols",
 })
+
+# Extra actions (index_openapi, freshness, reach cache, and the optional `index_extra_actions` registry)
+# are listed in the menu without shadowing any built-in action.  See docs/index-core.md.
+_BUILTIN_ACTIONS = frozenset(_ACTIONS_MENU)
+try:
+    from runtime import index_core_actions as _extra_registry_mod
+
+    _ACTIONS_MENU.update(_extra_registry_mod.menu_entries(_BUILTIN_ACTIONS))
+except Exception:  # never block server start on an optional registry
+    pass
 
 
 def index_dir(env: dict[str, str] | None = None) -> Path:
@@ -431,6 +461,7 @@ _TS_NAME_NODES = frozenset({
 })
 _TS_PARSERS: dict[str, Any] = {}
 _TS_DISABLED = object()
+_TS_PARSER_TAG: str | None = None
 
 
 class ParseBudget:
@@ -634,6 +665,10 @@ def _meta_path(slug: str, env: dict[str, str] | None = None) -> Path:
     return index_dir(env) / f"{slug}.meta.json"
 
 
+class AmbiguousRepositoryError(ValueError):
+    """A repository selector matches more than one indexed checkout."""
+
+
 def _resolve_repo_slug(repo: str, *, env: dict[str, str] | None = None) -> tuple[str, dict[str, Any]] | None:
     """Resolve `repo` name/prefix to `(slug, meta_dict)` using tiny `.meta.json` (O(1)).
 
@@ -667,19 +702,28 @@ def _resolve_repo_slug(repo: str, *, env: dict[str, str] | None = None) -> tuple
     exact_meta = idir / f"{repo}.meta.json"
     candidates = [exact_meta] if exact_meta.is_file() else []
     if not candidates:
+        exact_casefold = []
         for p in sorted(idir.glob("*.meta.json")):
             slug = p.name[:-10]  # strip ".meta.json"
-            if slug.lower() == low or slug.lower().startswith(low + "-"):
+            if slug.lower() == low:
+                exact_casefold.append(p)
+            elif slug.lower().startswith(low + "-"):
                 candidates.append(p)
-                break
+        if exact_casefold:
+            candidates = exact_casefold
+    valid = []
     for mp in candidates:
         try:
             m = json.loads(mp.read_text(encoding="utf-8"))
             if isinstance(m, dict) and m.get("source_root"):
-                return str(m.get("repo") or mp.name[:-10]), m
+                valid.append((str(m.get("repo") or mp.name[:-10]), m))
         except Exception:
             continue
-    return None
+    if len(valid) > 1:
+        names = sorted(slug for slug, _ in valid)
+        raise AmbiguousRepositoryError(f"Ambiguous repository `{repo}`; use an exact repository ID: "
+                         + ", ".join(names[:20]) + (" (more omitted)" if len(names) > 20 else ""))
+    return valid[0] if valid else None
 
 
 def repo_slug_for_path(path: str, *, env: dict[str, str] | None = None) -> str:
@@ -717,38 +761,67 @@ def _db_query_file_outline(slug: str, fp: str, *, env: dict[str, str] | None = N
         return None
 
 
-def _db_query_search_symbols(slug: str, terms: list[str], limit: int, *, scope: str = "", env: dict[str, str] | None = None) -> list[dict[str, Any]] | None:
+def _db_query_search_symbols(slug: str, terms: list[str], limit: int, *, scope: str = "", env: dict[str, str] | None = None,
+                             prior: bool = False, info: dict[str, Any] | None = None) -> list[dict[str, Any]] | None:
+    """Identifier-aware BM25 symbol search (see `index_core_ranking`).
+
+    ``TERSER_SYMBOL_RANKER=legacy`` restores the old LIKE 3/1 scorer.  When ``info`` is a dict it
+    receives ``confidence``, ``gap``, ``fuzzy`` and ``total_matches`` for the ranked result.
+    """
     dbp = _db_path(slug, env)
     if not dbp.is_file():
         return None
+    from runtime import index_core_ranking as ranking
+
+    legacy = str((env or os.environ).get("TERSER_SYMBOL_RANKER", "")).lower() == "legacy"
     try:
         with closing(sqlite3.connect(str(dbp), timeout=3.0)) as conn:
             conn.row_factory = sqlite3.Row
             if not terms:
                 return []
+            cols = "id, name, qualified_name, kind, file, start_line, end_line, signature, doc"
+            probes = list(terms) if legacy else ranking.split_terms_for_sql(terms)
             where = " OR ".join(
                 "(lower(name) LIKE ? OR lower(qualified_name) LIKE ? OR lower(signature) LIKE ? OR lower(file) LIKE ?)"
-                for _ in terms
+                for _ in probes
             )
             params: list[str] = []
-            for t in terms:
+            for t in probes:
                 like = f"%{t}%"
                 params.extend([like, like, like, like])
-            rows = conn.execute(
-                f"SELECT id, name, qualified_name, kind, file, start_line, end_line, signature, doc FROM symbols WHERE {where}",
-                params,
-            ).fetchall()
-            scored: list[tuple[int, dict[str, Any]]] = []
-            for r in rows:
-                s = dict(r)
-                if scope and scope != "." and s["file"] != scope and not s["file"].startswith(scope + "/"):
-                    continue
-                hay = f"{s.get('qualified_name','')} {s.get('signature','')} {s.get('file','')}".lower()
-                score = sum(3 if t in s.get("name", "").lower() else (1 if t in hay else 0) for t in terms)
-                if score > 0:
-                    scored.append((score, s))
-            scored.sort(key=lambda x: (-x[0], x[1].get("file", ""), x[1].get("start_line", 0)))
-            return [s for _, s in scored[:limit]]
+
+            def in_scope(s: dict[str, Any]) -> bool:
+                return not (scope and scope != "." and s["file"] != scope and not s["file"].startswith(scope + "/"))
+
+            rows = [dict(r) for r in conn.execute(f"SELECT {cols} FROM symbols WHERE {where}", params).fetchall()]
+            rows = [s for s in rows if in_scope(s)]
+            if legacy:
+                return ranking.legacy_rank(terms, rows, limit)
+            n_docs = int(conn.execute("SELECT count(*) FROM symbols").fetchone()[0] or 0)
+            qtoks = ranking.query_tokens(terms)
+            df = {}
+            for tok in qtoks:
+                like = f"%{tok}%"
+                df[tok] = int(conn.execute(
+                    "SELECT count(*) FROM symbols WHERE lower(name) LIKE ? OR lower(qualified_name) LIKE ?",
+                    (like, like)).fetchone()[0] or 0)
+            pri = None
+            if prior:
+                st = dbp.stat()
+                pri_files = ranking.file_prior(conn, (str(dbp), st.st_mtime_ns))
+                if pri_files:
+                    pri = {str(r["id"]): pri_files.get(str(r["file"]), 0.0) for r in rows}
+            ranked = ranking.rank_rows(terms, rows, limit=limit, df=df, n_docs=max(n_docs, 1), prior=pri,
+                                       raw_query=" ".join(terms))
+            if not ranked["rows"]:
+                # Typos / no substring candidate: bounded scan of the symbol table for a fuzzy pass.
+                pool = [dict(r) for r in conn.execute(
+                    f"SELECT {cols} FROM symbols LIMIT {ranking.MAX_FUZZY_VOCAB}").fetchall()]
+                pool = [s for s in pool if in_scope(s)]
+                ranked = ranking.rank_rows(terms, pool, limit=limit, df=None, n_docs=None, raw_query=" ".join(terms))
+            if info is not None:
+                info.update({k: ranked[k] for k in ("confidence", "gap", "fuzzy", "total_matches")})
+            return ranked["rows"]
     except sqlite3.Error:
         return None
 
@@ -907,6 +980,7 @@ def _write_index_db(
     full_refresh: bool = True,
     missing_paths: set[str] | None = None,
     env: dict[str, str] | None = None,
+    extractor_tag: str | None = None,
 ) -> tuple[int, int, set[str]]:
     """Write the repo index. `bodies` maps rel path -> lower-cased text for changed files only;
     unchanged files keep their existing trigram rows."""
@@ -918,6 +992,12 @@ def _write_index_db(
         fts = _content_fts_ready(conn)
         with conn:
             conn.execute("BEGIN IMMEDIATE")
+            if extractor_tag is not None and _extractor_tag() != extractor_tag:
+                raise RuntimeError("Extractor changed during indexing; retry the refresh")
+            if not full_refresh and extractor_tag is not None:
+                stored = conn.execute("SELECT v FROM meta WHERE k='extractor'").fetchone()
+                if stored != (extractor_tag,):
+                    raise RuntimeError("Extractor changed since the full index; retry a full refresh")
             fresh_paths = set(files)
             if full_refresh:
                 before = {r[0] for r in conn.execute("SELECT path FROM files")}
@@ -926,18 +1006,26 @@ def _write_index_db(
                 changed = removed | (fresh_paths - before) | {rel for rel, _ in file_digests}
             else:
                 changed = observed_paths.copy()
-            # Keep a concurrent file update when this worker parsed an older version.
+            # Do not publish a parse superseded by a same-size, same-timestamp edit.
+            parsed_digests = dict(file_digests)
             for rel, mtime, size in file_stats or []:
                 try:
                     current = (Path(source_root) / rel).stat()
                 except OSError:
                     changed.discard(rel)
                     continue
-                if (current.st_mtime_ns, current.st_size) != (mtime, size):
+                if ((current.st_mtime_ns, current.st_size) != (mtime, size)
+                        or (rel in parsed_digests and _current_digest(Path(source_root) / rel) != parsed_digests[rel])):
                     changed.discard(rel)
             for rel in missing_paths or ():
                 if (Path(source_root) / rel).is_file():
                     changed.discard(rel)
+            previous_tag = conn.execute("SELECT v FROM meta WHERE k='extractor'").fetchone()
+            if full_refresh and extractor_tag is not None and previous_tag != (extractor_tag,):
+                # Do not publish a new global tag while retaining rows from the
+                # previous extractor because a file changed during parsing.
+                if any(rel not in changed for rel, _ in file_digests):
+                    raise RuntimeError("Source changed during extractor refresh; retry indexing")
             if not changed and conn.execute("SELECT 1 FROM meta WHERE k='repo'").fetchone():
                 return conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0], changed
             conn.execute("CREATE TEMP TABLE changed_paths (path TEXT PRIMARY KEY)")
@@ -954,7 +1042,7 @@ def _write_index_db(
             meta = [("indexed_at", str(round(time.time(), 1)))]
             if full_refresh:
                 meta.extend([
-                    ("repo", slug), ("source_root", source_root), ("extractor", _extractor_tag()),
+                    ("repo", slug), ("source_root", source_root), ("extractor", extractor_tag or _extractor_tag()),
                     ("fts_engine", "trigram" if fts else f"unavailable:{sqlite3.sqlite_version}"),
                 ])
             conn.executemany("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", meta)
@@ -1083,8 +1171,8 @@ def _text_candidates(
 ) -> list[str]:
     """Return `files` (order kept) that may contain `needle` (case-insensitive).
 
-    Lossless pre-filter: a file is skipped only when its on-disk (mtime_ns, size) still
-    equals the indexed version AND the lower-cased trigram body lacks the needle.
+    A non-matching file is skipped only when its current content digest matches
+    the indexed version. This adds file reads but catches restored timestamps.
     Anything unindexed, changed, or unverifiable is always kept for a real scan.
     """
     low = needle.lower()
@@ -1098,18 +1186,24 @@ def _text_candidates(
             conn.execute("BEGIN")
             if not _content_fts_ready(conn):
                 return files
-            stats = {
-                str(r[0]): (int(r[1]), int(r[2]))
-                for r in conn.execute("SELECT path, mtime_ns, size FROM file_stats").fetchall()
-            }
+            digests = {str(path): str(digest) for path, digest in
+                       conn.execute("SELECT path, digest FROM file_digests").fetchall()}
             phrase = '"' + low.replace('"', '""') + '"'
             matched = {str(r[0]) for r in conn.execute(
                 "SELECT path FROM content_fts WHERE content_fts MATCH ?", (phrase,)
             ).fetchall()}
     except sqlite3.Error:
         return files
-    current = _file_stats(root, [rel for rel in files if rel not in matched and rel in stats])
-    return [rel for rel in files if rel not in current or _fingerprint(current[rel]) != stats[rel]]
+    return [rel for rel in files if rel in matched or rel not in digests
+            or _current_digest(root / rel) != digests[rel]]
+
+
+def _current_digest(file_path: Path) -> str | None:
+    """Hash indexable content; uncertainty forces a scan or reparse."""
+    try:
+        return hashlib.sha256(_read_indexable_file(file_path)).hexdigest()
+    except (OSError, ValueError):
+        return None
 
 
 def _read_indexable_file(file_path: Path) -> bytes:
@@ -1199,16 +1293,76 @@ _PREFETCH_BATCH = 32
 _EXTRACTOR_VERSION = 1
 
 
-def _extractor_tag() -> str:
-    has_ts = False
-    if not os.environ.get("TERSER_DISABLE_TREE_SITTER"):
+def _parser_package_fingerprint(spec: Any) -> str:
+    """Hash installed parser code and grammars, including same-version replacements."""
+    roots = list(spec.submodule_search_locations or ())
+    files: list[tuple[str, Path]] = []
+    for root_name in sorted(roots):
+        root = Path(root_name)
         try:
-            import importlib.util
+            files.extend((p.relative_to(root).as_posix(), p) for p in root.rglob('*')
+                         if p.is_file() and '__pycache__' not in p.parts
+                         and p.suffix.lower() not in ('.pyc', '.pyo'))
+        except OSError:
+            return 'unreadable'
+    if not roots and spec.origin and spec.origin not in ('built-in', 'frozen'):
+        files.append((Path(spec.origin).name, Path(spec.origin)))
+    digest = hashlib.sha256()
+    try:
+        for name, path in sorted(files, key=lambda item: (item[0], str(item[1]))):
+            digest.update(name.encode('utf-8', errors='surrogatepass'))
+            digest.update(b'\0')
+            with path.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            digest.update(b'\0')
+    except OSError:
+        return 'unreadable'
+    return digest.hexdigest()
 
-            has_ts = importlib.util.find_spec("tree_sitter_language_pack") is not None
-        except (ImportError, ValueError):
-            has_ts = False
-    return f"v{_EXTRACTOR_VERSION}-{'ts' if has_ts else 're'}"
+
+def _extractor_tag() -> str:
+    import importlib.metadata
+    import importlib.util
+
+    # Python's AST and the extractor implementation are parser inputs too.
+    # Hash the installed module so source upgrades need not rely solely on a
+    # manually bumped version, including editable installations.
+    packages = [f"python:{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"]
+    try:
+        packages.append(f"implementation:{hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}")
+    except OSError:
+        packages.append("implementation:unreadable")
+    if not os.environ.get("TERSER_DISABLE_TREE_SITTER"):
+        for module, distribution in (("tree_sitter", "tree-sitter"),
+                                     ("tree_sitter_language_pack", "tree-sitter-language-pack")):
+            try:
+                spec = importlib.util.find_spec(module)
+                if spec is None:
+                    packages.append(f"{distribution}:missing")
+                else:
+                    try:
+                        version = importlib.metadata.version(distribution)
+                    except importlib.metadata.PackageNotFoundError:
+                        version = "unknown"
+                    packages.append(f"{distribution}:{version}:{_parser_package_fingerprint(spec)}")
+            except (ImportError, ValueError):
+                packages.append(f"{distribution}:missing")
+    else:
+        packages.append("tree-sitter:disabled")
+    # Native extraction can also populate the index. A changed binary must not
+    # leave old records mixed with results produced by the new extractor.
+    for name in (("terser-exec.exe", "terser-fast.exe") if os.name == "nt"
+                 else ("terser-exec", "terser-fast")):
+        binary = _PLUGIN_ROOT / "bin" / name
+        try:
+            if binary.is_file():
+                packages.append(f"{name}:{hashlib.sha256(binary.read_bytes()).hexdigest()}")
+                break
+        except OSError:
+            packages.append(f"{name}:unreadable")
+            break
+    return f"v{_EXTRACTOR_VERSION}-" + ";".join(packages)
 
 
 def _load_parse_input(job: tuple[str, str]) -> tuple[str, str, str, tuple[int, int] | None]:
@@ -1243,6 +1397,9 @@ def _index_workers(job_count: int, env: dict[str, str] | None) -> int:
     e = env if env is not None else os.environ
     raw = str(e.get("TERSER_INDEX_WORKERS") or "").strip()
     if raw.isdigit() and job_count >= _PARALLEL_MIN_FILES:
+        from runtime.cpu_pressure import high_cpu_pressure
+        if high_cpu_pressure(e):
+            return 1
         return max(1, min(32, int(raw)))
     return 1
 
@@ -1356,7 +1513,7 @@ def _list_source_files_raw(root: Path, _depth: int = 0, *, snapshot: dict | None
     return sorted(files)
 
 
-def _load_existing_rows(slug: str, env: dict[str, str] | None) -> dict[str, tuple[int, int]]:
+def _load_existing_rows(slug: str, env: dict[str, str] | None) -> dict[str, tuple[int, int, str]]:
     """Load fingerprints only. SQLite retains rows for unchanged files."""
     dbp = _db_path(slug, env)
     if not dbp.is_file():
@@ -1370,8 +1527,8 @@ def _load_existing_rows(slug: str, env: dict[str, str] | None) -> dict[str, tupl
                 status = conn.execute("SELECT v FROM meta WHERE k = 'fts_engine'").fetchone()
                 if status != (f"unavailable:{sqlite3.sqlite_version}",):
                     return {}  # Backfill when the SQLite build gains trigram support.
-            return {path: (int(mtime), int(size)) for path, mtime, size in conn.execute(
-                "SELECT s.path, s.mtime_ns, s.size FROM file_stats s JOIN file_digests d ON d.path = s.path"
+            return {path: (int(mtime), int(size), str(digest)) for path, mtime, size, digest in conn.execute(
+                "SELECT s.path, s.mtime_ns, s.size, d.digest FROM file_stats s JOIN file_digests d ON d.path = s.path"
             )}
     except sqlite3.Error:
         return {}
@@ -1413,10 +1570,89 @@ def _native_scan_repo(root: Path, max_files: int = 5000) -> dict[str, dict[str, 
         return None
 
 
+def _refresh_parser_cache() -> None:
+    global _TS_PARSER_TAG
+    parser_tag = _extractor_tag()
+    if parser_tag != _TS_PARSER_TAG:
+        _TS_PARSERS.clear()
+        _TS_PARSER_TAG = parser_tag
+
+
+def index_python_dependency(site_packages: str, distribution: str, package: str, *,
+                            env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Index one explicitly selected installed package without importing its code.
+
+    RECORD establishes ownership, not integrity or lockfile compatibility. Refuse
+    editable installs, namespace sharing and ambiguous or incomplete ownership.
+    """
+    from importlib.metadata import PathDistribution
+
+    if not site_packages or not Path(site_packages).is_absolute():
+        return {"error": "An absolute site-packages directory is required."}
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", package):
+        return {"error": "Select a single top-level Python package name."}
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", distribution):
+        return {"error": "Invalid distribution name."}
+    site = Path(site_packages).resolve()
+    if not site.is_dir():
+        return {"error": "The site-packages directory does not exist."}
+    normalize = lambda value: re.sub(r"[-_.]+", "-", value).lower()
+    matches = []
+    try:
+        entries = list(site.glob("*.dist-info"))
+        if len(entries) > 10000:
+            return {"error": "Too many installed distributions to inspect."}
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            candidate = PathDistribution(entry)
+            name = candidate.metadata.get("Name", "")
+            if normalize(name) == normalize(distribution):
+                matches.append(candidate)
+        if len(matches) != 1:
+            return {"error": "Distribution not found or ambiguous in the selected environment."}
+        dist = matches[0]
+        if dist.read_text("direct_url.json"):
+            try:
+                direct = json.loads(dist.read_text("direct_url.json") or "{}")
+                if direct.get("dir_info", {}).get("editable"):
+                    return {"error": "Editable installations require explicit source indexing."}
+            except (ValueError, AttributeError):
+                return {"error": "Invalid installation metadata."}
+        records = dist.files
+        if records is None or len(records) > 100000:
+            return {"error": "Complete bounded RECORD metadata is required."}
+        owned = {str(item).replace("\\", "/") for item in records}
+        root = site / package
+        if root.is_symlink() or not root.is_dir() or root.resolve().parent != site:
+            return {"error": "Package is missing, binary-only, or resolves outside site-packages."}
+        candidates = _list_source_files(root)
+        if not candidates or len(candidates) > 5000:
+            return {"error": "Package has no indexable sources or exceeds the 5000-file limit."}
+        for rel in candidates:
+            source = root / rel
+            if source.is_symlink() or not source.resolve().is_relative_to(root.resolve()):
+                return {"error": "Package source contains an unsafe symlink."}
+            if f"{package}/{rel}" not in owned:
+                return {"error": "Package contains source not owned by this distribution; namespace sharing is unsupported."}
+        result = index_folder(str(root), env=env, max_files=5000)
+        if "error" not in result and "skipped" not in result:
+            result["dependency"] = {"distribution": dist.metadata.get("Name"), "version": dist.version,
+                                    "origin": str(root), "site_packages": str(site),
+                                    "ownership": "installed RECORD (not integrity-verified)",
+                                    "lockfile_match": "not checked"}
+        return result
+    except (OSError, ValueError, KeyError) as exc:
+        return {"error": f"Cannot inspect installation metadata: {type(exc).__name__}"}
+
+
 def index_folder(path: str, *, env: dict[str, str] | None = None, max_files: int | None = None) -> dict[str, Any]:
     root = Path(os.path.expanduser(path)).resolve()
     if not root.is_dir():
         return {"error": f"Directory not found: {path}"}
+
+    _refresh_parser_cache()
+    extractor_tag = _extractor_tag()
 
     slug = _repo_slug(root)
     observed_paths = set(_db_query_files(slug, env=env) or [])
@@ -1426,7 +1662,7 @@ def index_folder(path: str, *, env: dict[str, str] | None = None, max_files: int
     if max_files is not None and len(rels) > max_files:
         return {"repo": slug, "skipped": "file_limit", "files": len(rels)}
 
-    # Incremental: reuse rows for files whose (mtime_ns, size) still match the indexed version.
+    # Incremental: verify bytes before reusing rows, even when timestamps match.
     reused: set[str] = set()
     to_parse: list[str] = []
     current.update(_file_stats(root, [rel for rel in rels if rel in existing and rel not in current]))
@@ -1435,14 +1671,14 @@ def index_folder(path: str, *, env: dict[str, str] | None = None, max_files: int
         if prev is not None:
             if current.get(rel) is None:
                 continue
-            if prev == _fingerprint(current[rel]):
+            if prev[:2] == _fingerprint(current[rel]) and _current_digest(root / rel) == prev[2]:
                 reused.add(rel)
                 continue
         to_parse.append(rel)
 
     parsed: dict[str, Any] = {}
     remaining_to_parse = list(to_parse)
-    if len(to_parse) >= 20 and _get_treesitter_parser(".rs") is None:
+    if len(to_parse) >= 20 and _ts_parser("rust") is None:
         native_map = _native_scan_repo(root, max_files=max_files or 5000)
         if native_map:
             still_needed: list[str] = []
@@ -1480,7 +1716,7 @@ def index_folder(path: str, *, env: dict[str, str] | None = None, max_files: int
             files.append(rel)
             continue
         res = parsed.get(rel)
-        if res is None:
+        if res is None or res[4] is None:
             continue
         _, f_syms, f_imps, digest, stat, body = res
         files.append(rel)
@@ -1491,12 +1727,16 @@ def index_folder(path: str, *, env: dict[str, str] | None = None, max_files: int
             file_stats.append((rel, stat[0], stat[1]))
             bodies[rel] = body
 
+    if set(rels) != set(files):
+        return {"error": "Some source files could not be indexed; retry the refresh"}
+
     try:
         file_count, symbol_count, _ = _write_index_db(
             slug, str(root), files, symbols, import_edges, file_digests,
             observed_paths=observed_paths, file_stats=file_stats, bodies=bodies, env=env,
+            extractor_tag=extractor_tag,
         )
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
         return {"error": f"Cannot update index for {root}: {exc}"}
     meta = {
         "repo": slug,
@@ -1505,6 +1745,11 @@ def index_folder(path: str, *, env: dict[str, str] | None = None, max_files: int
         "file_count": file_count,
         "symbol_count": symbol_count,
     }
+    try:
+        head = (_git(root, ["rev-parse", "HEAD"]) or "").strip()
+        meta["indexed_head"] = head if len(head) >= 7 else None
+    except Exception:
+        meta["indexed_head"] = None
     atomic_write_json(_meta_path(slug, env), meta)
     # Remove any legacy monolithic `<slug>.json` now superseded by `.db` + `.meta.json`
     try:
@@ -1592,6 +1837,9 @@ def reindex_files(repo: str, paths: list[str], *, env: dict[str, str] | None = N
     """Refresh the queued paths in one transaction, without walking the rest of the index."""
     from runtime import index_analysis, user_filters
 
+    _refresh_parser_cache()
+    extractor_tag = _extractor_tag()
+
     metadata_path = _meta_path(repo, env)
     try:
         meta = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -1600,6 +1848,26 @@ def reindex_files(repo: str, paths: list[str], *, env: dict[str, str] | None = N
             return set()
     except (OSError, KeyError, ValueError, TypeError):
         return set()
+
+    try:
+        with closing(sqlite3.connect(str(_db_path(repo, env)), timeout=5.0)) as conn:
+            stored_tag = conn.execute("SELECT v FROM meta WHERE k='extractor'").fetchone()
+    except sqlite3.Error:
+        return set()
+    if stored_tag != (extractor_tag,):
+        # A per-file refresh cannot safely mix extraction generations. Rebuild
+        # the repository before reporting the requested paths as refreshed.
+        result = index_folder(str(root), env=env)
+        if "error" in result or "skipped" in result:
+            return set()
+        refreshed = set()
+        for path in paths:
+            try:
+                Path(path).resolve().relative_to(root)
+                refreshed.add(path)
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return refreshed
 
     skip, ext = index_analysis.index_rules(root)
     has_ignore = user_filters.ignore_present(str(root), env)
@@ -1648,14 +1916,20 @@ def reindex_files(repo: str, paths: list[str], *, env: dict[str, str] | None = N
         file_count, symbol_count, indexed = _write_index_db(
             repo, str(root), files, symbols, import_edges, file_digests,
             observed_paths=set(relative), file_stats=file_stats, bodies=bodies,
-            full_refresh=False, missing_paths=missing_paths, env=env,
+            full_refresh=False, missing_paths=missing_paths, env=env, extractor_tag=extractor_tag,
         )
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, RuntimeError):
         return set()
     meta.update(file_count=file_count, symbol_count=symbol_count, indexed_at=round(time.time(), 1))
     atomic_write_json(metadata_path, meta)
     for rel in indexed:
         _invalidate_symbol_dedup(repo, rel)
+    try:
+        from runtime import index_core_freshness as _fresh
+
+        _fresh.LEDGER.edited(list(indexed))
+    except Exception:
+        pass
     return {relative[rel] for rel in indexed}
 
 
@@ -1684,27 +1958,7 @@ def reindex_file(file_path: str, *, env: dict[str, str] | None = None) -> bool:
         dbp = _db_path(slug, env)
         if not dbp.is_file():
             continue
-        root = Path(sr)
-        try:
-            rel = fp.relative_to(root).as_posix()
-        except ValueError:
-            continue
-        _, j_syms, j_imps, digest, j_stat, j_body = _parse_job((str(root), rel))
-        if not _update_index_db_file(
-            slug, rel, fp.is_file(), j_syms, set(j_imps), digest, stat=j_stat, body=j_body, env=env,
-        ):
-            return False
-        try:
-            with closing(sqlite3.connect(str(dbp), timeout=3.0)) as conn:
-                f_cnt = int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
-                s_cnt = int(conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0])
-            meta["file_count"] = f_cnt
-            meta["symbol_count"] = s_cnt
-            meta["indexed_at"] = round(time.time(), 1)
-            atomic_write_json(meta_file, meta)
-        except sqlite3.Error:
-            pass
-        return True
+        return bool(reindex_files(slug, [str(fp)], env=env))
 
     # Legacy .json fallback
     for meta_file in idir.glob("*.json"):
@@ -2143,16 +2397,39 @@ def _exec_batch(args: dict[str, Any], *, env: dict[str, str] | None = None) -> d
     if isinstance(queries, str):
         queries = [queries]
     intent = " ".join(str(q) for q in queries if str(q).strip())
+    default_timeout = args.get("timeout")
     blocks: list[str] = []
     failed = 0
     for cmd in commands:
-        sub = {"cwd": args.get("cwd"), "timeout": args.get("timeout"), "limit": args.get("limit"), "intent": intent}
-        if isinstance(cmd, list):
+        # Per-command override object: {argv|command, intent?, timeout?, label?}.
+        sub = {"cwd": args.get("cwd"), "limit": args.get("limit")}
+        sub["timeout"] = default_timeout
+        sub["intent"] = intent
+        if isinstance(cmd, dict):
+            if isinstance(cmd.get("argv"), list) and cmd["argv"]:
+                sub["argv"] = cmd["argv"]
+            elif isinstance(cmd.get("command"), str) and cmd["command"].strip():
+                sub["command"] = cmd["command"]
+            else:
+                failed += 1
+                blocks.append(f"## {str(cmd.get('label') or cmd)[:80]}\nerror: each command needs argv or command")
+                continue
+            if isinstance(cmd.get("intent"), str) and cmd["intent"].strip():
+                sub["intent"] = (intent + " " + cmd["intent"]).strip()
+            if cmd.get("timeout") is not None:
+                sub["timeout"] = cmd["timeout"]
+            label = str(cmd.get("label") or (sub.get("argv") and " ".join(sub["argv"]))
+                          or sub.get("command") or "")[:160]
+        elif isinstance(cmd, list):
             sub["argv"] = cmd
             label = " ".join(str(c) for c in cmd)
+        elif isinstance(cmd, str) and cmd.strip():
+            sub["command"] = cmd
+            label = cmd
         else:
-            sub["command"] = str(cmd)
-            label = str(cmd)
+            failed += 1
+            blocks.append(f"## command {len(blocks) + 1}\nerror: commands must be strings, argv lists, or objects")
+            continue
         res = _exec_filtered(sub, env=env)
         if "error" in res:
             failed += 1
@@ -2505,7 +2782,14 @@ def _action_check_safe(ctx: _GraphCtx, action: str, args: dict[str, Any]) -> dic
         else:
             result.update(verdict="RISKY", reason=f"{len(external)} other files reference it; keep the signature stable.")
     elif action == "check_delete_safe":
-        if total_refs == 0:
+        from runtime import index_core_reach
+
+        cls = index_core_reach.classify_symbol(ctx, name)
+        if total_refs == 0 and cls:
+            result.update(verdict="UNKNOWN", reachability=cls,
+                          reason=f"No textual references, but `{name}` is {cls['class']} ({cls['reason']}): "
+                                 "it may be invoked from outside the index or by name lookup; candidate, not proof.")
+        elif total_refs == 0:
             result.update(verdict="SAFE", reason="No references anywhere besides the definition.")
         else:
             result.update(verdict="UNSAFE", reason=f"{total_refs} reference(s) in {len(ref_files)} file(s) would break.")
@@ -2673,7 +2957,19 @@ def _action_find_dead_code(ctx: _GraphCtx, args: dict[str, Any]) -> dict[str, An
         if counts[name] <= def_counts[name] and not _is_marked(ctx, s):
             dead.append({"id": s.get("id"), "kind": s.get("kind"), "start_line": s.get("start_line"), "end_line": s.get("end_line")})
     dead.sort(key=lambda d: (str(d["id"]),))
-    return {"repo": ctx.slug, "candidates": dead[:limit], "total": len(dead)}
+    out: dict[str, Any] = {"repo": ctx.slug, "candidates": dead[:limit], "total": len(dead)}
+    if args.get("reachability") is not False:
+        from runtime import index_core_reach
+
+        try:
+            reach = index_core_reach.analyze(ctx, include_tests=include_tests)
+            out["reachability"] = {**{k: v for k, v in reach.items() if k not in ("unreachable", "unknown")},
+                                   "unreachable_from_roots": reach["unreachable"][:limit],
+                                   "unreachable_total": len(reach["unreachable"]),
+                                   "unknown": reach["unknown"][:limit], "unknown_total": len(reach["unknown"])}
+        except Exception as exc:  # advisory addition must not break the legacy answer
+            out["reachability"] = {"error": type(exc).__name__}
+    return out
 
 
 def _file_graph(ctx: _GraphCtx) -> dict[str, set[str]]:
@@ -2888,13 +3184,34 @@ def format_graph_response(action: str, p: dict[str, Any]) -> str | None:
     return None
 
 
+def _extra_action_names() -> set[str]:
+    """Names of registered extra actions (guarded: a failing registry yields no actions)."""
+    try:
+        from runtime import index_core_actions
+
+        return {n for n in index_core_actions.registry() if n not in _BUILTIN_ACTIONS}
+    except Exception:
+        return set()
+
+
 def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
+    try:
+        return _dispatch_action(action, args, env=env)
+    except AmbiguousRepositoryError as exc:
+        return {"error": str(exc)}
+
+
+def _dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
     from runtime import index_context
 
     if action in index_context.ACTIONS:
         return index_context.dispatch(action, args, env=env)
     if action in index_live.ACTIONS:
         return index_live.dispatch(action, args, env=env)
+    if action in _extra_action_names():
+        from runtime import index_core_actions
+
+        return index_core_actions.call(action, args, env)
     if action == "hud":
         from runtime import hud
 
@@ -2993,6 +3310,11 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
     if action == "index_folder":
         return index_folder(str(args.get("path") or os.getcwd()), env=env)
 
+    if action == "index_python_dependency":
+        return index_python_dependency(str(args.get("site_packages") or ""),
+                                       str(args.get("distribution") or ""),
+                                       str(args.get("package") or ""), env=env)
+
     if action == "list_repos":
         idir = index_dir(env)
         repos = []
@@ -3075,7 +3397,9 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
             terms = [t for t in re.split(r"\s+", q) if t]
             limit = int(args.get("limit") or 20)
             fresh_state = refresh_on_read(r_slug, r_meta, env=env) if args.get("refresh") else "cached"
-            db_matches = _db_query_search_symbols(r_slug, terms, limit, scope=str(args.get("path") or ""), env=env)
+            rank_info: dict[str, Any] = {}
+            db_matches = _db_query_search_symbols(r_slug, terms, limit, scope=str(args.get("path") or ""), env=env,
+                                                  prior=args.get("importance_prior") is True, info=rank_info)
             if db_matches is not None:
                 shape = detect_query_shape(q_raw)
                 id_hits: list[str] = []
@@ -3097,11 +3421,33 @@ def dispatch_action(action: str, args: dict[str, Any], *, env: dict[str, str] | 
                     size_withheld=int(r_meta.get("size_withheld") or 0),
                     stale=(fresh_state == "too_many_files"),
                 )
-                return {"repo": r_slug, "matches": ordered, "_meta": {**verdict, "freshness": fresh_state}}
+                meta_out = {**verdict, "freshness": fresh_state}
+                if rank_info:
+                    meta_out["ranking"] = {"confidence": rank_info.get("confidence"), "gap": rank_info.get("gap"),
+                                           "total_matches": rank_info.get("total_matches")}
+                    if rank_info.get("fuzzy"):
+                        meta_out["ranking"]["fuzzy_expanded"] = rank_info["fuzzy"]
+                out_payload: dict[str, Any] = {"repo": r_slug, "matches": ordered, "_meta": meta_out}
+                try:
+                    from runtime import index_core_freshness as fresh
+
+                    fresh.annotate(out_payload, fresh.coverage_contract(r_slug, env, meta=r_meta), empty=not ordered)
+                    sess = str(args.get("session_id") or "default")
+                    fresh.LEDGER.served(sess, hashlib.sha1(q.encode()).hexdigest()[:10], ordered,
+                                        fresh.revisions_for(r_slug, [str(m.get("file") or "") for m in ordered], env))
+                except Exception:  # advisory evidence must never fail a search
+                    pass
+                return out_payload
         if action == "get_symbol_source":
             sid = str(args.get("symbol_id") or "")
             db_sym = _db_query_symbol_by_id(r_slug, sid, env=env)
             if db_sym is not None:
+                try:
+                    from runtime import index_core_freshness as _fresh
+
+                    _fresh.LEDGER.fetched(str(args.get("session_id") or "default"), sid)
+                except Exception:
+                    pass
                 return _read_symbol_code(
                     r_meta, db_sym, **source_range,
                     session_id=str(args.get("session_id") or ""),
@@ -3854,9 +4200,7 @@ def _handle_request(req: Any) -> dict[str, Any] | None:
         _CLIENT_COMPAT.clear()
         _CLIENT_COMPAT.update(host_compat.detect_client_compat(params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else None))
         requested = params.get("protocolVersion")
-        caps: dict[str, Any] = {"tools": {}}
-        if _mcp_apps_enabled():
-            caps["resources"] = {}
+        caps: dict[str, Any] = {"tools": {}, "resources": {}}
         result = {
             "protocolVersion": requested if requested in ("2025-11-25", "2025-06-18", "2025-03-26") else PROTOCOL_VERSION,
             "capabilities": caps,
@@ -3865,11 +4209,9 @@ def _handle_request(req: Any) -> dict[str, Any] | None:
     elif method == "tools/list":
         result = {"tools": _active_mcp_tools()}
     elif method == "resources/list":
-        if not _mcp_apps_enabled():
-            result = {"resources": []}
-        else:
-            result = {
-                "resources": [
+        resources = []
+        if _mcp_apps_enabled():
+            resources.extend([
                     {
                         "uri": _HUD_APP_URI,
                         "name": "Terser HUD",
@@ -3877,10 +4219,17 @@ def _handle_request(req: Any) -> dict[str, Any] | None:
                         "mimeType": _HUD_APP_MIME,
                         "_meta": _HUD_APP_META,
                     }
-                ]
-            }
+                ])
+        resources.append({"uri": _IDENTITY_URI, "name": "Terser runtime identity",
+                          "description": "Privacy-preserving process identity for diagnosing restarts.",
+                          "mimeType": "application/json"})
+        result = {"resources": resources}
     elif method == "resources/read":
         uri = params.get("uri")
+        if uri == _IDENTITY_URI:
+            result = {"contents": [{"uri": uri, "mimeType": "application/json",
+                                    "text": json.dumps(_runtime_identity())}]}
+            return {"jsonrpc": "2.0", "id": req_id, "result": result}
         if uri != _HUD_APP_URI or not _mcp_apps_enabled():
             return _rpc_error(req_id, -32602, f"Unknown resource URI: {uri}")
         try:
@@ -3926,11 +4275,19 @@ def _handle_request(req: Any) -> dict[str, Any] | None:
                 return _rpc_error(req_id, -32602, str(exc))
         else:
             try:
-                action, payload = _handle_tool_call(name, arguments)
                 inner = arguments.get("args") if name == "order" else arguments
+                budget = inner.get("session_retrieval_budget") if isinstance(inner, dict) else None
+                if budget is not None:
+                    from runtime import retrieval_budget
+                    retrieval_budget.validate(inner.get("session_id"), budget, inner.get("reset_retrieval_budget", False))
+                action, payload = _handle_tool_call(name, arguments)
                 use_revision = isinstance(inner, dict) and inner.get("reuse_visible_result") is True
                 wire_fmt = str(inner.get("format") or "auto") if isinstance(inner, dict) else "auto"
                 message = format_mcp_response(action, payload, revision=use_revision, fmt=wire_fmt)
+                if budget is not None:
+                    advisory = retrieval_budget.record(inner["session_id"], action, message, budget,
+                                                       reset=inner.get("reset_retrieval_budget", False))
+                    message += "\n\nRetrieval budget advisory: " + json.dumps(advisory, sort_keys=True)
             except ValueError as exc:
                 return _rpc_error(req_id, -32602, str(exc))
             result = {"content": [{"type": "text", "text": message}]}
@@ -4015,7 +4372,26 @@ def main(argv: list[str] | None = None) -> int:
             if not completed:
                 record_failure("index", "", "auto-index", "index_write_error")
         return 0
+    native = _native_binary()
+    if native:
+        import subprocess
+
+        try:
+            return subprocess.call([native, *sys.argv[1:]])
+        except OSError:
+            pass
     return _serve_stdio()
+
+
+def _native_binary() -> str | None:
+    """Locate the Rust MCP front door; None means serve from Python."""
+    if os.environ.get("TERSER_MCP_NATIVE", "1") == "0":
+        return None
+    exe = "terser-mcp.exe" if os.name == "nt" else "terser-mcp"
+    root = Path(__file__).resolve().parent.parent
+    candidates = [os.environ.get("TERSER_MCP_BIN", ""), str(root / "bin" / exe),
+                  str(root / "native" / "terser-mcp" / "target" / "release" / exe)]
+    return next((c for c in candidates if c and os.path.isfile(c)), None)
 
 
 if __name__ == "__main__":

@@ -68,7 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "context_fill_nudges": True,
     "compact_recall": True,
     "workspace_snapshot": True,
-    "memory": False,
+    "memory": True,
     "memory_recall_limit": 4,
     "lean_replies": True,
     "fanout_checkpoint": True,
@@ -85,11 +85,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # PostToolUse oversized output archival (Claude Code & Codex)
     "archive_large_outputs": True,
     "archive_threshold_bytes": 16384,
+    "sensitive_persistence_guard": False,  # Scoped Python persistence safeguards; see README.
     # User-tunable surfaces
     "contextignore": True,             # Deny reads of files matching .contextignore (project + ~/.terser)
     "json_lossy": False,               # Opt-in: drop nulls/empties/trace ids, cut long strings (original archived)
     "web_archive": True,               # Archive large WebFetch pages into sandbox.db and serve an outline + head
     "web_archive_threshold": 12000,    # Characters of compacted page text before archiving kicks in
+    "web_fetch_backend": "auto",       # "auto" (local Firecrawl if reachable, else urllib) | "urllib" (never use Firecrawl)
+    "web_fetch_firecrawl_url": "http://127.0.0.1:3002",  # Loopback only; non-loopback values are ignored
+    "web_fetch_firecrawl_autostart": True,  # Start an installed `firecrawl-local serve` (FIRECRAWL_CLOUD=off) on first fetch
     "code_mode": True,                 # terser-index `run_script` / `code_*` actions (local scripts, only prints return)
 }
 
@@ -162,7 +166,9 @@ def load_config(env: dict[str, str] | None = None) -> dict[str, Any]:
         ("TERSER_CONTEXTIGNORE", "contextignore"),
         ("TERSER_JSON_LOSSY", "json_lossy"),
         ("TERSER_WEB_ARCHIVE", "web_archive"),
+        ("TERSER_SENSITIVE_PERSISTENCE_GUARD", "sensitive_persistence_guard"),
         ("TERSER_CODE_MODE", "code_mode"),
+        ("TERSER_FIRECRAWL_AUTOSTART", "web_fetch_firecrawl_autostart"),
     ):
         v = env.get(env_key)
         if v is not None and v.strip():
@@ -564,3 +570,14 @@ def console_python(executable: str | None = None) -> str:
         if os.path.isfile(path):
             return path
     return exe
+
+
+def estimate_tokens_calibrated(text: str, model: str | None = None, table: dict | None = None) -> int:
+    """Opt-in per-model/content-class estimate; falls back to ``estimate_tokens`` (chars/4)."""
+    try:
+        from runtime import token_estimator
+
+        tbl = table if table is not None else token_estimator.load_table()
+        return token_estimator.estimate(text, model, tbl) if tbl else estimate_tokens(text)
+    except Exception:
+        return estimate_tokens(text)

@@ -1,0 +1,52 @@
+Name:             web-7d9f8b6c5-x2k4p
+Namespace:        prod
+Priority:         0
+Service Account:  web
+Node:             node-3/10.0.3.17
+Start Time:       Tue, 03 Dec 2024 09:12:01 +0000
+Labels:           app=web
+              app.kubernetes.io/part-0=value-0
+              app.kubernetes.io/part-1=value-1
+              app.kubernetes.io/part-2=value-2
+              app.kubernetes.io/part-3=value-3
+              app.kubernetes.io/part-4=value-4
+              app.kubernetes.io/part-5=value-5
+              app.kubernetes.io/part-6=value-6
+              app.kubernetes.io/part-7=value-7
+              app.kubernetes.io/part-8=value-8
+              app.kubernetes.io/part-9=value-9
+              app.kubernetes.io/part-10=value-10
+              app.kubernetes.io/part-11=value-11
+Annotations:      kubectl.kubernetes.io/last-applied-configuration: {"apiVersion":"v1","kind":"Pod","metadata":{"annotations":{},"labels":{"app":"web"},"name":"web"},"spec":{"containers":[{"image":"registry.local/web:1.4.2","name":"web","ports":[{"containerPort":8080}]}]}} padding padding padding padding padding padding
+Status:           Running
+IP:               10.244.3.9
+Containers:
+  web:
+    Container ID:   containerd://abc123
+    Image:          registry.local/web:1.4.2
+    Port:           8080/TCP
+    State:          Running
+      Started:      Tue, 03 Dec 2024 09:12:09 +0000
+    Ready:          True
+    Restart Count:  0
+Conditions:
+  Type              Status
+  Ready             True
+QoS Class:          Burstable
+Node-Selectors:     <none>
+Tolerations:        node.kubernetes.io/not-ready:NoExecute op=Exists for 300s
+                             node.kubernetes.io/taint-0:NoExecute op=Exists for 300s
+                             node.kubernetes.io/taint-1:NoExecute op=Exists for 300s
+                             node.kubernetes.io/taint-2:NoExecute op=Exists for 300s
+                             node.kubernetes.io/taint-3:NoExecute op=Exists for 300s
+                             node.kubernetes.io/taint-4:NoExecute op=Exists for 300s
+                             node.kubernetes.io/taint-5:NoExecute op=Exists for 300s
+Events:
+  Type     Reason     Age   From               Message
+  ----     ------     ----  ----               -------
+  Normal   Scheduled  12m   default-scheduler  Successfully assigned prod/web-7d9f8b6c5-x2k4p to node-3
+  Normal   Pulling    12m   kubelet            Pulling image "registry.local/web:1.4.2"
+  Normal   Pulled     12m   kubelet            Successfully pulled image "registry.local/web:1.4.2" in 3.1s
+  Normal   Created    12m   kubelet            Created container web
+  Normal   Started    12m   kubelet            Started container web
+  Warning  Unhealthy  11m   kubelet            Readiness probe failed: HTTP probe failed with statuscode: 503

@@ -1,0 +1,491 @@
+{
+ "symbols": [
+  {
+   "id": "s1",
+   "name": "parseHttpResponse",
+   "qualified_name": "parseHttpResponse",
+   "kind": "function",
+   "file": "http/client.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def parseHttpResponse(raw)",
+   "doc": ""
+  },
+  {
+   "id": "s2",
+   "name": "parse_http_request",
+   "qualified_name": "parse_http_request",
+   "kind": "function",
+   "file": "http/server.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def parse_http_request(raw)",
+   "doc": ""
+  },
+  {
+   "id": "s3",
+   "name": "HttpClient",
+   "qualified_name": "HttpClient",
+   "kind": "class",
+   "file": "http/client.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "class HttpClient",
+   "doc": ""
+  },
+  {
+   "id": "s4",
+   "name": "load_user_config",
+   "qualified_name": "load_user_config",
+   "kind": "function",
+   "file": "config/loader.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def load_user_config(path)",
+   "doc": ""
+  },
+  {
+   "id": "s5",
+   "name": "LoadConfigFile",
+   "qualified_name": "LoadConfigFile",
+   "kind": "class",
+   "file": "config/files.go",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "func LoadConfigFile(p string)",
+   "doc": ""
+  },
+  {
+   "id": "s6",
+   "name": "save_user_config",
+   "qualified_name": "save_user_config",
+   "kind": "function",
+   "file": "config/loader.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def save_user_config(cfg)",
+   "doc": ""
+  },
+  {
+   "id": "s7",
+   "name": "retry_with_backoff",
+   "qualified_name": "retry_with_backoff",
+   "kind": "function",
+   "file": "util/retry.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def retry_with_backoff(fn, attempts)",
+   "doc": ""
+  },
+  {
+   "id": "s8",
+   "name": "BackoffPolicy",
+   "qualified_name": "BackoffPolicy",
+   "kind": "class",
+   "file": "util/retry.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "class BackoffPolicy",
+   "doc": ""
+  },
+  {
+   "id": "s9",
+   "name": "render_template",
+   "qualified_name": "render_template",
+   "kind": "function",
+   "file": "web/render.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def render_template(name, ctx)",
+   "doc": ""
+  },
+  {
+   "id": "s10",
+   "name": "TemplateRenderer",
+   "qualified_name": "TemplateRenderer",
+   "kind": "class",
+   "file": "web/render.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "class TemplateRenderer",
+   "doc": ""
+  },
+  {
+   "id": "s11",
+   "name": "compute_checksum",
+   "qualified_name": "compute_checksum",
+   "kind": "function",
+   "file": "util/hash.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def compute_checksum(data)",
+   "doc": ""
+  },
+  {
+   "id": "s12",
+   "name": "ChecksumMismatchError",
+   "qualified_name": "ChecksumMismatchError",
+   "kind": "class",
+   "file": "util/hash.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "class ChecksumMismatchError",
+   "doc": ""
+  },
+  {
+   "id": "s13",
+   "name": "open_database_connection",
+   "qualified_name": "open_database_connection",
+   "kind": "function",
+   "file": "db/conn.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def open_database_connection(dsn)",
+   "doc": ""
+  },
+  {
+   "id": "s14",
+   "name": "ConnectionPool",
+   "qualified_name": "ConnectionPool",
+   "kind": "class",
+   "file": "db/pool.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "class ConnectionPool",
+   "doc": ""
+  },
+  {
+   "id": "s15",
+   "name": "acquire_connection",
+   "qualified_name": "acquire_connection",
+   "kind": "function",
+   "file": "db/pool.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def acquire_connection(pool)",
+   "doc": ""
+  },
+  {
+   "id": "s16",
+   "name": "serialize_json_payload",
+   "qualified_name": "serialize_json_payload",
+   "kind": "function",
+   "file": "api/serialize.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def serialize_json_payload(obj)",
+   "doc": ""
+  },
+  {
+   "id": "s17",
+   "name": "JsonEncoder",
+   "qualified_name": "JsonEncoder",
+   "kind": "class",
+   "file": "api/serialize.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "class JsonEncoder",
+   "doc": ""
+  },
+  {
+   "id": "s18",
+   "name": "handle_user_login",
+   "qualified_name": "handle_user_login",
+   "kind": "function",
+   "file": "auth/login.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def handle_user_login(req)",
+   "doc": ""
+  },
+  {
+   "id": "s19",
+   "name": "verify_password_hash",
+   "qualified_name": "verify_password_hash",
+   "kind": "function",
+   "file": "auth/passwords.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def verify_password_hash(pw, h)",
+   "doc": ""
+  },
+  {
+   "id": "s20",
+   "name": "UserSession",
+   "qualified_name": "UserSession",
+   "kind": "class",
+   "file": "auth/session.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "class UserSession",
+   "doc": ""
+  },
+  {
+   "id": "s21",
+   "name": "get",
+   "qualified_name": "get",
+   "kind": "function",
+   "file": "misc/a.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def get(x)",
+   "doc": ""
+  },
+  {
+   "id": "s22",
+   "name": "get_all",
+   "qualified_name": "get_all",
+   "kind": "function",
+   "file": "misc/b.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def get_all()",
+   "doc": ""
+  },
+  {
+   "id": "s23",
+   "name": "test_parse_http_response",
+   "qualified_name": "test_parse_http_response",
+   "kind": "function",
+   "file": "tests/test_http.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def test_parse_http_response()",
+   "doc": ""
+  },
+  {
+   "id": "s24",
+   "name": "format_log_line",
+   "qualified_name": "format_log_line",
+   "kind": "function",
+   "file": "log/format.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def format_log_line(rec)",
+   "doc": ""
+  },
+  {
+   "id": "s25",
+   "name": "LogFormatter",
+   "qualified_name": "LogFormatter",
+   "kind": "class",
+   "file": "log/format.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "class LogFormatter",
+   "doc": ""
+  },
+  {
+   "id": "s26",
+   "name": "flush_cache_entries",
+   "qualified_name": "flush_cache_entries",
+   "kind": "function",
+   "file": "cache/store.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def flush_cache_entries(c)",
+   "doc": ""
+  },
+  {
+   "id": "s27",
+   "name": "CacheStore",
+   "qualified_name": "CacheStore",
+   "kind": "class",
+   "file": "cache/store.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "class CacheStore",
+   "doc": ""
+  },
+  {
+   "id": "s28",
+   "name": "schedule_background_job",
+   "qualified_name": "schedule_background_job",
+   "kind": "function",
+   "file": "jobs/sched.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def schedule_background_job(job)",
+   "doc": ""
+  },
+  {
+   "id": "s29",
+   "name": "JobQueue",
+   "qualified_name": "JobQueue",
+   "kind": "class",
+   "file": "jobs/queue.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "class JobQueue",
+   "doc": ""
+  },
+  {
+   "id": "s30",
+   "name": "parseHttpHeaders",
+   "qualified_name": "parseHttpHeaders",
+   "kind": "function",
+   "file": "http/headers.py",
+   "start_line": 1,
+   "end_line": 5,
+   "signature": "def parseHttpHeaders(raw)",
+   "doc": ""
+  }
+ ],
+ "queries": [
+  {
+   "query": "parse http response",
+   "relevant": [
+    "s1"
+   ]
+  },
+  {
+   "query": "http response",
+   "relevant": [
+    "s1",
+    "s23"
+   ]
+  },
+  {
+   "query": "parseHttpResponse",
+   "relevant": [
+    "s1"
+   ]
+  },
+  {
+   "query": "load config",
+   "relevant": [
+    "s4",
+    "s5"
+   ]
+  },
+  {
+   "query": "user config",
+   "relevant": [
+    "s4",
+    "s6"
+   ]
+  },
+  {
+   "query": "backoff retry",
+   "relevant": [
+    "s7",
+    "s8"
+   ]
+  },
+  {
+   "query": "render template",
+   "relevant": [
+    "s9",
+    "s10"
+   ]
+  },
+  {
+   "query": "checksum",
+   "relevant": [
+    "s11",
+    "s12"
+   ]
+  },
+  {
+   "query": "connection pool",
+   "relevant": [
+    "s14",
+    "s15"
+   ]
+  },
+  {
+   "query": "json serialize",
+   "relevant": [
+    "s16",
+    "s17"
+   ]
+  },
+  {
+   "query": "user login",
+   "relevant": [
+    "s18"
+   ]
+  },
+  {
+   "query": "password hash",
+   "relevant": [
+    "s19"
+   ]
+  },
+  {
+   "query": "log format",
+   "relevant": [
+    "s24",
+    "s25"
+   ]
+  },
+  {
+   "query": "cache flush",
+   "relevant": [
+    "s26"
+   ]
+  },
+  {
+   "query": "background job",
+   "relevant": [
+    "s28"
+   ]
+  },
+  {
+   "query": "job queue",
+   "relevant": [
+    "s29"
+   ]
+  },
+  {
+   "query": "retri backof",
+   "relevant": [
+    "s7"
+   ]
+  },
+  {
+   "query": "pasre http",
+   "relevant": [
+    "s1",
+    "s2"
+   ]
+  },
+  {
+   "query": "chekcsum",
+   "relevant": [
+    "s11"
+   ]
+  },
+  {
+   "query": "templete render",
+   "relevant": [
+    "s9",
+    "s10"
+   ]
+  },
+  {
+   "query": "http headers",
+   "relevant": [
+    "s30"
+   ]
+  },
+  {
+   "query": "session",
+   "relevant": [
+    "s20"
+   ]
+  },
+  {
+   "query": "LoadConfigFile",
+   "relevant": [
+    "s5"
+   ]
+  },
+  {
+   "query": "get_all",
+   "relevant": [
+    "s22"
+   ]
+  }
+ ]
+}

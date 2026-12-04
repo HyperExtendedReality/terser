@@ -7,7 +7,8 @@ Installs Terser cleanly and reversibly into:
   - Codex                        (--codex)       -> prepares a local marketplace and migrates legacy global entries
   - opencode                     (--opencode)    -> ~/.config/opencode/plugins/terser.js
   - Cursor                       (--cursor)      -> merges ~/.cursor/hooks.json and ~/.cursor/mcp.json
-  - Host health check            (--doctor)      -> with --opencode and/or --cursor
+  - Kiro                         (--kiro)       -> merges the terser-index MCP server into ~/.kiro/settings/mcp.json
+  - Host health check            (--doctor)      -> with --opencode, --cursor and/or --kiro
   - All three                    (--all)
   - Standalone dist bundles      (--build-dist)  -> dist/antigravity, dist/claude-codex, dist/codex
 
@@ -218,7 +219,15 @@ def build_native() -> Path | None:
     if not cargo or not manifest.is_file():
         return None
     print(f"[Native] Building Rust hot-path accelerator ({manifest})...")
-    proc = subprocess.run([cargo, "build", "--release", "--manifest-path", str(manifest)])
+    command = [cargo, "build", "--release", "--manifest-path", str(manifest)]
+    if str(PLUGIN_ROOT) not in sys.path:
+        sys.path.insert(0, str(PLUGIN_ROOT))
+    from runtime.cpu_pressure import high_cpu_pressure
+    # Respect explicit Cargo job settings; do not affect arbitrary user builds.
+    if not os.environ.get("CARGO_BUILD_JOBS") and high_cpu_pressure():
+        command.extend(["--jobs", "1"])
+        print("[Native] High CPU pressure: using one build job.")
+    proc = subprocess.run(command)
     if proc.returncode != 0:
         print("[Native] Cargo build failed — falling back to pure Python.")
         return None
@@ -234,6 +243,10 @@ def build_native() -> Path | None:
         exec_dest = _exec_bin_path(PLUGIN_ROOT)
         shutil.copy2(built_exec, exec_dest)
         print(f"  Installed native exec binary at {exec_dest} ({exec_dest.stat().st_size:,} B)")
+    pressure_name = "terser-pressure.exe" if os.name == "nt" else "terser-pressure"
+    pressure_bin = built.parent / pressure_name
+    if pressure_bin.is_file():
+        shutil.copy2(pressure_bin, dest.parent / pressure_name)
     return dest
 
 
@@ -253,6 +266,43 @@ def ensure_native(*, force_rebuild: bool = False) -> Path | None:
         return downloaded
     print("[Native] Rust hot-path unavailable (no cargo / offline) — using pure-Python fallback.")
     return None
+
+
+def install_firecrawl(*, dry_run: bool = False) -> bool:
+    """Optional: build firecrawl-local from crates.io so fetch_and_index can use it locally.
+
+    Needs a Rust toolchain and a C compiler. Never fatal: without cargo this prints the
+    manual steps and returns False.
+    """
+    sys.path.insert(0, str(PLUGIN_ROOT))
+    from runtime import firecrawl_local
+
+    if firecrawl_local.binary():
+        print("[Firecrawl] firecrawl-local already installed.")
+        return True
+    cargo = shutil.which("cargo")
+    if not cargo:
+        print("[Firecrawl] cargo not found; skipping. To enable the optional local backend, install Rust "
+              "(https://rustup.rs) then run: cargo install firecrawl-local   (or rerun with --firecrawl)")
+        return False
+    cmd = [cargo, "install", "firecrawl-local"]
+    if dry_run:
+        print("[Firecrawl] would run: " + " ".join(cmd))
+        return True
+    print("[Firecrawl] building firecrawl-local from crates.io (this can take several minutes)...")
+    try:
+        done = subprocess.run(cmd, check=False, timeout=1800)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[Firecrawl] install failed ({type(exc).__name__}); fetch_and_index keeps using the built-in parser.",
+              file=sys.stderr)
+        return False
+    if done.returncode != 0:
+        print("[Firecrawl] cargo install failed; fetch_and_index keeps using the built-in parser. "
+              "A C compiler is required.", file=sys.stderr)
+        return False
+    print("[Firecrawl] installed. It starts automatically on first fetch_and_index "
+          "(loopback only, FIRECRAWL_CLOUD=off). Install Chrome/Chromium for JS-rendered pages.")
+    return True
 
 
 def _build_antigravity_hooks(plugin_dir: Path, python_exe: str, *, use_native: bool = True) -> dict[str, Any]:
@@ -615,6 +665,16 @@ def build_codex_marketplace(target: Path, *, use_native: bool = True) -> Path:
         staged.unlink(missing_ok=True)
         staged.with_name(staged.name + ".codex-exec-v1").unlink(missing_ok=True)
 
+    # The indexer and pressure gate look for their own executables, not for the
+    # Codex-named hook binary. Preserve those accelerators in Codex bundles too.
+    for name in (_exec_bin_name(), "terser-pressure.exe" if os.name == "nt" else "terser-pressure"):
+        source, destination = PLUGIN_ROOT / "bin" / name, bundle / "bin" / name
+        if use_native and source.is_file():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+        else:
+            destination.unlink(missing_ok=True)
+
     market = target / ".agents" / "plugins" / "marketplace.json"
     market.parent.mkdir(parents=True, exist_ok=True)
     market.write_text(json.dumps({
@@ -723,7 +783,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--claude", action="store_true", help="Print Claude Code plugin install/update commands")
     ap.add_argument("--opencode", action="store_true", help="Install/update the opencode plugin (~/.config/opencode/plugins/terser.js)")
     ap.add_argument("--cursor", action="store_true", help="Merge terser hooks + terser-index MCP into ~/.cursor/hooks.json and mcp.json")
-    ap.add_argument("--doctor", action="store_true", help="Check selected Antigravity, Codex, OpenCode, or Cursor installations")
+    ap.add_argument("--kiro", action="store_true", help="Merge the terser-index MCP server into ~/.kiro/settings/mcp.json")
+    ap.add_argument("--doctor", action="store_true", help="Check selected Antigravity, Codex, OpenCode, Cursor, or Kiro installations")
     ap.add_argument("--all", action="store_true", help="Install/configure for Antigravity 2.0, Codex, and Claude Code")
     ap.add_argument("--build-dist", action="store_true", help="Build standalone dist/ bundles for all 3 platforms")
     ap.add_argument("--build-native", action="store_true", help="Force-rebuild the Rust hot-path accelerator (bin/terser-fast)")
@@ -731,13 +792,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bump", choices=("patch", "minor"), default=None, help="Bump version across all manifests so Claude/Codex plugin caches refresh cleanly")
     ap.add_argument("--uninstall", action="store_true", help="Uninstall from selected targets")
     ap.add_argument("--dry-run", action="store_true", help="Preview changes without writing")
+    ap.add_argument("--firecrawl", action="store_true", help="Install the optional local Firecrawl backend (cargo install firecrawl-local); also attempted by --all when cargo exists")
+    ap.add_argument("--no-firecrawl", action="store_true", help="Do not attempt the optional Firecrawl install with --all")
     ap.add_argument("--statusline", action="store_true", help="Set Terser as the Claude Code status line (only if none is set)")
     args = ap.parse_args(argv)
 
     if not any((args.antigravity, args.codex, args.claude, args.all, args.build_dist, args.build_native, args.bump,
-                args.opencode, args.cursor, args.statusline, args.doctor)):
+                args.opencode, args.cursor, args.kiro, args.statusline, args.doctor, args.firecrawl)):
         ap.print_help()
         return 0
+
+    if (args.firecrawl or (args.all and not args.no_firecrawl)) and not args.uninstall and not args.doctor:
+        install_firecrawl(dry_run=args.dry_run)  # optional and non-fatal
 
     if args.doctor:
         sys.path.insert(0, str(PLUGIN_ROOT))
@@ -758,14 +824,14 @@ def main(argv: list[str] | None = None) -> int:
             staged = _CODEX_MARKETPLACE / "terser"
             root = staged if staged.is_dir() else PLUGIN_ROOT
             ok = codex_doctor.run(root, os.getcwd()) and ok
-        for host, on in (("opencode", args.opencode), ("cursor", args.cursor)):
+        for host, on in (("opencode", args.opencode), ("cursor", args.cursor), ("kiro", args.kiro)):
             if on:
                 ok = host_install.doctor(host, python_exe) and ok
-        if not (args.antigravity or args.codex or args.all or args.opencode or args.cursor):
+        if not (args.antigravity or args.codex or args.all or args.opencode or args.cursor or args.kiro):
             ap.error("--doctor requires a supported host")
         return 0 if ok else 1
 
-    if args.opencode or args.cursor:
+    if args.opencode or args.cursor or args.kiro:
         sys.path.insert(0, str(PLUGIN_ROOT))
         from runtime import host_install
 
@@ -781,6 +847,11 @@ def main(argv: list[str] | None = None) -> int:
                     host_install.uninstall_cursor(dry_run=args.dry_run)
                 else:
                     host_install.install_cursor(python_exe, dry_run=args.dry_run, use_native=not args.no_native)
+            if args.kiro:
+                if args.uninstall:
+                    host_install.uninstall_kiro(dry_run=args.dry_run)
+                else:
+                    host_install.install_kiro(python_exe, dry_run=args.dry_run)
         except (OSError, ValueError) as exc:
             print(f"[Hosts] {exc}", file=sys.stderr)
             return 1

@@ -1,0 +1,22 @@
+NAME: web
+LAST DEPLOYED: Tue Dec  3 09:10:11 2024
+NAMESPACE: default
+STATUS: deployed
+REVISION: 1
+TEST SUITE: None
+NOTES:
+1. Get the application URL by running these commands:
+  0. Step 0: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8000
+  1. Step 1: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8001
+  2. Step 2: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8002
+  3. Step 3: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8003
+  4. Step 4: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8004
+  5. Step 5: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8005
+  6. Step 6: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8006
+  7. Step 7: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8007
+  8. Step 8: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8008
+  9. Step 9: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8009
+  10. Step 10: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8010
+  11. Step 11: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8011
+  12. Step 12: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8012
+  13. Step 13: export POD_NAME=$(kubectl get pods --namespace default -l app=web -o name) && echo https://127.0.0.1:8013

@@ -229,7 +229,10 @@ def _branch_action(action: str, scope: tuple[str, str, str], args: dict[str, Any
 def dispatch(action: str, args: dict[str, Any], *, env: dict[str, str] | None = None) -> dict[str, Any]:
     from runtime import index_analysis, index_mcp, user_filters
 
-    resolved = index_mcp._resolve_repo_slug(str(args.get("repo") or ""), env=env)
+    try:
+        resolved = index_mcp._resolve_repo_slug(str(args.get("repo") or ""), env=env)
+    except index_mcp.AmbiguousRepositoryError as exc:
+        return {"error": str(exc)}
     if resolved is None:
         return {"error": "Repository is not indexed. Call index_folder first."}
     repo, metadata = resolved

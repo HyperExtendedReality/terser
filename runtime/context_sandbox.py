@@ -18,10 +18,14 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import json
+import base64
+import math
 import os
 import re
 import sqlite3
 import time
+import uuid
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -33,6 +37,7 @@ _MAX_TOTAL_BYTES = 50 * 1024 * 1024  # 50 MB total archive cap
 _CHUNK_LINES = 30
 _CHUNK_OVERLAP = 2
 _MAX_BLOCK_LINES = 80
+_MAX_CHUNK_BYTES = 8192  # Bound indexed text even for minified or single-line output.
 _MAX_SESSION_EVENTS = 200
 _ID_RE = re.compile(r"^[0-9a-f]{6,32}$")
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
@@ -110,7 +115,9 @@ def redact_text(text: str, *, is_command: bool = False) -> str:
 
         return redaction.redact(text, command=is_command)
     except Exception:
-        return _FALLBACK_SECRET_RE.sub("[REDACTED]", text)
+        # Never persist input when the centralized privacy filter fails: the
+        # credential-only fallback cannot detect private regions reliably.
+        return "[Content withheld: redaction unavailable]"
 
 
 def _chunk_lines(lines: list[str]) -> list[tuple[int, int, str]]:
@@ -128,7 +135,21 @@ def _chunk_lines(lines: list[str]) -> list[tuple[int, int, str]]:
         if cur:
             body = "\n".join(cur)
             if body.strip():
-                chunks.append((cur_start, end_line, body))
+                # Split encoded bytes only on UTF-8 boundaries.  Line labels refer
+                # to the original output, including when a line spans chunks;
+                # the complete redacted output remains stored independently.
+                from runtime.archive_chunks import split_utf8
+
+                line = cur_start
+                for data_piece in split_utf8(body.encode("utf-8"), _MAX_CHUNK_BYTES):
+                    piece = data_piece.decode("utf-8", errors="replace")
+                    newlines = piece.count("\n")
+                    last_line = line + newlines - int(piece.endswith("\n"))
+                    # A whitespace-only fragment can sit between meaningful
+                    # fragments of one long line. Keep it so byte-splitting
+                    # never removes content from an indexed block.
+                    chunks.append((line, min(end_line, last_line), piece))
+                    line += newlines
             cur = []
 
     for idx, line in enumerate(lines, start=1):
@@ -309,6 +330,14 @@ def _connect(env: dict[str, str] | None = None) -> sqlite3.Connection:
     )
     has_fts = _ensure_fts_table(conn)
     _ensure_blob_session_column(conn)
+    _ensure_blob_references(conn)
+    conn.execute("CREATE TABLE IF NOT EXISTS archive_occurrences (blob_id TEXT NOT NULL, session_id TEXT NOT NULL, workspace TEXT NOT NULL, command TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY(blob_id, session_id, workspace, command))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_archive_occurrences_scope ON archive_occurrences(workspace, session_id, created_at DESC)")
+    conn.execute("CREATE TABLE IF NOT EXISTS archive_purge_barriers (scope TEXT NOT NULL, value TEXT NOT NULL, cutoff REAL NOT NULL, PRIMARY KEY(scope, value))")
+    conn.execute("CREATE TABLE IF NOT EXISTS archive_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS archive_spool_watermark (id INTEGER PRIMARY KEY CHECK(id = 1), cutoff REAL NOT NULL)")
+    # Durable event identities: a replayed spool item (crash after commit, before claim removal) is a no-op.
+    conn.execute("CREATE TABLE IF NOT EXISTS spool_applied (eid TEXT PRIMARY KEY, applied_at REAL NOT NULL)")
     has_tri = _ensure_trigram_table(conn)
     ver_row = conn.execute("PRAGMA schema_version").fetchone()
     if ver_row is not None:
@@ -326,6 +355,26 @@ def _ensure_blob_session_column(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE blobs ADD COLUMN session_id TEXT DEFAULT ''")
     except sqlite3.Error:
         pass
+
+
+def _ensure_blob_references(conn: sqlite3.Connection) -> None:
+    """Migrate legacy ownership conservatively: older deduplication lost prior owners."""
+    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='blob_references'").fetchone()
+    with conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS blob_references (blob_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (blob_id, session_id))")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_blob_references_session ON blob_references(session_id)")
+        if not exists:
+            conn.execute("INSERT OR IGNORE INTO blob_references SELECT id, COALESCE(session_id, '') FROM blobs")
+            # The old schema recorded only the last owner; retain a legacy pin so
+            # session purge cannot destroy references whose owners are unknowable.
+            conn.execute("INSERT OR IGNORE INTO blob_references SELECT id, char(1) FROM blobs")
+        else:
+            # Repair blobs written by an interrupted migration or an older writer:
+            # a blob with no owner at all gets the same conservative legacy pin.
+            conn.execute(
+                "INSERT OR IGNORE INTO blob_references SELECT id, char(1) FROM blobs "
+                "WHERE id NOT IN (SELECT blob_id FROM blob_references)"
+            )
 
 
 def _ensure_trigram_table(conn: sqlite3.Connection) -> bool:
@@ -401,12 +450,45 @@ def _has_fts5(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _bump_epoch(conn: sqlite3.Connection) -> None:
+    """Advance the archive epoch: any dedup/reference cache keyed to an older one is stale."""
+    conn.execute(
+        "INSERT INTO archive_meta(key, value) VALUES ('epoch', 1) "
+        "ON CONFLICT(key) DO UPDATE SET value = value + 1"
+    )
+
+
+def archive_epoch(env: dict[str, str] | None = None) -> int | None:
+    """Current archive epoch (bumped on delete, expiry, eviction and purge), or None if unknown.
+
+    Callers that cache "this output equals archive X" (duplicate suppression) should
+    store the epoch with the reference and treat a different or unknown value as stale.
+    """
+    try:
+        with closing(_connect(env)) as conn:
+            row = conn.execute("SELECT value FROM archive_meta WHERE key = 'epoch'").fetchone()
+            return int(row[0]) if row else 0
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def archive_available(archive_id: str, env: dict[str, str] | None = None) -> bool:
+    """True when ``archive_id`` can currently be expanded (live, unexpired, readable)."""
+    try:
+        return expand_output(archive_id, start_line=1, end_line=1, env=env) is not None
+    except Exception:
+        return False
+
+
 def _delete_ids(conn: sqlite3.Connection, ids: list[str]) -> None:
     if not ids:
         return
+    _bump_epoch(conn)
     use_fts = _has_fts5(conn)
     use_tri = _has_trigram(conn)
     for oid in ids:
+        conn.execute("DELETE FROM archive_occurrences WHERE blob_id = ?", (oid,))
+        conn.execute("DELETE FROM blob_references WHERE blob_id = ?", (oid,))
         conn.execute("DELETE FROM blobs WHERE id = ?", (oid,))
         if use_fts:
             conn.execute("DELETE FROM chunks_fts WHERE blob_id = ?", (oid,))
@@ -416,10 +498,48 @@ def _delete_ids(conn: sqlite3.Connection, ids: list[str]) -> None:
             conn.execute("DELETE FROM chunks_tri WHERE blob_id = ?", (oid,))
 
 
-def _prune_old(conn: sqlite3.Connection, now: float, max_bytes: int = _MAX_TOTAL_BYTES) -> None:
+def _remove_archive_sidecars(ids: list[str], env: dict[str, str] | None) -> int:
+    """Remove sidecars while the caller holds the database writer lock.
+
+    An absent file is harmless; other errors must propagate so the database
+    transaction retains ownership rather than reporting a successful purge.
+    """
+    removed = 0
+    for directory in (_raw_archives_dir(env), state_home(env) / "archive"):
+        for aid in ids:
+            if not _ID_RE.fullmatch(aid):
+                continue
+            try:
+                (directory / f"{aid}.txt").unlink()
+                removed += 1
+            except FileNotFoundError:
+                pass
+    return removed
+
+
+def _prune_old(conn: sqlite3.Connection, now: float, max_bytes: int = _MAX_TOTAL_BYTES,
+               env: dict[str, str] | None = None) -> None:
     cutoff = now - _TTL_SECONDS
     old_ids = [r[0] for r in conn.execute("SELECT id FROM blobs WHERE created_at < ?", (cutoff,)).fetchall()]
+    _remove_archive_sidecars(old_ids, env)
     _delete_ids(conn, old_ids)
+
+    # Sidecars can be created by the native executable or an earlier fallback
+    # without ever being indexed. Retain a sidecar for any live database blob,
+    # even if its own mtime is older than the blob's renewed retention time.
+    for directory in (_raw_archives_dir(env), state_home(env) / "archive"):
+        for path in directory.glob("*.txt"):
+            if not _ID_RE.fullmatch(path.stem):
+                continue
+            try:
+                stale = path.stat().st_mtime < cutoff
+            except FileNotFoundError:
+                continue
+            if stale and conn.execute("SELECT 1 FROM blobs WHERE id = ?", (path.stem,)).fetchone() is None:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
 
     row = conn.execute("SELECT COALESCE(SUM(total_bytes), 0) FROM blobs").fetchone()
     total = int(row[0] or 0) if row else 0
@@ -430,6 +550,7 @@ def _prune_old(conn: sqlite3.Connection, now: float, max_bytes: int = _MAX_TOTAL
                 break
             evict.append(str(bid))
             total -= int(bsz or 0)
+        _remove_archive_sidecars(evict, env)
         _delete_ids(conn, evict)
 
     # Also prune old session events
@@ -447,22 +568,33 @@ def _ingest_raw_archive(conn: sqlite3.Connection, archive_id: str, env: dict[str
     p = _raw_archives_dir(env) / f"{archive_id}.txt"
     if not p.is_file():
         return False
-    try:
-        raw_text = p.read_text(encoding="utf-8", errors="replace")
-        mtime = p.stat().st_mtime
-    except OSError:
-        return False
-    if not raw_text:
-        return False
-    safe_text = redact_text(raw_text, is_command=False)
-    lines = safe_text.splitlines()
-    chunks = _chunk_lines(lines)
     with conn:
+        # Serialize sidecar reads against purge, so a stale pre-purge read
+        # cannot re-create a blob after its explicit deletion.
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM blobs WHERE id = ?", (archive_id,)).fetchone():
+            return True
+        try:
+            raw_text = p.read_text(encoding="utf-8", errors="replace")
+            mtime = p.stat().st_mtime
+        except OSError:
+            return False
+        if not raw_text or mtime < time.time() - _TTL_SECONDS:
+            return False
+        from runtime.redaction import blocks_sensitive_persistence
+        if blocks_sensitive_persistence(raw_text, env=env):
+            return False
+        safe_text = redact_text(raw_text, is_command=False)
+        lines = safe_text.splitlines()
+        chunks = _chunk_lines(lines)
         conn.execute(
             "INSERT OR REPLACE INTO blobs (id, command, created_at, total_lines, total_bytes, content) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (archive_id, "terser-fast exec", mtime, len(lines), len(safe_text.encode("utf-8", errors="replace")), safe_text),
         )
+        # A raw sidecar has no reliable session provenance. Retain an
+        # unowned reference until explicit ID or global purge.
+        conn.execute("INSERT OR IGNORE INTO blob_references (blob_id, session_id) VALUES (?, '')", (archive_id,))
         _insert_chunks(conn, archive_id, chunks)
     return True
 
@@ -474,7 +606,7 @@ def get_latest_archive_id(env: dict[str, str] | None = None) -> str | None:
     try:
         if _db_path(env).is_file():
             with closing(_connect(env)) as conn:
-                row = conn.execute("SELECT id, created_at FROM blobs ORDER BY created_at DESC LIMIT 1").fetchone()
+                row = conn.execute("SELECT id, created_at FROM blobs WHERE created_at >= ? ORDER BY created_at DESC LIMIT 1", (time.time() - _TTL_SECONDS,)).fetchone()
                 if row:
                     best_id = str(row[0])
                     best_ts = float(row[1] or 0.0)
@@ -489,7 +621,7 @@ def get_latest_archive_id(env: dict[str, str] | None = None) -> str | None:
                     mt = p.stat().st_mtime
                 except OSError:
                     continue
-                if mt > best_ts:
+                if mt >= time.time() - _TTL_SECONDS and mt > best_ts:
                     best_ts = mt
                     best_id = p.stem
         except OSError:
@@ -507,10 +639,18 @@ def _resolve_id(archive_id: str, env: dict[str, str] | None = None) -> str | Non
 def _read_disk_archive(archive_id: str, env: dict[str, str] | None) -> str | None:
     if not _ID_RE.fullmatch(archive_id):
         return None
-    for folder, raw_sidecar in ((state_home(env) / "archive", False), (_raw_archives_dir(env), True)):
+    for folder in (state_home(env) / "archive", _raw_archives_dir(env)):
         try:
-            text = (folder / f"{archive_id}.txt").read_bytes().decode("utf-8", errors="replace")
-            return redact_text(text) if raw_sidecar else text
+            path = folder / f"{archive_id}.txt"
+            with path.open("rb") as handle:
+                if os.fstat(handle.fileno()).st_mtime < time.time() - _TTL_SECONDS:
+                    continue
+                text = handle.read().decode("utf-8", errors="replace")
+            from runtime.redaction import blocks_sensitive_persistence
+
+            if blocks_sensitive_persistence(text, env=env):
+                return None  # strict mode: never serve content it would not persist
+            return redact_text(text)
         except OSError:
             continue
     return None
@@ -520,6 +660,20 @@ def _sandbox_spool_dir(env: dict[str, str] | None = None) -> Path:
     return state_home(env) / "pending" / "sandbox"
 
 
+def _advance_spool_watermark(conn: sqlite3.Connection, wall_time: float) -> float:
+    """Expire old barriers without allowing clock rollback to revive old spools.
+
+    The caller holds a SQLite writer transaction. Once a timestamp is below
+    the persisted watermark it can never be replayed, even after a clock shift.
+    """
+    candidate = wall_time - _TTL_SECONDS
+    conn.execute("INSERT INTO archive_spool_watermark(id, cutoff) VALUES (1, ?) "
+                 "ON CONFLICT(id) DO UPDATE SET cutoff = MAX(cutoff, excluded.cutoff)", (candidate,))
+    floor = float(conn.execute("SELECT cutoff FROM archive_spool_watermark WHERE id = 1").fetchone()[0])
+    conn.execute("DELETE FROM archive_purge_barriers WHERE cutoff <= ?", (floor,))
+    return floor
+
+
 def _write_blob_conn(
     conn: sqlite3.Connection,
     aid: str,
@@ -527,15 +681,36 @@ def _write_blob_conn(
     now: float,
     safe_text: str,
     sess: str,
+    env: dict[str, str] | None = None,
+    *, from_spool: bool = False, workspace: str = "",
 ) -> None:
     encoded = safe_text.encode("utf-8", errors="replace")
     with conn:
-        _prune_old(conn, now)
-        existing = conn.execute("SELECT 1 FROM blobs WHERE id = ?", (aid,)).fetchone()
+        conn.execute("BEGIN IMMEDIATE")
+        wall_time = time.time()
+        floor = _advance_spool_watermark(conn, wall_time)
+        if from_spool and (not math.isfinite(now) or now <= 0 or now <= floor or now > wall_time):
+            return
+        if from_spool and conn.execute(
+            "SELECT 1 FROM archive_purge_barriers WHERE cutoff >= ? AND "
+            "((scope = 'all' AND value = '') OR (scope = 'id' AND value = ?) OR "
+            "(scope = 'session' AND value = ?)) LIMIT 1", (now, aid, sess),
+        ).fetchone():
+            return
+        _prune_old(conn, wall_time, env=env)
+        existing = conn.execute("SELECT content FROM blobs WHERE id = ?", (aid,)).fetchone()
+        if existing is not None and existing[0] != safe_text:
+            # IDs are truncated hashes. Never associate different content or a
+            # new owner with an existing archive if their prefixes collide.
+            raise ValueError("archive identifier collision")
+        conn.execute("INSERT OR IGNORE INTO blob_references (blob_id, session_id) VALUES (?, ?)", (aid, sess))
+        if workspace:
+            conn.execute("INSERT INTO archive_occurrences(blob_id, session_id, workspace, command, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(blob_id, session_id, workspace, command) DO UPDATE SET created_at = MAX(created_at, excluded.created_at)", (aid, sess, workspace, safe_cmd, now))
         if existing is not None:
             conn.execute(
-                "UPDATE blobs SET created_at = ?, command = ?, session_id = ? WHERE id = ?",
-                (now, safe_cmd, sess, aid),
+                "UPDATE blobs SET command = CASE WHEN ? >= created_at THEN ? ELSE command END, "
+                "created_at = MAX(created_at, ?) WHERE id = ?",
+                (now, safe_cmd, now, aid),
             )
             return
         lines = safe_text.splitlines()
@@ -555,8 +730,14 @@ def _write_event_conn(
     kind: str,
     clean_sum: str,
     now: float,
+    eid: str = "",
 ) -> None:
     with conn:
+        if eid:
+            # Identity and event row commit atomically, so retries neither duplicate nor skip.
+            if conn.execute("INSERT OR IGNORE INTO spool_applied(eid, applied_at) VALUES (?, ?)",
+                            (eid[:64], now)).rowcount == 0:
+                return
         conn.execute(
             "INSERT INTO session_events (session_id, workspace, kind, summary, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -577,25 +758,43 @@ def _drain_sandbox_spool(conn: sqlite3.Connection, env: dict[str, str] | None = 
         return 0
 
     def _apply(item: dict[str, Any]) -> bool:
+        from runtime.redaction import blocks_sensitive_persistence
+        if blocks_sensitive_persistence(item, env=env):
+            return True  # Discard queued material rather than persisting it again.
         op = item.get("op")
         if op == "blob":
+            # Pending records may predate current redaction rules. Treat the
+            # spool as untrusted input and apply today's privacy filter before
+            # it becomes durable searchable content.
+            aid = str(item.get("aid") or "")
+            if not _ID_RE.fullmatch(aid):
+                return True
+            safe_text = redact_text(str(item.get("text") or ""))
+            expected_id = hashlib.sha256(safe_text.encode("utf-8", errors="replace")).hexdigest()[:12]
+            if aid != expected_id:
+                # Redaction rules can change after a record was queued. Never
+                # associate changed content with the previous content ID.
+                return True
             _write_blob_conn(
                 conn,
-                str(item["aid"]),
-                str(item.get("cmd") or ""),
-                float(item.get("ts") or time.time()),
-                str(item.get("text") or ""),
-                str(item.get("sess") or ""),
+                aid,
+                redact_text(str(item.get("cmd") or ""), is_command=True)[:200],
+                float(item.get("ts") or 0),
+                safe_text,
+                redact_text(str(item.get("sess") or ""))[:80],
+                env,
+                from_spool=True,
             )
             return True
         if op == "event":
             _write_event_conn(
                 conn,
-                str(item.get("sid") or ""),
-                str(item.get("ws") or ""),
-                str(item.get("kind") or "event"),
-                str(item.get("sum") or ""),
+                redact_text(str(item.get("sid") or "")),
+                redact_text(str(item.get("ws") or "")),
+                redact_text(str(item.get("kind") or "event")),
+                redact_text(str(item.get("sum") or ""), is_command=True),
                 float(item.get("ts") or time.time()),
+                eid=str(item.get("eid") or "")[:64],
             )
             return True
         return True
@@ -610,32 +809,36 @@ def store_output(
     env: dict[str, str] | None = None,
     require_exact: bool = False,
     session_id: str | None = None,
+    workspace: str | None = None,
 ) -> str | None:
     """Redact credentials, chunk with structure awareness, and index into sandbox.db."""
     if not raw_text:
         return None
+    from runtime.redaction import blocks_sensitive_persistence
+    if blocks_sensitive_persistence({"output": raw_text, "command": command}, env=env):
+        return None
     safe_text = redact_text(raw_text, is_command=False)
     if require_exact and safe_text != raw_text:
         return None
-    safe_cmd = redact_text(command[:200], is_command=True) if command else ""
+    safe_cmd = redact_text(command, is_command=True)[:200] if command else ""
     now = time.time()
     sess = (session_id if session_id is not None else _session_from_env(env))[:80]
+    source_env = env if env is not None else os.environ
+    raw_workspace = workspace if workspace is not None else (source_env.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    norm_workspace = normalize_workspace(str(raw_workspace)) if raw_workspace else ""
     # Content-addressed ID: identical archived outputs reuse the existing row & FTS5 chunks
     encoded = safe_text.encode("utf-8", errors="replace")
     aid = hashlib.sha256(encoded).hexdigest()[:12]
     try:
         with closing(_connect(env)) as conn:
             _drain_sandbox_spool(conn, env)
-            _write_blob_conn(conn, aid, safe_cmd, now, safe_text, sess)
+            _write_blob_conn(conn, aid, safe_cmd, now, safe_text, sess, env, workspace=norm_workspace)
         return aid
     except sqlite3.OperationalError:
-        from runtime.sqlite_store import spool_write
-
-        spool_write(
-            _sandbox_spool_dir(env),
-            {"op": "blob", "aid": aid, "cmd": safe_cmd, "ts": now, "text": safe_text, "sess": sess},
-        )
-        return aid
+        # A queued write is not immediately retrievable while SQLite is locked,
+        # so it cannot serve as a recovery guarantee for a shortened response.
+        # Callers can retain the original or use the flat-file fallback.
+        return None
     except Exception:
         return None
 
@@ -666,6 +869,8 @@ def index_file(
         raw_bytes = p.read_bytes()
     except OSError as exc:
         return {"error": f"Unable to read {file_path}: {exc}"}
+    if b"\x00" in raw_bytes[:8192]:
+        return {"error": f"Refusing to index non-text file {p.name} (NUL bytes found)."}
     truncated = len(raw_bytes) > max_bytes
     text = raw_bytes[:max_bytes].decode("utf-8", errors="replace")
     aid = store_output(text, command=f"file:{p.name}", env=env)
@@ -840,17 +1045,19 @@ def query_output(
     try:
         with closing(_connect(env)) as conn:
             meta = conn.execute(
-                "SELECT command, total_lines, total_bytes FROM blobs WHERE id = ?",
+                "SELECT command, total_lines, total_bytes, created_at FROM blobs WHERE id = ?",
                 (archive_id,),
             ).fetchone()
             if meta is None and _ingest_raw_archive(conn, archive_id, env):
                 meta = conn.execute(
-                    "SELECT command, total_lines, total_bytes FROM blobs WHERE id = ?",
+                    "SELECT command, total_lines, total_bytes, created_at FROM blobs WHERE id = ?",
                     (archive_id,),
                 ).fetchone()
             if meta is None:
                 return _query_disk_archive(archive_id, query, limit, env, require_hit)
-            cmd, total_lines, total_bytes = meta
+            cmd, total_lines, total_bytes, created_at = meta
+            if created_at < time.time() - _TTL_SECONDS:
+                return None
             hits = _search_chunks(conn, archive_id, query, limit)
             corrected: str | None = None
             if not hits and not require_hit:
@@ -880,6 +1087,128 @@ def query_output(
         return _query_disk_archive(archive_id, query, limit, env, require_hit)
 
 
+_SEARCH_META_RESERVE = 400  # bytes reserved for the cursor/pagination envelope
+_SEARCH_MAX_ROWS = 1000
+
+
+def _restart(reason: str) -> dict[str, Any]:
+    return {"error": "Cursor invalid or archive snapshot changed; restart the search.",
+            "restart_required": True, "reason": reason}
+
+
+def search_archives(
+    query: str, *, workspace: str | list[str] | tuple[str, ...], session_id: str | None = None,
+    source: str | None = None, limit: int = 10, cursor: str | None = None,
+    max_bytes: int = 16384, allowed_workspaces: list[str] | tuple[str, ...] | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Search known workspace occurrences across archives, sessions and commands.
+
+    ``workspace`` is one workspace or several; ``allowed_workspaces`` (when given by
+    the host) is an authorization list: every requested workspace must be in it or the
+    call is refused. Archives without recorded occurrences (legacy / unknown owner)
+    are excluded, and reported via ``legacy_scope_unknown_excluded``. Scope is an
+    index filter, not an OS permission boundary.
+
+    Pagination is stable: order is (created_at desc, archive, session, command); a
+    cursor is bound to the query, filters and the current result snapshot, so any
+    insert/delete/expiry between pages yields ``restart_required`` instead of silently
+    skipping evidence. ``max_bytes`` bounds the serialized results; room is reserved
+    for continuation metadata, an oversized hit is truncated (``excerpt_truncated``)
+    rather than dropped, and the cursor only advances past rows already emitted or
+    confirmed to have no match.
+    """
+    if not isinstance(query, str) or not query.strip() or len(query) > 512:
+        return {"error": "A non-empty query of at most 512 characters is required."}
+    raw_scopes = [workspace] if isinstance(workspace, str) else list(workspace) if isinstance(workspace, (list, tuple)) else None
+    if not raw_scopes or len(raw_scopes) > 16 or not all(isinstance(w, str) and w for w in raw_scopes):
+        return {"error": "An explicit workspace is required."}
+    if type(limit) is not int or not 1 <= limit <= 50:
+        return {"error": "Limit must be between 1 and 50."}
+    if type(max_bytes) is not int or not 2048 <= max_bytes <= 262144:
+        return {"error": "max_bytes must be between 2048 and 262144."}
+    if session_id is not None and (not isinstance(session_id, str) or len(session_id) > 80):
+        return {"error": "Invalid session filter."}
+    if source is not None and (not isinstance(source, str) or len(source) > 200):
+        return {"error": "Invalid source filter."}
+    scopes = sorted({normalize_workspace(w) for w in raw_scopes})
+    if not all(scopes):
+        return {"error": "Invalid workspace."}
+    if allowed_workspaces is not None:
+        allowed = {normalize_workspace(str(w)) for w in allowed_workspaces}
+        denied = [w for w in scopes if w not in allowed]
+        if denied:
+            return {"error": "Workspace not authorized for archive search.", "authorized": False}
+    try:
+        with closing(_connect(env)) as conn:
+            conn.execute("BEGIN")
+            now = time.time()
+            marks = ",".join("?" for _ in scopes)
+            sql = ("SELECT o.blob_id, o.session_id, o.command, o.created_at, o.workspace FROM archive_occurrences o "
+                   "JOIN blobs b ON b.id=o.blob_id JOIN blob_references r ON r.blob_id=o.blob_id AND r.session_id=o.session_id "
+                   f"WHERE o.workspace IN ({marks}) AND b.created_at>=? AND o.created_at>=?")
+            args: list[Any] = [*scopes, now - _TTL_SECONDS, now - _TTL_SECONDS]
+            if session_id is not None:
+                sql += " AND o.session_id=?"
+                args.append(session_id)
+            if source is not None:
+                sql += " AND o.command=?"
+                args.append(source)
+            sql += (" ORDER BY o.created_at DESC, o.blob_id, o.session_id, o.command, o.workspace LIMIT "
+                    f"{_SEARCH_MAX_ROWS + 1}")
+            rows = conn.execute(sql, args).fetchall()
+            truncated = len(rows) > _SEARCH_MAX_ROWS
+            rows = rows[:_SEARCH_MAX_ROWS]
+            snapshot = hashlib.sha256(json.dumps([query, scopes, session_id, source, rows], ensure_ascii=False,
+                                                 separators=(",", ":")).encode("utf-8")).hexdigest()
+            position = 0
+            if cursor:
+                try:
+                    if not isinstance(cursor, str) or len(cursor) > 512:
+                        raise ValueError("cursor shape")
+                    state = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8"))
+                    if state.get("snapshot") != snapshot:
+                        return _restart("archive set or query changed since the cursor was issued")
+                    if type(state.get("position")) is not int or not 0 <= state["position"] <= len(rows):
+                        raise ValueError("position")
+                    position = state["position"]
+                except (ValueError, TypeError, UnicodeError, KeyError, AttributeError):
+                    return _restart("malformed cursor")
+            results: list[dict[str, Any]] = []
+            budget = max_bytes - _SEARCH_META_RESERVE
+            used = 0
+            budget_stop = False
+            while position < len(rows) and len(results) < limit:
+                aid, sid, command, created, ws = rows[position]
+                hits = _search_chunks(conn, aid, query, 1)
+                if not hits:
+                    position += 1
+                    continue
+                start, end, body = hits[0]
+                raw = body.encode("utf-8")
+                overhead = 320 + len(str(command)) + len(str(sid)) + len(str(ws))
+                room = budget - used - overhead
+                if room < 200 and results:
+                    budget_stop = True  # stop *before* consuming this row; next page starts here
+                    break
+                cap = max(200, min(1200, room))
+                excerpt = raw[:cap].decode("utf-8", errors="ignore")
+                position += 1
+                used += overhead + len(excerpt.encode("utf-8"))
+                results.append({"archive_id": aid, "session_id": sid, "source": command, "workspace": ws,
+                                "created_at": created, "start_line": start, "end_line": end,
+                                "excerpt": excerpt, "excerpt_truncated": len(raw) > len(excerpt.encode("utf-8")),
+                                "expand_with": {"archive_id": aid, "start_line": start, "end_line": end}})
+            next_cursor = None
+            if position < len(rows):
+                next_cursor = base64.urlsafe_b64encode(json.dumps({"snapshot": snapshot, "position": position}, separators=(",", ":")).encode("utf-8")).decode("ascii")
+            return {"results": results, "next_cursor": next_cursor, "scan_truncated": truncated,
+                    "page_truncated_by_bytes": budget_stop, "scope": "workspace",
+                    "workspaces": len(scopes), "legacy_scope_unknown_excluded": True}
+    except (OSError, sqlite3.Error):
+        return {"error": "Archive search unavailable."}
+
+
 def _query_disk_archive(
     archive_id: str, query: str, limit: int, env: dict[str, str] | None, require_hit: bool,
 ) -> str | None:
@@ -907,11 +1236,13 @@ def purge_archives(
 ) -> dict[str, Any]:
     """Delete archives by id (`--last` allowed), by session, or all of them.
 
-    On-disk fallback files for the deleted ids are removed too.
+    Explicit IDs and all remove every reference; session purge removes only that
+    session's references, retaining content and sidecars while others exist.
     """
     if not (archive_id or session_id or everything):
         return {"error": "Provide `archive_id`, `session`, or `all: true`."}
     ids: list[str] = []
+    raw_deleted = 0
     if archive_id:
         resolved = _resolve_id(archive_id, env)
         if not resolved:
@@ -919,34 +1250,41 @@ def purge_archives(
         ids.append(resolved)
     try:
         with closing(_connect(env)) as conn:
-            if everything:
-                ids = [str(r[0]) for r in conn.execute("SELECT id FROM blobs").fetchall()]
-            elif session_id:
-                ids.extend(
-                    str(r[0]) for r in conn.execute(
-                        "SELECT id FROM blobs WHERE session_id = ?", (str(session_id)[:80],)
-                    ).fetchall()
-                )
-            ids = list(dict.fromkeys(ids))
-            existing = [
-                i for i in ids
-                if conn.execute("SELECT 1 FROM blobs WHERE id = ?", (i,)).fetchone() is not None
-            ]
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cutoff = time.time()
+                _advance_spool_watermark(conn, cutoff)
+                if everything:
+                    scope, value = "all", ""
+                elif archive_id:
+                    scope, value = "id", ids[0]
+                else:
+                    scope, value = "session", str(session_id)[:80]
+                conn.execute(
+                    "INSERT INTO archive_purge_barriers(scope, value, cutoff) VALUES (?, ?, ?) "
+                    "ON CONFLICT(scope, value) DO UPDATE SET cutoff=MAX(cutoff, excluded.cutoff)",
+                    (scope, value, cutoff),
+                )
+                if everything:
+                    ids = [str(r[0]) for r in conn.execute("SELECT id FROM blobs").fetchall()]
+                elif session_id and not archive_id:
+                    sid = str(session_id)[:80]
+                    candidates = [str(r[0]) for r in conn.execute("SELECT blob_id FROM blob_references WHERE session_id = ?", (sid,))]
+                    conn.execute("DELETE FROM archive_occurrences WHERE session_id = ?", (sid,))
+                    conn.execute("DELETE FROM blob_references WHERE session_id = ?", (sid,))
+                    ids = [i for i in candidates if not conn.execute("SELECT 1 FROM blob_references WHERE blob_id = ?", (i,)).fetchone()]
+                ids = list(dict.fromkeys(ids))
+                existing = [i for i in ids if conn.execute("SELECT 1 FROM blobs WHERE id = ?", (i,)).fetchone() is not None]
+                # Keep the writer lock through unlinking. Otherwise a store can
+                # recreate a live reference before its old sidecar is removed.
+                if everything:
+                    for directory in (_raw_archives_dir(env), state_home(env) / "archive"):
+                        ids.extend(p.stem for p in directory.glob("*.txt") if _ID_RE.fullmatch(p.stem))
+                    ids = list(dict.fromkeys(ids))
+                raw_deleted = _remove_archive_sidecars(ids, env)
                 _delete_ids(conn, existing)
     except Exception as exc:
         return {"error": f"Purge failed: {type(exc).__name__}"}
-    raw_deleted = 0
-    for directory in (_raw_archives_dir(env), state_home(env) / "archive"):
-        targets = directory.glob("*.txt") if everything else (directory / f"{i}.txt" for i in ids)
-        for p in targets:
-            if not _ID_RE.fullmatch(p.stem):
-                continue
-            try:
-                p.unlink()
-                raw_deleted += 1
-            except OSError:
-                continue
     return {"deleted": len(existing), "raw_deleted": raw_deleted, "ids": ids[:20]}
 
 
@@ -965,10 +1303,12 @@ def expand_output(
     content = None
     try:
         with closing(_connect(env)) as conn:
-            row = conn.execute("SELECT content FROM blobs WHERE id = ?", (archive_id,)).fetchone()
+            row = conn.execute("SELECT content, created_at FROM blobs WHERE id = ?", (archive_id,)).fetchone()
             if row is None and _ingest_raw_archive(conn, archive_id, env):
-                row = conn.execute("SELECT content FROM blobs WHERE id = ?", (archive_id,)).fetchone()
+                row = conn.execute("SELECT content, created_at FROM blobs WHERE id = ?", (archive_id,)).fetchone()
             if row is not None:
+                if row[1] < time.time() - _TTL_SECONDS:
+                    return None
                 content = str(row[0])
     except Exception:
         pass
@@ -1005,7 +1345,7 @@ def record_session_event(
 
         spool_write(
             _sandbox_spool_dir(env),
-            {"op": "event", "sid": str(session_id or "")[:80], "ws": norm_ws, "kind": str(kind or "event")[:16], "sum": clean_sum, "ts": now},
+            {"op": "event", "eid": uuid.uuid4().hex, "sid": str(session_id or "")[:80], "ws": norm_ws, "kind": str(kind or "event")[:16], "sum": clean_sum, "ts": now},
         )
     except Exception:
         pass
@@ -1225,3 +1565,37 @@ def heal_sqlite_db(db_path: Path) -> dict[str, Any]:
             return {"status": "quarantined", "path": str(db_path), "backup": str(bak), "error": str(exc)}
         except OSError:
             return {"status": "failed", "path": str(db_path), "error": str(exc)}
+
+
+def archive_integrity(*, repair: bool = False, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Report (and optionally repair) lifecycle gaps between archive tables.
+
+    Checks blobs without an owner reference, references/occurrences whose blob is
+    gone, and search chunks without a blob. Repair pins ownerless blobs with the
+    conservative legacy owner (never deleting live content) and removes only rows
+    that point at missing blobs.
+    """
+    try:
+        with closing(_connect(env)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ownerless = [str(r[0]) for r in conn.execute(
+                "SELECT id FROM blobs WHERE id NOT IN (SELECT blob_id FROM blob_references)")]
+            dangling_refs = int(conn.execute(
+                "SELECT COUNT(*) FROM blob_references WHERE blob_id NOT IN (SELECT id FROM blobs)").fetchone()[0])
+            dangling_occ = int(conn.execute(
+                "SELECT COUNT(*) FROM archive_occurrences WHERE blob_id NOT IN (SELECT id FROM blobs)").fetchone()[0])
+            table = "chunks_fts" if _has_fts5(conn) else "chunks_plain"
+            orphan_chunks = int(conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE blob_id NOT IN (SELECT id FROM blobs)").fetchone()[0])
+            if repair:
+                for bid in ownerless:
+                    conn.execute("INSERT OR IGNORE INTO blob_references VALUES (?, char(1))", (bid,))
+                conn.execute("DELETE FROM blob_references WHERE blob_id NOT IN (SELECT id FROM blobs)")
+                conn.execute("DELETE FROM archive_occurrences WHERE blob_id NOT IN (SELECT id FROM blobs)")
+                conn.execute(f"DELETE FROM {table} WHERE blob_id NOT IN (SELECT id FROM blobs)")
+                if _has_trigram(conn):
+                    conn.execute("DELETE FROM chunks_tri WHERE blob_id NOT IN (SELECT id FROM blobs)")
+            return {"ownerless_blobs": len(ownerless), "dangling_references": dangling_refs,
+                    "dangling_occurrences": dangling_occ, "orphan_chunks": orphan_chunks, "repaired": bool(repair)}
+    except (OSError, sqlite3.Error) as exc:
+        return {"error": f"integrity check failed: {type(exc).__name__}"}

@@ -233,7 +233,7 @@ class ToolRuntimeRegressions(unittest.TestCase):
 
         raw = "first line\r\nsecond line\r\n"
         with mock.patch.object(context_sandbox, "store_output", return_value=None):
-            with mock.patch.object(output_compressor.os, "replace", side_effect=PermissionError):
+            with mock.patch.object(output_compressor.os, "rename" if os.name == "nt" else "link", side_effect=PermissionError):
                 self.assertIsNone(output_compressor._archive_full_output(raw, "example", env=self.env))
             self.assertEqual(list((self.home / "archive").iterdir()), [])
             archive = output_compressor._archive_full_output(raw, "example", env=self.env)
@@ -252,6 +252,73 @@ class ToolRuntimeRegressions(unittest.TestCase):
         self.assertEqual(sqlite_store.journal_mode((3, 51, 2)), "DELETE")
         for version in ((3, 51, 3), (3, 50, 7), (3, 44, 6)):
             self.assertEqual(sqlite_store.journal_mode(version), "WAL")
+
+    def test_grep_guard_keeps_original_if_archive_fails(self) -> None:
+        from runtime import unified_hook
+
+        raw = "\n".join(f"bundle.js:{i}: " + "x" * 800 for i in range(40))
+        payload = {"session_id": "archive-failure", "tool_name": "Grep",
+                   "tool_input": {"pattern": "xxx"}, "tool_response": raw}
+        with mock.patch.object(output_compressor, "_archive_full_output", return_value=None):
+            result = unified_hook.handle_post_tool_use("claude", payload, {
+                "archive_large_outputs": True, "search_repeat_elision": False,
+            }, self.env)
+        self.assertNotIn("updatedToolOutput", result.get("hookSpecificOutput") or {})
+
+    def test_locked_archive_never_returns_unrecoverable_id(self) -> None:
+        import sqlite3
+        from runtime import context_sandbox
+
+        raw = "unique diagnostic output"
+        with mock.patch.object(context_sandbox, "_connect", side_effect=sqlite3.OperationalError("locked")):
+            self.assertIsNone(context_sandbox.store_output(raw, env=self.env))
+            archive = output_compressor._archive_full_output(raw, env=self.env)
+            self.assertIsNotNone(archive)
+            self.assertEqual(output_compressor.read_archived_output(archive, env=self.env), raw)
+
+    def test_flat_archive_fallback_refuses_conflicting_db_and_sidecar(self) -> None:
+        import hashlib
+        from contextlib import closing
+        from runtime import context_sandbox
+
+        raw = "fallback conflict payload"
+        aid = hashlib.sha256(raw.encode()).hexdigest()[:32]
+        with closing(context_sandbox._connect(self.env)) as conn:
+            context_sandbox._write_blob_conn(conn, aid, "", 1, "different", "", self.env)
+        with mock.patch.object(context_sandbox, "store_output", return_value=None):
+            self.assertIsNone(output_compressor._archive_full_output(raw, env=self.env))
+        with closing(context_sandbox._connect(self.env)) as conn:
+            with conn:
+                conn.execute("DELETE FROM blobs WHERE id = ?", (aid,))
+        folder = context_sandbox.state_home(self.env) / "archive"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{aid}.txt").write_text("different", encoding="utf-8")
+        with mock.patch.object(context_sandbox, "store_output", return_value=None):
+            self.assertIsNone(output_compressor._archive_full_output(raw, env=self.env))
+        self.assertEqual((folder / f"{aid}.txt").read_text(), "different")
+
+    def test_lossless_json_does_not_conflate_missing_and_null(self) -> None:
+        from runtime import smart_crusher
+
+        rows = [{"name": "long repeated item name", "value": None} for _ in range(20)]
+        del rows[-1]["value"]
+        raw = json.dumps(rows)
+        self.assertIsNone(output_compressor.fold_uniform_json(raw))
+        self.assertIsNone(smart_crusher._factor_and_columnize(rows))
+        rows[-1]["value"] = None
+        encoded = smart_crusher._factor_and_columnize(rows)
+        self.assertIn("value", encoded["_const"])
+        self.assertIsNone(encoded["_const"]["value"])
+        self.assertEqual(len(encoded["rows"]), len(rows))
+
+    def test_column_constants_preserve_nested_json_types(self) -> None:
+        from runtime import smart_crusher
+
+        rows = [{"value": value} for value in (1, True, 1, True, 1)]
+        encoded = smart_crusher._factor_and_columnize(rows)
+        self.assertNotIn("value", encoded.get("_const", {}))
+        self.assertEqual([type(row[0]) for row in encoded["rows"]], [int, bool, int, bool, int])
+        self.assertFalse(smart_crusher._same_json_value({"a": [1]}, {"a": [True]}))
 
     def test_post_tool_use_caps_oversized_grep_bash_and_webfetch_under_20k(self) -> None:
         from runtime import unified_hook

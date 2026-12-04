@@ -1755,6 +1755,8 @@ class LosslessParityAndCoordinationTests(unittest.TestCase):
         parsed = json.loads(crushed_wide)
         self.assertEqual(parsed["added"]["_format"], "columnar")
         self.assertEqual(len(parsed["added"]["rows"]), 50)  # Lossless for 50 short items
+        self.assertIn("null_0", parsed["added"]["_const"])
+        self.assertIsNone(parsed["added"]["_const"]["null_0"])
         self.assertEqual(parsed["removed"]["_format"], "columnar")
 
         # 6. Broadened cmd_delta eligibility & WebFetch PostToolUse compression

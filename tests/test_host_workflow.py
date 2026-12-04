@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import io
+from contextlib import redirect_stdout
 import os
 import tempfile
 import unittest
@@ -33,6 +35,67 @@ class StagedInstallerTests(unittest.TestCase):
 
 
 class WorkflowBenchmarkTests(unittest.TestCase):
+    def test_latency_distribution_uses_observed_nearest_rank_and_rejects_invalid_values(self):
+        self.assertIsNone(benchmark_workflow.latency_distribution(None))
+        result = benchmark_workflow.latency_distribution([4, 1, 2, 3])
+        self.assertEqual((result['count'], result['median'], result['p95'], result['mean']), (4, 2, 4, 2.5))
+        for invalid in ([-1], [float('nan')], [float('inf')]):
+            with self.assertRaises(ValueError):
+                benchmark_workflow.latency_distribution(invalid)
+
+    def test_latency_cli_requires_both_arms_and_definition(self):
+        common = ['--before', 'unused', '--after', 'unused', '--before-result', 'pass', '--after-result', 'pass']
+        with redirect_stdout(io.StringIO()), patch('sys.stderr', new_callable=io.StringIO):
+            with self.assertRaises(SystemExit):
+                benchmark_workflow.main(common + ['--before-latency-seconds', '1'])
+
+    def test_partial_usage_is_not_reported_as_total(self):
+        rows = [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Try it"},
+                {"type": "PLANNER_RESPONSE", "model": "sample", "input_tokens": 12},
+                {"type": "PLANNER_RESPONSE", "model": "sample"}]
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "run.jsonl"
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            _, _, result = benchmark_workflow.summarize(path, True)
+        self.assertIsNone(result["input_tokens"])
+        self.assertEqual(result["token_partial_totals"]["input_tokens"], 12)
+        self.assertEqual(result["token_reporting_turns"]["input_tokens"], 1)
+
+    def test_normalization_does_not_invent_missing_usage(self):
+        rows = [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Try it"},
+                {"type": "PLANNER_RESPONSE", "model": "sample", "tool_calls": [{"name": "read"}]}]
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "run.jsonl"
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                result = benchmark_workflow.main(["--before", str(path), "--after", str(path),
+                    "--before-result", "pass", "--after-result", "pass", "--logical-tasks", "2"])
+            self.assertEqual(result, 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["normalization"]["per_logical_task"]["before"]["tool_calls"], 0.5)
+            self.assertNotIn("input_tokens", report["normalization"]["per_logical_task"]["before"])
+            self.assertIn("Observational", report["limitations"][0])
+
+    def test_latency_samples_are_reported_separately_from_transcript_elapsed_time(self):
+        rows = [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Try it"},
+                {"type": "PLANNER_RESPONSE", "model": "sample"}]
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "run.jsonl"
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                status = benchmark_workflow.main(["--before", str(path), "--after", str(path),
+                    "--before-result", "pass", "--after-result", "fail", "--batching", "two reads per task",
+                    "--latency-definition", "end to end", "--before-latency-seconds", "1",
+                    "--before-latency-seconds", "3", "--after-latency-seconds", "2"])
+            report = json.loads(out.getvalue())
+            self.assertEqual(status, 0)
+            self.assertEqual(report['latency_samples']['before']['count'], 2)
+            self.assertEqual(report['latency_samples']['after']['p95'], 2)
+            self.assertEqual(report['normalization']['batching_definition'], 'two reads per task')
+            self.assertIsNone(report['before']['elapsed_seconds'])
+
     def test_reports_actual_tool_calls_and_leaves_unreported_tokens_unknown(self):
         rows = [
             {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Try it",

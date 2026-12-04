@@ -7,11 +7,18 @@ mod difflib;
 mod error_log;
 mod gates;
 mod indexer;
+mod kernels;
 mod loop_guard;
+mod nudge_followthrough;
 mod pre_invocation;
+mod post_native;
 mod read_funnel;
 mod redaction;
+#[allow(dead_code)]
+mod session_cache;
 mod shell_safety;
+#[cfg(feature = "snapshot")]
+pub mod snapshot;
 mod subagent_routing;
 mod verifier;
 mod worker;
@@ -32,6 +39,17 @@ const STDIN_MAX_BYTES: usize = 5 * 1024 * 1024;
 const EXIT_DELEGATE: i32 = 2;
 const SUBAGENT_BRIEF_AG: &str = "[Terser Subagent] For repo tasks, start with `terser-index` (`order`/`route`, if available) or ranged reads (`StartLine`/`EndLine`); batch parallel reads; scope CLI output; return a concise summary with exact file paths and line spans; quote code verbatim only when the task asks for it.";
 const SUBAGENT_BRIEF_CC: &str = "[Terser Subagent] For repo tasks, start with `terser-index` (`order`/`route`, if available) or ranged reads (`offset`/`limit`); batch parallel reads; scope CLI output; return a concise summary with exact file paths and line spans; quote code verbatim only when the task asks for it.";
+const READ_ONLY_BRIEF: &str = "[Terser Subagent] For repository research, use available index search or bounded reads; return concise findings with exact paths and line numbers.";
+
+fn subagent_brief<'a>(agent_type: &str, full: &'a str) -> Option<&'a str> {
+    let normalized = agent_type.trim().to_ascii_lowercase().replace('_', "-");
+    match normalized.as_str() {
+        "browser" | "image-generator" => None,
+        "explore" | "plan" => Some(READ_ONLY_BRIEF),
+        _ => Some(full),
+    }
+}
+
 
 struct Args {
     host: Option<String>,
@@ -404,7 +422,8 @@ fn slow_event_is_noop(event: &str, host: &str, payload: &Map<String, Value>, cfg
         // handle_pre_invocation for Claude/Codex pops a queued loop-guard nudge and adds
         // autopilot context (index-ready, plain-language intent hint, context fill).
         "UserPromptSubmit" if host != "antigravity" => {
-            gates::prompt_submit_is_noop(&session_id(payload, host), payload, cfg)
+            !(cfg.memory && !cfg.shadow && gates::memory_store_present())
+                && gates::prompt_submit_is_noop(&session_id(payload, host), payload, cfg)
         }
         // handle_stop starts the lease-debounced background fold; on Stop it may also
         // show the milestone-throttled session savings line.
@@ -554,7 +573,7 @@ fn handle_pre_tool_use(host: &str, payload: &Map<String, Value>, cfg: &Config) -
                     if let Some(prompt) = args.get("Prompt").and_then(|v| v.as_str()) {
                         if !prompt.trim().is_empty() && !prompt.contains("[Terser Subagent]") {
                             let mut updated =
-                                format!("{}\n\n{SUBAGENT_BRIEF_AG}", prompt.trim_end());
+                                format!("{}\n\n{}", prompt.trim_end(), subagent_brief(&type_name, SUBAGENT_BRIEF_AG).unwrap_or(SUBAGENT_BRIEF_AG));
                             let mut overwrite = Map::new();
                             if cfg.subagent_model_routing
                                 && subagent_routing::should_route(prompt, &type_name, &req_model)
@@ -670,6 +689,17 @@ fn handle_pre_tool_use(host: &str, payload: &Map<String, Value>, cfg: &Config) -
                 }
             }
         }
+        if host != "codex" {
+            // Reading a Terser archive/recovery file is explicit recovery: never dedup it.
+            if gates::is_archive_file(fp) {
+                return DispatchResult::Done(None);
+            }
+            // Python may attach a media or file-memory advisory; decide before any native
+            // read-cache bookkeeping so the delegated run sees untouched state.
+            if host == "claude" && gates::read_advisory_possible(fp, cfg) {
+                return DispatchResult::Delegate;
+            }
+        }
         let offset = parse_int_val(tool_input.get("offset"));
         let limit = parse_int_val(tool_input.get("limit"));
         let end_line = match (offset, limit) {
@@ -690,6 +720,9 @@ fn handle_pre_tool_use(host: &str, payload: &Map<String, Value>, cfg: &Config) -
     }
 
     if tool_name.starts_with("mcp__") {
+        if gates::is_archive_recovery_mcp(tool_name, tool_input) {
+            return DispatchResult::Done(None);
+        }
         return match read_funnel::check_mcp_refetch(
             &sid,
             tool_name,
@@ -709,15 +742,14 @@ fn handle_pre_tool_use(host: &str, payload: &Map<String, Value>, cfg: &Config) -
         };
     }
 
-    // Checkpoint before subagent fan-out: let Python start the detached continuity
-    // capture, at most once per rollup lease window.
-    if host == "claude"
-        && matches!(tool_name, "Agent" | "Task")
-        && cfg.fanout_checkpoint
-        && !cfg.shadow
-        && !gates::rollup_lease_held(host)
-    {
-        return DispatchResult::Delegate;
+    // Checkpoint before subagent fan-out. Native only answers when the detached checkpoint
+    // provably has nothing to do (feature off, or both debounce leases still held); a due
+    // checkpoint needs Python's sensitive-payload check and job spool, so it delegates.
+    if host == "claude" && matches!(tool_name, "Agent" | "Task") {
+        let ws = gates::workspace(payload);
+        if !gates::fanout_checkpoint_is_noop(host, &ws, &sid, payload, cfg) {
+            return DispatchResult::Delegate;
+        }
     }
 
     if host == "claude"
@@ -725,24 +757,192 @@ fn handle_pre_tool_use(host: &str, payload: &Map<String, Value>, cfg: &Config) -
         && cfg.subagent_model_routing
         && !cfg.shadow
     {
-        // Routing (classifier, write-intent veto, backoff, verify contract) lives in Python.
-        return DispatchResult::Delegate;
+        if claude_agent_routing_is_noop(tool_input) {
+            return DispatchResult::Done(None);
+        }
+        return claude_agent_route(tool_input, cfg);
     }
 
     if tool_name == "Grep" {
-        if gates::grep_pre_is_noop(host, tool_input, cfg) {
+        if gates::grep_pre_is_noop(host, tool_input, cfg)
+            || (host == "claude" && gates::claude_grep_shape_is_noop(tool_input))
+        {
             return DispatchResult::Done(None);
         }
+        // Answering from the index needs the SQLite symbol/text index and Python's
+        // once-per-session answer ledger; native has no reader for either, so delegate.
         return DispatchResult::Delegate;
     }
     if is_shell_tool(tool_name) {
         if gates::bash_pre_is_noop(host, payload, tool_input, cfg) {
             return DispatchResult::Done(None);
         }
+        if host == "claude" {
+            return claude_shell_repair(tool_name, payload, tool_input, cfg);
+        }
         return DispatchResult::Delegate;
     }
 
     DispatchResult::Done(None)
+}
+
+fn py_truthy_json(v: Option<&Value>) -> bool {
+    v.is_some_and(config::py_truthy)
+}
+
+/// Python `str.rstrip()` for ASCII text.
+fn py_rstrip_ascii(text: &str) -> &str {
+    text.trim_end_matches(gates::py_ascii_space)
+}
+
+/// Claude Agent/Task low-cost routing (`handle_pre_tool_use` step 5). Only ASCII, string-typed
+/// inputs are decided natively because the classifier and risk filters use Unicode-aware
+/// regexes in Python; everything else delegates.
+fn claude_agent_route(input: &Map<String, Value>, cfg: &Config) -> DispatchResult {
+    let text_of = |key: &str| match input.get(key) {
+        None | Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let (Some(prompt), Some(sub_type), Some(model_req)) =
+        (text_of("prompt"), text_of("subagent_type"), text_of("model"))
+    else {
+        return DispatchResult::Delegate;
+    };
+    let odd_ctl = |t: &str| t.chars().any(|c| c.is_ascii_control() && !matches!(c, '\n' | '\r' | '\t'));
+    if !prompt.is_ascii() || !sub_type.is_ascii() || !model_req.is_ascii() || odd_ctl(&prompt) {
+        return DispatchResult::Delegate;
+    }
+    let sub_type = sub_type.trim().to_ascii_lowercase();
+    if !subagent_routing::should_route(&prompt, &sub_type, &model_req) {
+        return DispatchResult::Done(None);
+    }
+    let model = if cfg.subagent_cheap_model.is_empty() {
+        "haiku"
+    } else {
+        cfg.subagent_cheap_model.as_str()
+    };
+    if !matches!(model, "haiku" | "sonnet" | "opus" | "fable") {
+        return DispatchResult::Done(None);
+    }
+    let mut updated = input.clone();
+    updated.insert("model".into(), Value::String(model.into()));
+    let effort = cfg.subagent_cheap_effort.trim().to_ascii_lowercase();
+    if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
+        && !py_truthy_json(input.get("effort"))
+    {
+        updated.insert("effort".into(), Value::String(effort));
+    }
+    if cfg.subagent_verify {
+        updated.insert(
+            "prompt".into(),
+            Value::String(format!("{}\n\n{}", py_rstrip_ascii(&prompt), subagent_routing::CONTRACT)),
+        );
+    }
+    subagent_routing::record_routed(
+        if sub_type.is_empty() { "general-purpose" } else { &sub_type },
+        model,
+    );
+    DispatchResult::Done(Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "updatedInput": Value::Object(updated),
+        }
+    })))
+}
+
+/// Claude Bash/PowerShell FormRepair from the gate entry Python recorded for confirmed
+/// EnvFacts. Anything the entry cannot prove (stale, absent, archive-recovery lookalikes,
+/// non-ASCII commands) delegates, so Python stays authoritative.
+fn claude_shell_repair(
+    tool_name: &str,
+    payload: &Map<String, Value>,
+    tool_input: &Map<String, Value>,
+    cfg: &Config,
+) -> DispatchResult {
+    let cmd_key = if tool_input.contains_key("command") {
+        "command"
+    } else if tool_input.contains_key("cmd") {
+        "cmd"
+    } else {
+        "command"
+    };
+    let Some(Value::String(cmd)) = tool_input.get(cmd_key) else {
+        return DispatchResult::Done(None);
+    };
+    if cmd.trim().is_empty() || cmd.contains('\n') || cmd.contains('\r') {
+        return DispatchResult::Done(None); // apply_form_repair never touches these
+    }
+    if !cmd.is_ascii() || gates::shell_may_be_archive_recovery(tool_input, cmd, cfg) {
+        return DispatchResult::Delegate;
+    }
+    let ws = gates::workspace(payload);
+    let Some(mut candidates) = gates::form_repair_candidates("claude", &ws, cfg) else {
+        return DispatchResult::Delegate;
+    };
+    if matches!(tool_name, "PowerShell" | "powershell") {
+        candidates.retain(|(b, g)| gates::is_plain_executable(b) && gates::is_plain_executable(g));
+    }
+    let Some((repaired, bad, good)) = gates::apply_form_repairs(cmd, &candidates) else {
+        return DispatchResult::Done(None);
+    };
+    config::record_savings(
+        "form_repair",
+        2000,
+        repaired.chars().count(),
+        "claude",
+        &format!("{bad}->{good}"),
+    );
+    let mut updated = tool_input.clone();
+    updated.insert(cmd_key.into(), Value::String(repaired));
+    DispatchResult::Done(Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "updatedInput": Value::Object(updated),
+        }
+    })))
+}
+
+fn claude_agent_routing_is_noop(input: &Map<String, Value>) -> bool {
+    let prompt = match input.get("prompt") {
+        None | Some(Value::Null) => Some(""),
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    if prompt.is_some_and(|p| p.trim().is_empty() || p.contains("[Terser Verify]")) {
+        return true;
+    }
+    // Python counts Unicode characters rather than UTF-8 bytes. These checks
+    // precede classification and cannot depend on its routing backoff state.
+    if prompt.is_some_and(|p| p.trim().chars().count() > 1200) {
+        return true;
+    }
+    // Python's risk filter uses case-insensitive Unicode word boundaries.
+    // Restrict this fast path to ASCII, where these boundaries are exact.
+    if prompt.is_some_and(claude_ascii_high_risk) {
+        return true;
+    }
+    if let Some(sub_type) = input.get("subagent_type").and_then(Value::as_str) {
+        let sub_type = sub_type.trim().to_lowercase();
+        if !matches!(sub_type.as_str(), "" | "explore" | "research" | "general-purpose") {
+            return true;
+        }
+    }
+    input.get("model").and_then(Value::as_str).is_some_and(|model| {
+        let model = model.trim();
+        !model.is_empty() && !model.eq_ignore_ascii_case("inherit")
+    })
+}
+
+fn claude_ascii_high_risk(prompt: &str) -> bool {
+    if !prompt.is_ascii() {
+        return false;
+    }
+    prompt.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|word| {
+        ["secur", "auth", "crypt", "permission", "vulnerab", "concurren", "thread"]
+            .iter().any(|prefix| word.starts_with(prefix))
+        || matches!(word, "password" | "secret" | "token" | "payment" | "billing" | "privacy" | "exploit" | "race" | "deadlock" | "migration" | "production" | "prod")
+    })
 }
 
 fn handle_post_tool_use(
@@ -751,6 +951,11 @@ fn handle_post_tool_use(
     cfg: &Config,
     is_failure_event: bool,
 ) -> DispatchResult {
+    // Python's hybrid/economizer path has additional turn-guard state and may
+    // emit a nudge. Do not update native state before the adapter runs.
+    if cfg.loop_guard && !cfg.shadow && !post_native::native_loop_mode(&cfg.loop_guard_mode) {
+        return DispatchResult::Delegate;
+    }
     let sid = session_id(payload, host);
     let failed_result = |value: &Value| {
         ["exit_code", "returncode"].iter().any(|key| {
@@ -1007,17 +1212,10 @@ fn handle_post_tool_use(
                 }
             }
         }
-        if host == "claude" && tool_name == "WebFetch" {
-            let approx_len = tool_resp
-                .map(|v| {
-                    v.as_str()
-                        .map(str::len)
-                        .unwrap_or_else(|| v.to_string().len())
-                })
-                .unwrap_or(0);
-            if approx_len > 800 {
-                return DispatchResult::Delegate;
-            }
+        if host == "claude" && tool_name == "WebFetch"
+            && post_native::web_fetch_needs_python(tool_resp, cfg.enhanced_compression)
+        {
+            return DispatchResult::Delegate;
         }
         if tool_name.starts_with("mcp__") {
             let tn_low = tool_name.to_ascii_lowercase();
@@ -1079,14 +1277,16 @@ fn handle_post_tool_use(
     DispatchResult::Done(None)
 }
 
-fn handle_subagent_start(cfg: &Config) -> DispatchResult {
+fn handle_subagent_start(cfg: &Config, payload: &Map<String, Value>) -> DispatchResult {
     if cfg.shadow {
         return DispatchResult::Done(None);
     }
+    let agent_type = payload.get("agent_type").or_else(|| payload.get("subagent_type")).and_then(Value::as_str).unwrap_or("");
+    let Some(brief) = subagent_brief(agent_type, SUBAGENT_BRIEF_CC) else { return DispatchResult::Done(None); };
     DispatchResult::Done(Some(json!({
         "hookSpecificOutput": {
             "hookEventName": "SubagentStart",
-            "additionalContext": SUBAGENT_BRIEF_CC,
+            "additionalContext": brief,
         }
     })))
 }
@@ -1651,6 +1851,15 @@ fn run_exec_mode(raw_args: &[String]) -> i32 {
         }
     };
 
+    // The native detector does not yet have complete parity with Python's
+    // sensitive-data classifier. When the guard is enabled, fail safely by
+    // passing through both streams without archiving, compressing or caching.
+    if load_config().sensitive_persistence_guard {
+        let _ = io::stdout().write_all(&output.stdout);
+        let _ = io::stderr().write_all(&output.stderr);
+        return output.status.code().unwrap_or(1);
+    }
+
     let code = output.status.code().unwrap_or(1);
     let stdout_str = String::from_utf8_lossy(&output.stdout);
     let stderr_str = String::from_utf8_lossy(&output.stderr);
@@ -1893,6 +2102,9 @@ pub fn run_entry() {
         if first == "compress" {
             std::process::exit(run_compress_mode(&all_args[1..]));
         }
+        if first == "kernel" {
+            std::process::exit(kernels::run_cli(&all_args[1..]));
+        }
         if first == "scan-index" {
             std::process::exit(indexer::run_scan_index(&all_args[1..]));
         }
@@ -1966,7 +2178,11 @@ pub fn run_entry() {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let needs_python = match tool {
-                "Bash" => cfg.codex_form_repair,
+                // Python checks .contextignore for Codex reads before its normal
+                // read-funnel bypass. Never suppress that permission decision.
+                "Read" => !cfg.shadow && gates::contextignore_present(&gates::workspace(&payload)),
+                "Bash" => cfg.codex_form_repair
+                    && !gates::form_repair_is_noop("codex", &gates::workspace(&payload), &cfg),
                 tool if tool.starts_with("mcp__") => {
                     let explicit_reuse = payload
                         .get("tool_input")
@@ -1982,7 +2198,7 @@ pub fn run_entry() {
             }
         }
         if args.event == "SubagentStart" {
-            if let DispatchResult::Done(Some(value)) = handle_subagent_start(&cfg) {
+            if let DispatchResult::Done(Some(value)) = handle_subagent_start(&cfg, &payload) {
                 println!("{value}");
             }
             return;
@@ -1997,14 +2213,21 @@ pub fn run_entry() {
         "PreToolUse" => handle_pre_tool_use(&host, &payload, &cfg),
         "PostToolUse" => handle_post_tool_use(&host, &payload, &cfg, false),
         "PostToolUseFailure" => handle_post_tool_use(&host, &payload, &cfg, true),
-        "SubagentStart" => handle_subagent_start(&cfg),
+        "SubagentStart" => handle_subagent_start(&cfg, &payload),
         "SubagentStop" => handle_subagent_stop(&host, &payload),
         "PreInvocation" if host == "antigravity" => {
+            if cfg.memory && !cfg.shadow && gates::memory_store_present() {
+                std::process::exit(delegate_to_python(&args, &raw_stdin, &cfg));
+            }
             let sid = session_id(&payload, &host);
             let ws = gates::workspace(&payload);
-            let plugin_root = env::current_exe()
-                .ok()
+            let plugin_root = resolve_hook_script(args.script.as_deref())
+                .map(std::path::PathBuf::from)
+                .and_then(|p| if p.is_absolute() { Some(p) } else { env::current_dir().ok().map(|cwd| cwd.join(p)) })
                 .and_then(|p| p.parent().and_then(|b| b.parent()).map(std::path::Path::to_path_buf))
+                .or_else(|| env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().and_then(|b| b.parent()).map(std::path::Path::to_path_buf)))
                 .unwrap_or_else(|| std::path::PathBuf::from("."));
             match pre_invocation::handle_antigravity(&sid, &ws, &payload, &cfg, &plugin_root) {
                 pre_invocation::PreInvOutcome::Done(v) => DispatchResult::Done(v),
@@ -2028,6 +2251,11 @@ pub fn run_entry() {
 }
 
 fn codex_post_fast_path(payload: &Map<String, Value>, cfg: &Config) -> DispatchResult {
+    // Even apparently no-op tools are forwarded to the Python economizer in
+    // hybrid/economizer mode, so preserve its state and possible nudges.
+    if cfg.loop_guard && !cfg.shadow && !post_native::native_loop_mode(&cfg.loop_guard_mode) {
+        return DispatchResult::Delegate;
+    }
     let tool = payload
         .get("tool_name")
         .and_then(Value::as_str)
@@ -2066,12 +2294,16 @@ fn codex_post_fast_path(payload: &Map<String, Value>, cfg: &Config) -> DispatchR
     let Some(input) = payload.get("tool_input").and_then(Value::as_object) else {
         return DispatchResult::Delegate;
     };
-    if tool.starts_with("mcp__") && tool.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+    if post_native::codex_read_loop_safe(tool, input, &cfg.loop_guard_mode, cfg.loop_guard) {
+        return codex_loop_result(payload, tool, input, cfg);
+    }
+    if (tool.starts_with("mcp__") || matches!(tool, "Grep" | "Glob"))
+        && tool.bytes().all(|b| (b' '..=b'~').contains(&b)) {
         let explicit_reuse = input
             .get("args")
             .and_then(|args| args.get("reuse_visible_result"))
             == Some(&Value::Bool(true));
-        if !cfg.shadow && cfg.mcp_refetch_guard && (cfg.codex_mcp_refetch_guard || explicit_reuse) {
+        if tool.starts_with("mcp__") && !cfg.shadow && cfg.mcp_refetch_guard && (cfg.codex_mcp_refetch_guard || explicit_reuse) {
             return DispatchResult::Delegate;
         }
         if input
@@ -2132,7 +2364,10 @@ fn codex_loop_result(
     cfg: &Config,
 ) -> DispatchResult {
     let sid = session_id(payload, "codex");
+    let signature = loop_guard::tool_signature(tool, input).map(|pair| pair.0);
+    nudge_followthrough::observe(&sid, signature.as_deref());
     let output = loop_guard::record_tool_event(&sid, tool, input, false, cfg).map(|nudge| {
+        nudge_followthrough::log_nudge(&sid, &nudge, signature.as_deref());
         json!({
             "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": nudge}
         })
@@ -2143,6 +2378,36 @@ fn codex_loop_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_post_events_delegate_before_state_changes() {
+        let payload = json!({"session_id": "parity", "tool_name": "update_plan", "tool_input": {}, "tool_response": {"success": true}})
+            .as_object().unwrap().clone();
+        let hybrid = Config::default();
+        assert!(matches!(codex_post_fast_path(&payload, &hybrid), DispatchResult::Delegate));
+        assert!(matches!(handle_post_tool_use("claude", &payload, &hybrid, false), DispatchResult::Delegate));
+        assert!(matches!(handle_post_tool_use("antigravity", &payload, &hybrid, false), DispatchResult::Delegate));
+        let terser = Config { loop_guard_mode: "terser".into(), ..Config::default() };
+        assert!(matches!(codex_post_fast_path(&payload, &terser), DispatchResult::Done(None)));
+    }
+
+    #[test]
+    fn claude_agent_noop_only_when_python_cannot_route() {
+        let input = |v: Value| v.as_object().unwrap().clone();
+        assert!(claude_agent_routing_is_noop(&input(json!({"prompt": "find foo", "model": "sonnet"}))));
+        assert!(claude_agent_routing_is_noop(&input(json!({"prompt": "  "}))));
+        assert!(claude_agent_routing_is_noop(&input(json!({"prompt": "find foo [Terser Verify]"}))));
+        assert!(!claude_agent_routing_is_noop(&input(json!({"prompt": "find foo", "model": " inherit "}))));
+        assert!(!claude_agent_routing_is_noop(&input(json!({"prompt": 42, "model": ""}))));
+        assert!(claude_agent_routing_is_noop(&input(json!({"prompt": "find foo", "subagent_type": "Plan"}))));
+        assert!(!claude_agent_routing_is_noop(&input(json!({"prompt": "find foo", "subagent_type": " RESEARCH "}))));
+        assert!(claude_agent_routing_is_noop(&input(json!({"prompt": "x".repeat(1201)}))));
+        assert!(!claude_agent_routing_is_noop(&input(json!({"prompt": "é".repeat(1200)}))));
+        assert!(claude_agent_routing_is_noop(&input(json!({"prompt": "find security handlers"}))));
+        assert!(claude_agent_routing_is_noop(&input(json!({"prompt": "find token usage"}))));
+        assert!(!claude_agent_routing_is_noop(&input(json!({"prompt": "find tokenized output"}))));
+        assert!(!claude_agent_routing_is_noop(&input(json!({"prompt": "find sécurité"}))));
+    }
 
     #[test]
     fn volatile_norm_preserves_counts_and_line_numbers() {
@@ -2202,7 +2467,7 @@ mod tests {
 
     #[test]
     fn post_tool_use_delegates_oversized_combined_json_and_string_responses() {
-        let cfg = Config::default();
+        let cfg = Config { loop_guard_mode: "terser".into(), ..Config::default() };
 
         // 1. Combined stdout + stderr > 16384 must delegate to Python for archival/capping.
         let mut payload = Map::new();

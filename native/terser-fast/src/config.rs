@@ -29,9 +29,15 @@ pub struct Config {
     pub enhanced_compression: bool,
     pub archive_large_outputs: bool,
     pub archive_threshold_bytes: usize,
+    pub sensitive_persistence_guard: bool,
     pub subagent_model_routing: bool,
     pub subagent_auto_spawn: bool,
     pub subagent_verify: bool,
+    /// Claude low-cost routing tier, kept verbatim like Python (`str(cfg.get(..) or "haiku")`).
+    pub subagent_cheap_model: String,
+    pub subagent_cheap_effort: String,
+    /// Python `bool(cfg.get("dedup_disabled"))`; makes shell archive-recovery detection true.
+    pub dedup_disabled: bool,
     pub subagent_cheap_model_antigravity: String,
     pub subagent_cheap_effort_antigravity: String,
     pub auto_approve_readonly: bool,
@@ -45,6 +51,11 @@ pub struct Config {
     pub intent_hints: bool,
     pub session_summary: bool,
     pub index_auto_init: bool,
+    pub memory: bool,
+    pub memory_file_context: bool,
+    pub media_advisory: bool,
+    /// Smallest `media_advisory_bytes` threshold (image/pdf/office); a Read below it cannot advise.
+    pub media_min_bytes: u64,
 }
 
 impl Default for Config {
@@ -71,9 +82,13 @@ impl Default for Config {
             enhanced_compression: true,
             archive_large_outputs: true,
             archive_threshold_bytes: 16384,
+            sensitive_persistence_guard: false,
             subagent_model_routing: false,
             subagent_auto_spawn: true,
             subagent_verify: true,
+            subagent_cheap_model: "haiku".to_string(),
+            subagent_cheap_effort: "low".to_string(),
+            dedup_disabled: false,
             subagent_cheap_model_antigravity: "gemini-4-hydrogen".to_string(),
             subagent_cheap_effort_antigravity: "high".to_string(),
             auto_approve_readonly: false,
@@ -87,6 +102,10 @@ impl Default for Config {
             intent_hints: true,
             session_summary: true,
             index_auto_init: true,
+            memory: true,
+            memory_file_context: true,
+            media_advisory: true,
+            media_min_bytes: 250_000,
         }
     }
 }
@@ -123,6 +142,28 @@ pub fn state_home() -> PathBuf {
         }
     }
     home_dir().join(".terser")
+}
+
+/// Python truthiness of a JSON value.
+pub fn py_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// `str(v or default)` for config values. A truthy non-string yields a marker that matches no
+/// valid model or effort level, so callers conservatively treat it as an invalid setting.
+fn py_str_or(v: &Value, default: &str) -> String {
+    match v {
+        Value::String(s) if !s.is_empty() => s.clone(),
+        v if !py_truthy(v) => default.to_string(),
+        _ => "\u{0}non-string".to_string(),
+    }
 }
 
 fn is_truthy(val: &str) -> bool {
@@ -203,6 +244,15 @@ pub fn load_config() -> Config {
             if let Some(b) = map.get("subagent_model_routing").and_then(|v| v.as_bool()) {
                 cfg.subagent_model_routing = b;
             }
+            if let Some(v) = map.get("subagent_cheap_model") {
+                cfg.subagent_cheap_model = py_str_or(v, "haiku");
+            }
+            if let Some(v) = map.get("subagent_cheap_effort") {
+                cfg.subagent_cheap_effort = py_str_or(v, "");
+            }
+            if let Some(v) = map.get("dedup_disabled") {
+                cfg.dedup_disabled = py_truthy(v);
+            }
             if let Some(b) = map.get("subagent_auto_spawn").and_then(|v| v.as_bool()) {
                 cfg.subagent_auto_spawn = b;
             }
@@ -258,6 +308,25 @@ pub fn load_config() -> Config {
             if let Some(b) = map.get("index_auto_init").and_then(|v| v.as_bool()) {
                 cfg.index_auto_init = b;
             }
+            if let Some(b) = map.get("memory").and_then(|v| v.as_bool()) {
+                cfg.memory = b;
+            }
+            if let Some(b) = map.get("memory_file_context").and_then(|v| v.as_bool()) {
+                cfg.memory_file_context = b;
+            }
+            if let Some(b) = map.get("media_advisory").and_then(|v| v.as_bool()) {
+                cfg.media_advisory = b;
+            }
+            if let Some(Value::Object(limits)) = map.get("media_advisory_bytes") {
+                // Mirrors hook_media: defaults overridden per kind; the smallest bounds any advisory.
+                let mut kinds = [("image", 1_000_000u64), ("pdf", 500_000), ("office", 250_000)];
+                for (kind, val) in kinds.iter_mut() {
+                    if let Some(n) = limits.get(*kind).and_then(|v| v.as_u64()) {
+                        *val = n;
+                    }
+                }
+                cfg.media_min_bytes = kinds.iter().map(|(_, v)| *v).min().unwrap_or(0);
+            }
             if let Some(n) = map.get("fail_streak").and_then(|v| v.as_i64()) {
                 cfg.fail_streak = n;
             }
@@ -278,6 +347,10 @@ pub fn load_config() -> Config {
             }
             if let Some(n) = map.get("archive_threshold_bytes").and_then(|v| v.as_u64()) {
                 cfg.archive_threshold_bytes = n as usize;
+            }
+            if let Some(value) = map.get("sensitive_persistence_guard") {
+                // Python `bool(cfg.get(...))`: accept explicit booleans and truthy values.
+                cfg.sensitive_persistence_guard = py_truthy(value);
             }
         }
     }
@@ -346,11 +419,17 @@ pub fn load_config() -> Config {
     if let Some(b) = env_bool("TERSER_PYTHON_WORKER") {
         cfg.python_worker = b;
     }
+    if let Some(b) = env_bool("TERSER_MEMORY") {
+        cfg.memory = b;
+    }
     if let Some(b) = env_bool("TERSER_INTENT_HINTS") {
         cfg.intent_hints = b;
     }
     if let Some(b) = env_bool("TERSER_SESSION_SUMMARY") {
         cfg.session_summary = b;
+    }
+    if let Some(b) = env_bool("TERSER_SENSITIVE_PERSISTENCE_GUARD") {
+        cfg.sensitive_persistence_guard = b;
     }
     cfg
 }

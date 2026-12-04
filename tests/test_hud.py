@@ -101,9 +101,11 @@ class HudFeedTest(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(sys, "stdout", out), mock.patch.dict(os.environ, {
             "TERSER_CLIENT_ID": "", "CODEX_THREAD_ID": "", "ANTIGRAVITY_CONVERSATION_ID": "",
+            "CLAUDE_SESSION_ID": "", "CLAUDE_CODE_SESSION_ID": "", "TERSER_SESSION_ID": "",
         }):
             self.assertEqual(hud.main(["--json"]), 0)
         data = json.loads(out.getvalue())
+        self.assertEqual(data["schema_version"], 1)
         self.assertEqual(data["lifetime"]["saved_tok"], 0)
         self.assertIsNone(data["session"])
 
@@ -124,9 +126,34 @@ class HudFeedTest(unittest.TestCase):
         data = hud.snapshot(str(path), host="codex")
         self.assertEqual(data["session"]["ctx_window"], 400_000)
         self.assertEqual(data["session"]["ctx_fill"], .25)
+        self.assertEqual(data["session"]["ctx_effective_window"], 400_000)
+        self.assertEqual(data["session"]["ctx_effective_fill"], .25)
         self.assertEqual(data["session"]["saved_tok"], 80)
         self.assertEqual(data["session"]["model"], "gpt-6.2-sol")
         self.assertFalse(data["routing"]["supported"])
+
+    def test_compact_warning_uses_effective_window(self) -> None:
+        path = self.home / "compact.jsonl"
+        path.write_text(json.dumps({"type": "assistant", "sessionId": "compact", "message": {
+            "id": "m", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 100}}}) + "\n", encoding="utf-8")
+        with mock.patch("runtime.analytics.context_window", return_value=200_000), \
+             mock.patch("runtime.autopilot.context_fill", return_value=0.45), \
+             mock.patch.dict(os.environ, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "100000"}):
+            session = hud.snapshot(str(path), host="claude")["session"]
+        self.assertEqual(session["ctx_effective_fill"], 0.9)
+        self.assertIn("85%", session["urgent_action"])
+
+    def test_unknown_compact_window_does_not_guess_fill(self) -> None:
+        path = self.home / "unknown.jsonl"
+        path.write_text(json.dumps({"type": "assistant", "sessionId": "unknown", "message": {
+            "id": "m", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 100}}}) + "\n", encoding="utf-8")
+        with mock.patch("runtime.analytics.context_window", return_value=200_000), \
+             mock.patch("runtime.autopilot.context_fill", return_value=0.9), \
+             mock.patch("runtime.hud_window.resolve", side_effect=ValueError("bad config")):
+            session = hud.snapshot(str(path), host="claude")["session"]
+        self.assertIsNone(session["ctx_effective_fill"])
+        self.assertEqual(session["ctx_window_source"], "unknown")
+        self.assertNotIn("85%", session["urgent_action"])
 
     def test_statusline_prefers_native_context_and_isolates_savings(self) -> None:
         from runtime import statusline
@@ -153,6 +180,19 @@ class HudFeedTest(unittest.TestCase):
         latest.assert_not_called()
         self.assertEqual(session["session_id"], "missing")
         self.assertNotIn("ctx_fill", session)
+
+    def test_unknown_model_does_not_use_reference_rate_as_session_savings(self) -> None:
+        transcript = self.home / "unknown.jsonl"
+        transcript.write_text(json.dumps({"type": "assistant", "sessionId": "unknown", "message": {
+            "model": "unrecognized-model-xyz", "usage": {"input_tokens": 10},
+        }}) + "\n", encoding="utf-8")
+        self._savings([{"session_id": "unknown", "raw_tok": 40, "saved_tok": 20}])
+        data = hud.snapshot(str(transcript), host="claude")
+        self.assertEqual(data["session"]["saved_tok"], 20)
+        self.assertIsNone(data["session"]["saved_usd"])
+        self.assertIsNone(data["session"]["cache_warmth_remaining_s"])
+        self.assertIsNone(data["session"]["cache_expiry_basis"])
+        self.assertEqual(data["price"]["basis"], "configured reference rate")
 
     def test_claude_transcript_prefers_recorded_id_over_a_copied_filename(self) -> None:
         path = self.home / "exported-transcript.jsonl"

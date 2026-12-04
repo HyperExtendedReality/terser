@@ -176,7 +176,37 @@ fn note_retry(prev: &mut Map<String, Value>, soft_denies: i64, host: &str) {
     }
 }
 
+fn store_contains_private(store: &Map<String, Value>) -> bool {
+    fn collect(value: &Value, combined: &mut String) {
+        match value {
+            Value::String(s) => combined.push_str(s),
+            Value::Array(items) => {
+                for item in items { collect(item, combined); }
+            }
+            Value::Object(items) => {
+                for (key, item) in items {
+                    combined.push_str(key);
+                    collect(item, combined);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut combined = String::new();
+    for (key, value) in store {
+        combined.push_str(key);
+        collect(value, &mut combined);
+    }
+    crate::redaction::strip_private_regions(&combined) != combined
+}
+
 fn save_store(sid: &str, store: &mut Map<String, Value>) {
+    // Refuse the complete structured write when a marker occurs anywhere,
+    // including across adjacent keys or values. Do this before externalizing
+    // snapshots so a rejected store never creates a new blob.
+    if store_contains_private(store) {
+        return;
+    }
     for bucket_key in ["reads", "mcp", "searches"] {
         if let Some(Value::Object(bucket)) = store.get_mut(bucket_key) {
             if bucket.len() > MAX_STORE_ENTRIES {
@@ -210,6 +240,11 @@ fn blob_path(digest: &str) -> PathBuf {
 
 /// Store `text` content-addressed by the SHA-256 of its UTF-8 bytes (shared with Python).
 fn write_blob(text: &str) -> Option<String> {
+    // Read snapshots must remain byte-exact for diffing. Never persist a
+    // transformed snapshot: skip caching the whole value instead.
+    if crate::redaction::strip_private_regions(text) != text {
+        return None;
+    }
     let digest = sha256_hex(text.as_bytes());
     let p = blob_path(&digest);
     if p.is_file() {
@@ -262,7 +297,10 @@ fn externalize_snapshots(store: &mut Map<String, Value>) {
         let Some(Value::String(snap)) = e.get("snapshot") else {
             continue;
         };
-        if let Some(digest) = write_blob(snap) {
+        if crate::redaction::strip_private_regions(snap) != *snap {
+            e.remove("snapshot");
+            e.remove("snapshot_sha");
+        } else if let Some(digest) = write_blob(snap) {
             e.remove("snapshot");
             e.insert("snapshot_sha".into(), Value::String(digest));
         }
@@ -642,7 +680,8 @@ pub fn check_read(
 
     let sha = sha256_hex(&raw_bytes);
     let text_snapshot: Option<String> = if raw_bytes.len() <= MAX_SNAPSHOT_BYTES {
-        Some(String::from_utf8_lossy(&raw_bytes).into_owned())
+        let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+        (crate::redaction::strip_private_regions(&text) == text).then_some(text)
     } else {
         None
     };
@@ -1196,6 +1235,27 @@ fn host_capped_end_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_snapshot_is_not_written_or_kept_inline() {
+        assert!(write_blob("visible <private>secret</private>").is_none());
+        let mut store = Map::new();
+        store.insert("reads".into(), json!({"file": {"snapshot": "visible <PRIVATE>secret"}}));
+        externalize_snapshots(&mut store);
+        assert!(store["reads"]["file"].get("snapshot").is_none());
+        assert!(store["reads"]["file"].get("snapshot_sha").is_none());
+    }
+
+    #[test]
+    fn private_markers_in_structured_store_block_persistence() {
+        let mut store = Map::new();
+        store.insert("reads".into(), json!({"file": {"description": "<private>secret</private>"}}));
+        assert!(store_contains_private(&store));
+        store.insert("reads".into(), json!({"file": {"<priv": "ate>secret</private>"}}));
+        assert!(store_contains_private(&store));
+        store.insert("reads".into(), json!({"file": {"description": "visible"}}));
+        assert!(!store_contains_private(&store));
+    }
 
     #[test]
     fn antigravity_large_file_caps_recorded_end_line() {

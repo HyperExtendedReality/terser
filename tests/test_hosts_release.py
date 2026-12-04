@@ -164,7 +164,8 @@ class HostInstallTests(_HostCase):
         self.assertTrue(win.startswith('& "C:\\Py\\python.exe"'))
 
     def test_install_and_uninstall_round_trip(self) -> None:
-        env = {"OPENCODE_CONFIG_DIR": str(self.tmp / "oc"), "CURSOR_HOME": str(self.tmp / "cur")}
+        env = {"OPENCODE_CONFIG_DIR": str(self.tmp / "oc"), "CURSOR_HOME": str(self.tmp / "cur"),
+               "TERSER_HOME": str(self.tmp / "state")}
         cur = self.tmp / "cur"
         cur.mkdir()
         (cur / "mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}), encoding="utf-8")
@@ -184,8 +185,8 @@ class HostInstallTests(_HostCase):
         cur = self.tmp / "cur"
         cur.mkdir()
         (cur / "hooks.json").write_text("{not json", encoding="utf-8")
-        with self.assertRaises(ValueError):
-            host_install.install_cursor("/py", env={"CURSOR_HOME": str(cur)})
+        with self.assertRaises((ValueError, RuntimeError)):
+            host_install.install_cursor("/py", env={"CURSOR_HOME": str(cur), "TERSER_HOME": str(self.tmp / "state")})
         self.assertEqual((cur / "hooks.json").read_text(encoding="utf-8"), "{not json")
 
 

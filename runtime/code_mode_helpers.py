@@ -420,6 +420,18 @@ def _write_atomic(p: Path, text: str) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _journal_dir() -> Path:
+    from runtime.config import state_home
+
+    return state_home() / "edit-journal"
+
+
+def _cancelled() -> bool:
+    """True when the caller asked to stop between file writes (cancel-file marker)."""
+    marker = os.environ.get("TERSER_CODE_MODE_CANCEL_FILE", "")
+    return bool(marker) and os.path.exists(marker)
+
+
 def _finish(stream: Any = None) -> list[str]:
     """Print the staged-edit summary (and write when APPLY). Returns edited paths."""
     stream = stream or sys.stdout
@@ -434,9 +446,32 @@ def _finish(stream: Any = None) -> list[str]:
                 )
                 if not unchanged:
                     raise CodeModeError(f"{_rel(p)} changed during staging")
-            for p, _, after in changed:
-                _write_atomic(p, after)
-                edited.append(str(p))
+            # Durable staging: originals and new bytes are journaled before the first
+            # replacement, so a crash mid-batch is recoverable (edit_journal.recover).
+            from runtime import edit_journal
+
+            base = _journal_dir()
+            try:
+                note = edit_journal.recover(base)
+            except Exception:
+                note = []
+            for rep in note:
+                if rep.get("rolled_back") or rep.get("unresolved"):
+                    print("[terser-code-mode] recovered an interrupted edit batch "
+                          f"{rep['txid']}: rolled back {rep.get('rolled_back') or []}; "
+                          f"unresolved {rep.get('unresolved') or []}", file=stream)
+            try:
+                tx = edit_journal.EditJournal(base).prepare(
+                    [(p, None if p in _created else before, after, None) for p, before, after in changed],
+                    root=ROOT,
+                )
+            except edit_journal.JournalError as exc:
+                raise CodeModeError(str(exc)) from exc
+            try:
+                tx.apply(lambda p, text: _write_atomic(p, text), cancelled=_cancelled)
+            except edit_journal.ApplyFailed as exc:
+                raise CodeModeError(str(exc)) from exc
+            edited.extend(str(p) for p, _, _ in changed)
             print("\n[terser-code-mode] applied: " + "; ".join(diffstat()), file=stream)
             for path in edited:
                 print(f"[terser-code-mode] edited: {path}", file=stream)

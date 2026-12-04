@@ -91,35 +91,209 @@ fn env_str(key: &str) -> String {
     env::var(key).unwrap_or_default()
 }
 
-/// True when `loop_guard.apply_form_repair` provably repairs nothing for `(host, ws)`.
-pub fn form_repair_is_noop(host: &str, ws: &str, cfg: &Config) -> bool {
+/// The fresh, signature-valid form-repair gate entry for `(host, ws)`, if any. An entry is
+/// only trusted while every input that decided it (facts file, `.git/config`, TokenEconomizer
+/// env, TTL) is unchanged, so its decision equals running `loop_guard.apply_form_repair`.
+fn form_repair_gate_entry(host: &str, ws: &str, cfg: &Config) -> Option<Map<String, Value>> {
     if !cfg.form_repair || cfg.shadow || ws.is_empty() {
-        return true;
+        return None;
     }
-    let Ok(text) = fs::read_to_string(state_home().join(FORM_REPAIR_GATE_FILE)) else {
-        return false;
+    let text = fs::read_to_string(state_home().join(FORM_REPAIR_GATE_FILE)).ok()?;
+    let Value::Object(mut gate) = serde_json::from_str::<Value>(&text).ok()? else {
+        return None;
     };
-    let Ok(Value::Object(gate)) = serde_json::from_str::<Value>(&text) else {
-        return false;
+    let Some(Value::Object(entry)) = gate.remove(&format!("{host}|{ws}")) else {
+        return None;
     };
-    let Some(Value::Object(entry)) = gate.get(&format!("{host}|{ws}")) else {
-        return false;
-    };
-    let s = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or("");
+    let s = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let fresh = entry
         .get("at")
         .and_then(Value::as_f64)
         .map(|at| (now_secs() - at) < FORM_REPAIR_GATE_TTL_S && at <= now_secs() + 5.0)
         .unwrap_or(false);
-    fresh
-        && entry.get("has").and_then(Value::as_bool) == Some(false)
+    let valid = fresh
         && s("te_home") == env_str("TOKENECONOMIZER_HOME")
         && s("te_repo") == env_str("TOKENECONOMIZER_REPO")
         && s("ceilings") == env_str("GIT_CEILING_DIRECTORIES")
         && s("home") == env_str("HOME")
         && !s("git_config").is_empty()
-        && sig_matches(entry.get("facts_sig"), s("facts"))
-        && sig_matches(entry.get("git_sig"), s("git_config"))
+        && sig_matches(entry.get("facts_sig"), &s("facts"))
+        && sig_matches(entry.get("git_sig"), &s("git_config"));
+    valid.then_some(entry)
+}
+
+/// True when `loop_guard.apply_form_repair` provably repairs nothing for `(host, ws)`.
+pub fn form_repair_is_noop(host: &str, ws: &str, cfg: &Config) -> bool {
+    if !cfg.form_repair || cfg.shadow || ws.is_empty() {
+        return true;
+    }
+    form_repair_gate_entry(host, ws, cfg)
+        .is_some_and(|e| e.get("has").and_then(Value::as_bool) == Some(false))
+}
+
+/// The ordered `(bad, good)` rewrites Python's `apply_form_repair` derived from the confirmed
+/// EnvFacts, when the gate entry that recorded them is still provably current. `None` means
+/// "cannot prove it": the caller must delegate.
+pub fn form_repair_candidates(host: &str, ws: &str, cfg: &Config) -> Option<Vec<(String, String)>> {
+    let entry = form_repair_gate_entry(host, ws, cfg)?;
+    if entry.get("has").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let repairs = entry.get("repairs")?.as_array()?;
+    let mut out = Vec::with_capacity(repairs.len());
+    for pair in repairs {
+        let pair = pair.as_array()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        out.push((pair[0].as_str()?.to_string(), pair[1].as_str()?.to_string()));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Python `str.isspace` for ASCII (includes the 0x1c-0x1f separators Rust does not).
+pub fn py_ascii_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '\x1c'..='\x1f')
+}
+
+/// Mirrors `loop_guard._PLAIN_EXE_RE` (`^[A-Za-z0-9_.+\-]+$`) for already-stripped forms.
+pub fn is_plain_executable(form: &str) -> bool {
+    !form.is_empty()
+        && form
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'))
+}
+
+/// Apply `loop_guard.apply_form_repair`'s leading-prefix rewrite for an ASCII command.
+/// Returns `(repaired, bad, good)` for the first matching candidate. Callers must have
+/// verified the command is ASCII and single-line.
+pub fn apply_form_repairs(
+    command: &str,
+    candidates: &[(String, String)],
+) -> Option<(String, String, String)> {
+    let stripped = command.trim_start_matches(py_ascii_space);
+    let lead = &command[..command.len() - stripped.len()];
+    for (bad, good) in candidates {
+        if bad.is_empty() {
+            continue;
+        }
+        let matches = stripped == bad
+            || (stripped.starts_with(bad.as_str())
+                && stripped[bad.len()..].chars().next().is_some_and(py_ascii_space));
+        if matches {
+            return Some((
+                format!("{lead}{good}{}", &stripped[bad.len()..]),
+                bad.clone(),
+                good.clone(),
+            ));
+        }
+    }
+    None
+}
+
+/// True when Python's `_is_archive_recovery` could classify this shell call as recovery
+/// (it then skips FormRepair). Deliberately a superset: false positives only delegate.
+pub fn shell_may_be_archive_recovery(tool_input: &Map<String, Value>, cmd: &str, cfg: &Config) -> bool {
+    if cfg.dedup_disabled || env::var("TERSER_NO_DEDUP").is_ok_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    if ["no_dedup", "fresh", "bypass_dedup", "CommandLine"]
+        .iter()
+        .any(|k| tool_input.contains_key(*k))
+    {
+        return true;
+    }
+    let low = cmd.to_lowercase();
+    [
+        "terse", "cli.py", "runtime.cli", "expand", "query", "search-archives", "--no-dedup",
+        "--fresh", "sandbox",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+fn lease_held(name: &str) -> bool {
+    fs::metadata(state_home().join(format!("{name}.lease")))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| now_secs() - d.as_secs_f64() < ROLLUP_LEASE_SECONDS)
+        .unwrap_or(false)
+}
+
+/// Mirrors the episode key in `unified_hook._trigger_background_fold`. `None` when the inputs
+/// are outside the range where the Rust normalization is known to equal Python's; the caller
+/// then treats the lease as not held (delegates), which is always the safe direction.
+fn episode_lease_name(host: &str, ws: &str, sid: &str) -> Option<String> {
+    let odd_ws = !ws.is_ascii()
+        || ws.contains('%')
+        || ws.trim().starts_with("file://")
+        || {
+            let b = ws.trim().as_bytes();
+            b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':'
+        };
+    if odd_ws || !sid.is_ascii() || !host.is_ascii() {
+        return None;
+    }
+    let q = |t: &str| serde_json::to_string(t).ok();
+    let text = format!("[{}, {}, {}]", q(host)?, q(&normalize_ws(ws))?, q(sid)?);
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("episode-{}", &hex[..24]))
+}
+
+/// Claude Agent/Task PreToolUse fan-out checkpoint: true when
+/// `unified_hook._trigger_background_fold(... "pre-fanout")` provably spawns nothing and
+/// writes nothing (feature off, or both leases still held). A due checkpoint is never
+/// decided here: spawning needs the sensitive-payload check and job spool, so it delegates.
+pub fn fanout_checkpoint_is_noop(host: &str, ws: &str, sid: &str, payload: &Map<String, Value>, cfg: &Config) -> bool {
+    if !cfg.fanout_checkpoint || cfg.shadow {
+        return true;
+    }
+    match payload.get("hook_event_name") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(ev)) => {
+            if matches!(ev.to_lowercase().as_str(), "sessionstart" | "sessionend" | "stop") {
+                return false;
+            }
+        }
+        Some(_) => return false,
+    }
+    if !lease_held(&format!("rollup-{host}")) {
+        return false;
+    }
+    // Rollup lease held: Python falls to the per-episode path.
+    if !cfg.memory || ws.is_empty() || sid.is_empty() {
+        return true;
+    }
+    episode_lease_name(host, ws, sid).is_some_and(|name| lease_held(&name))
+}
+
+/// Claude Grep: true when Python's `try_answer_large_grep` returns before consulting the
+/// index because of the call's shape (scope options, unknown keys, count mode).
+pub fn claude_grep_shape_is_noop(tool_input: &Map<String, Value>) -> bool {
+    const SCOPE: &[&str] = &[
+        "glob", "type", "-i", "-A", "-B", "-C", "context", "multiline", "head_limit", "offset",
+    ];
+    // Python: `value not in (None, "", False)`; 0 == False there.
+    let unset = |v: &Value| match v {
+        Value::Null => true,
+        Value::Bool(b) => !*b,
+        Value::String(s) => s.is_empty(),
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        _ => false,
+    };
+    if SCOPE.iter().any(|k| tool_input.get(*k).is_some_and(|v| !unset(v))) {
+        return true;
+    }
+    if tool_input
+        .keys()
+        .any(|k| k != "pattern" && k != "path" && k != "output_mode" && !SCOPE.contains(&k.as_str()))
+    {
+        return true;
+    }
+    matches!(tool_input.get("output_mode"), Some(Value::String(m)) if m == "count")
 }
 
 /// Claude Bash PreToolUse: true when `loop_guard.apply_form_repair` provably repairs nothing.
@@ -561,6 +735,83 @@ pub fn rollup_lease_held(host: &str) -> bool {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| now_secs() - d.as_secs_f64() < ROLLUP_LEASE_SECONDS)
         .unwrap_or(false)
+}
+
+/// Mirrors `unified_hook._is_archive_file`: a file under Terser's own archive/recovery
+/// directories is an explicit recovery read and bypasses dedup and outlining.
+pub fn is_archive_file(fp: &str) -> bool {
+    if fp.is_empty() {
+        return false;
+    }
+    fn norm(p: &Path) -> String {
+        let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let text = resolved.to_string_lossy().to_string();
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
+        if cfg!(windows) {
+            text.to_lowercase().replace('/', "\\")
+        } else {
+            text
+        }
+    }
+    let root = norm(&state_home());
+    let target = norm(Path::new(fp));
+    let sep = std::path::MAIN_SEPARATOR;
+    let Some(rest) = target.strip_prefix(&format!("{root}{sep}")) else {
+        return false;
+    };
+    // Python inspects every component of `target[len(root):]`, including the file name.
+    rest.split(sep)
+        .any(|part| matches!(part, "archive" | "archives" | "sandbox" | "raw-archives" | "line-recovery"))
+}
+
+/// True when the Python Read handler could attach an advisory (`hook_media` or
+/// `hook_filectx`) so the native path must not answer. Conservative: any doubt returns true.
+/// Both only run for Claude outside shadow mode.
+pub fn read_advisory_possible(fp: &str, cfg: &Config) -> bool {
+    if cfg.shadow {
+        return false;
+    }
+    if cfg.memory && cfg.memory_file_context && memory_store_present() {
+        return true;
+    }
+    if !cfg.media_advisory {
+        return false;
+    }
+    let ext = Path::new(fp)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    const MEDIA_EXT: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".pdf", ".docx", ".xlsx",
+        ".pptx", ".doc", ".xls", ".ppt",
+    ];
+    if !MEDIA_EXT.contains(&ext.as_str()) {
+        return false;
+    }
+    // An unreadable file cannot advise (Python's stat raises and returns None).
+    fs::metadata(fp).map(|m| m.len() >= cfg.media_min_bytes).unwrap_or(false)
+}
+
+/// Any workspace memory database exists (`state/memory/*.sqlite3`). With none, `file_context`
+/// returns None without side effects.
+pub(crate) fn memory_store_present() -> bool {
+    let Ok(entries) = fs::read_dir(state_home().join("memory")) else {
+        return false;
+    };
+    entries.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".sqlite3"))
+}
+
+/// Mirrors `unified_hook._is_archive_recovery` for `mcp__` tools: explicit archive expansion.
+pub fn is_archive_recovery_mcp(tool: &str, args: &Map<String, Value>) -> bool {
+    let name = tool.to_lowercase();
+    if name.contains("terser") && (name.contains("expand_sandbox") || name.contains("search_sandbox")) {
+        return true;
+    }
+    let action = args.get("action").map(|v| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    });
+    matches!(action.map(|a| a.to_lowercase()).as_deref(), Some("expand_sandbox") | Some("search_sandbox")) && name.contains("terser")
 }
 
 #[cfg(test)]

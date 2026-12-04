@@ -13,7 +13,7 @@ Commands:
   failures [N] Recent local tool failure records, with command text and output omitted
   logs [--tail N] [--component X] [--json]  Show recent internal Terser errors from errors.jsonl
   gc [--dry-run] [--max-mb N] [--max-days N] [--no-vacuum] [--force] [--json]  Clean stale workers, caches, and oversized indexes
-  mcp-proxy [--eager-tools] -- <cmd>  Wrap stdio MCP with on-demand schemas by default
+  mcp-proxy [--defer-tools|--eager-tools] -- <cmd>  Wrap stdio MCP; full tool declarations by default
   security-report  Secret-leak and config audit for this workspace
   dashboard     Generate/refresh local analytics dashboard
   memory        Capture, query, edit, delete, or export workspace memory
@@ -428,6 +428,20 @@ def _cmd_doctor(host: str, cwd: str) -> int:
             print(f"  [FAIL] {label:<20}: {exc}")
             ok = False
     print(f"  [INFO] Config file     : {config_path()} ({'exists' if config_path().is_file() else 'defaults'})")
+    cfg = load_config()
+    mode = 'disabled' if not cfg.get('enabled') else 'shadow' if cfg.get('shadow') else 'enabled'
+    print(f"  [INFO] Configured mode : {mode} (does not verify host hook delivery)")
+    features = ('bash_compress', 'read_cache', 'outline_first', 'fts_sandbox', 'archive_large_outputs', 'code_mode')
+    print('  [INFO] Feature config  : ' + ', '.join(f"{key}={'on' if cfg.get(key) else 'off'}" for key in features))
+    if host == 'codex':
+        print('  [INFO] Host limitation : Codex PostToolUse cannot replace native tool output; use terse exec or MCP actions.')
+    elif host == 'claude':
+        print('  [INFO] Desktop HUD     : bundled mod (hooks.json modules); host support is checked in the HUD rows below.')
+    elif host not in ('antigravity',):
+        print('  [INFO] Host support    : capabilities vary by host; configured features may not be available.')
+    from runtime import doctor_capabilities
+    for line in doctor_capabilities.report(host):
+        print(line)
     sb_db = state_home() / "sandbox.db"
     if sb_db.is_file():
         hres = context_sandbox.heal_sqlite_db(sb_db)
@@ -505,6 +519,19 @@ def main(argv: list[str] | None = None) -> int:
         if not text.endswith("\n"):
             sys.stdout.write("\n")
         return 0
+    if cmd == "search-archives":
+        import argparse
+        parser = argparse.ArgumentParser(prog="terse search-archives")
+        parser.add_argument("query")
+        parser.add_argument("--session")
+        parser.add_argument("--source")
+        parser.add_argument("--limit", type=int, default=10)
+        parser.add_argument("--cursor")
+        options = parser.parse_args(sub)
+        result = context_sandbox.search_archives(options.query, workspace=cwd, session_id=options.session,
+                                                  source=options.source, limit=options.limit, cursor=options.cursor)
+        print(json.dumps(result, ensure_ascii=False))
+        return 1 if "error" in result else 0
     if cmd == "query":
         if len(sub) < 2:
             print('Usage: terse query <archive-id|--last> "<keywords>"', file=sys.stderr)
@@ -541,7 +568,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         from runtime.config import no_window_kwargs
 
-        return int(subprocess.run([sys.executable, str(bench_py), *(arg for arg in sub if arg != "--codex")], **no_window_kwargs()).returncode)
+        return int(subprocess.run([sys.executable, str(bench_py), *(arg for arg in sub if arg != "--codex")],
+                                  stdout=sys.stdout, stderr=sys.stderr, **no_window_kwargs()).returncode)
     if cmd == "audit-config":
         print(config_auditor.format_audit(config_auditor.audit_workspace(cwd)))
         return 0
@@ -665,6 +693,8 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "filters":
         from runtime import user_filters
 
+        if sub[:1] and sub[0] in ("trust", "untrust", "status", "diff", "selftest", "explain"):
+            return user_filters.main(list(sub), cwd)
         for path, scope in user_filters.filter_files(cwd):
             print(f"{scope:<8} {path} ({'present' if path.is_file() else 'absent'})")
         for path in user_filters.ignore_files(cwd):
@@ -758,10 +788,14 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     for r in rows:
                         ef, co = r["efficiency"], r["cost"]
+                        cost_label = (f"estimated cost=${co['total_usd']:.4f}"
+                                      if co['total_usd'] is not None else "estimated cost=unavailable (partial pricing)")
+                        if co['marginal_turn_cost_usd'] is not None:
+                            cost_label += f" (${co['marginal_turn_cost_usd']:.4f}/turn)"
                         print(
                             f"- {r['session_id'][:24]}: N={ef['turns']} turns, "
                             f"{ef['calls_per_turn']} calls/turn, serial={ef['serial_single_tool_turns']}, "
-                            f"cost=${co['total_usd']:.4f} (${co['marginal_turn_cost_usd']:.4f}/turn)"
+                            f"{cost_label}"
                         )
                         for hint in ef["coaching"]:
                             print(f"  tip: {hint}")
