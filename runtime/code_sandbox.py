@@ -12,11 +12,19 @@ wall time          enforced (parent watchdog + job terminate)     enforced (pare
 output size        enforced (bounded drain, kill on overflow)     enforced (same)
 process count      enforced (ActiveProcessLimit)                  NOT enforced (see below)
 kill descendants   enforced (KILL_ON_JOB_CLOSE / TerminateJob)    enforced via process group*
-filesystem         NOT enforced                                   NOT enforced
-network            NOT enforced                                   enforced only if `unshare -rn`
-                                                                   works on this host
+filesystem         enforced via terser-confine (AppContainer)*    enforced via terser-confine
+                                                                   (Landlock)*; else NOT enforced
+network            enforced via terser-confine (AppContainer)*    enforced via terser-confine
+                                                                   (user+net namespace)* or `unshare -rn`
 secret env         enforced by scrubbing the child environment    same
 =================  =============================================  ==========================
+
+* ``terser-confine`` (native/terser-fast, Rust) is used only when ``require_confinement=True`` and a
+  startup probe has PROVEN that this host denies a file read/write outside the grants and a loopback
+  connect. Otherwise the capability is reported as not enforced and ``run`` fails closed. On Windows the
+  child sees a private copy of the interpreter and only the scratch dir is writable; world-readable
+  system files stay readable (AppContainer cannot hide them). Interpreters other than ``sys.executable``
+  need their directory passed via ``allow_read``.
 
 * a descendant that calls ``setsid`` can leave the group; POSIX RLIMIT_NPROC is per-user and
   cannot cap this child's tree safely, so it is reported as not enforced.
@@ -220,6 +228,132 @@ def _win_create_job(limits: SandboxLimits) -> Any:
     return job
 
 
+# --- OS confinement (terser-confine, Rust) -------------------------------------------------------
+
+_ROOT = __import__("pathlib").Path(__file__).resolve().parent.parent
+_PROBE_SRC = r"""
+import os, socket, sys
+d, canary, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+def denied(fn):
+    try:
+        fn()
+    except OSError:
+        return True
+    return False
+def conn():
+    s = socket.socket(); s.settimeout(2); s.connect(("127.0.0.1", port)); s.close()
+def wr():
+    with open(os.path.join(d, "w.txt"), "w") as f:
+        f.write("ok")
+print("fs_read_denied=%d fs_write_denied=%d net_denied=%d scratch_write_ok=%d" % (
+    denied(lambda: open(canary).read()), denied(lambda: open(canary + ".w", "w").write("x")),
+    denied(conn), not denied(wr)))
+"""
+_CONFINE: dict[str, Any] | None = None
+
+
+def _confine_helper() -> str | None:
+    name = "terser-confine.exe" if os.name == "nt" else "terser-confine"
+    for base in (_ROOT / "bin", _ROOT / "native" / "terser-fast" / "target" / "release"):
+        if (base / name).is_file():
+            return str(base / name)
+    return None
+
+
+def _confine_runtime() -> tuple[str, list[str]]:
+    """Interpreter path and read-only grants for a confined Python child.
+
+    Windows: an AppContainer cannot be granted access to an admin-owned install, so a private
+    copy (python, DLLs, stdlib; no site-packages) is staged once under the state dir.
+    """
+    if os.name != "nt":
+        return sys.executable, [sys.base_prefix]
+    from runtime.config import state_home
+    base = os.path.realpath(sys.base_prefix)
+    exe = os.path.join(base, "python.exe")
+    stamp = f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}-{int(os.stat(exe).st_mtime)}"
+    dest = state_home() / "confine-python" / stamp
+    if not (dest / "python.exe").is_file():
+        tmp = dest.with_name(dest.name + f".tmp{os.getpid()}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        for f in os.listdir(base):
+            if f.lower().endswith((".dll", ".exe")) and not f.lower().startswith(("pythonw", "python3.dll.")):
+                shutil.copy2(os.path.join(base, f), tmp / f)
+        skip = shutil.ignore_patterns("site-packages", "test", "tests", "idlelib", "__pycache__", "turtledemo")
+        for sub in ("DLLs", "Lib"):
+            if os.path.isdir(os.path.join(base, sub)):
+                shutil.copytree(os.path.join(base, sub), tmp / sub, ignore=skip)
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)  # a concurrent run staged it first
+    return str(dest / "python.exe"), [str(dest)]
+
+
+def _confine_cmd(helper: str, argv: list[str], scratch: str, allow_read: tuple[str, ...],
+                 child_env: dict[str, str] | None = None) -> list[str]:
+    exe, ro = _confine_runtime()
+    out = [helper]
+    for d in [*ro, *allow_read]:
+        out += ["--ro", d]
+    out += ["--rw", scratch, "--cwd", scratch]
+    # The helper keeps the full environment (profile creation needs it); the child gets only this.
+    for k, v in (child_env if child_env is not None else scrub_env(None, home=scratch)).items():
+        out += ["--env", f"{k}={v}"]
+    out += ["--"]
+    rest = list(argv)
+    if rest and os.path.realpath(rest[0]) == os.path.realpath(sys.executable):
+        rest[0] = exe
+    return out + rest
+
+
+def _confine_probe() -> dict[str, Any]:
+    """Prove confinement on this host with a harmless child; unproven means unavailable."""
+    global _CONFINE
+    if _CONFINE is not None:
+        return dict(_CONFINE)
+    info: dict[str, Any] = {"available": False, "helper": None, "mechanism": "", "reason": ""}
+    helper = _confine_helper()
+    info["helper"] = helper
+    if not helper:
+        info["reason"] = "terser-confine not built (python scripts/install.py --build-native)"
+    elif sys.platform not in ("win32",) and not sys.platform.startswith("linux"):
+        info["reason"] = f"no OS confinement backend on {sys.platform}"
+    else:
+        import socket
+        outer = tempfile.mkdtemp(prefix="terser-probe-")
+        scratch = tempfile.mkdtemp(prefix="terser-probe-rw-")
+        srv = socket.socket()
+        try:
+            canary = os.path.join(outer, "canary.txt")
+            with open(canary, "w") as fh:
+                fh.write("secret")
+            with open(os.path.join(scratch, "probe.py"), "w") as fh:
+                fh.write(_PROBE_SRC)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            argv = [sys.executable, "-I", os.path.join(scratch, "probe.py"), scratch, canary, str(srv.getsockname()[1])]
+            from runtime.config import no_window_kwargs
+            r = subprocess.run(_confine_cmd(helper, argv, scratch, ()), capture_output=True, timeout=60, check=False,
+                               **no_window_kwargs())
+            out = r.stdout.decode("utf-8", "replace").strip()
+            want = "fs_read_denied=1 fs_write_denied=1 net_denied=1 scratch_write_ok=1"
+            if r.returncode == 0 and out == want:
+                info.update(available=True, mechanism="appcontainer" if os.name == "nt" else "landlock+netns")
+            else:
+                info["reason"] = (f"probe did not prove confinement (rc={r.returncode}): "
+                                  f"{(out or r.stderr.decode('utf-8', 'replace')).strip()[:200]}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            info["reason"] = f"probe failed: {type(exc).__name__}: {exc}"
+        finally:
+            srv.close()
+            shutil.rmtree(outer, ignore_errors=True)
+            shutil.rmtree(scratch, ignore_errors=True)
+    _CONFINE = info
+    return dict(info)
+
+
 # --- capability detection --------------------------------------------------------------------
 
 _DETECT: dict[str, Any] | None = None
@@ -272,6 +406,13 @@ def detect(*, refresh: bool = False) -> dict[str, Any]:
             info["reason"] = str(exc)
     else:
         info["reason"] = "unsupported platform"
+    if info["backend"] != "none":
+        conf = _confine_probe()
+        info["confine"] = conf
+        if conf["available"]:
+            tag = f"enforced:{conf['mechanism']}"
+            info["enforcement"]["filesystem"] = tag
+            info["enforcement"]["network"] = tag
     _DETECT = info
     return dict(info)
 
@@ -291,6 +432,7 @@ def run(
     scrub: bool | None = None,
     allow_env: tuple[str, ...] = (),
     stdin_bytes: bytes = b"",
+    allow_read: tuple[str, ...] = (),
 ) -> SandboxResult:
     """Run ``argv`` under limits. ``mode`` is ``isolated`` (fail closed) or ``trusted-local``."""
     if mode not in ("isolated", "trusted-local"):
@@ -317,8 +459,18 @@ def run(
         enforcement["output"] = "enforced:bounded-drain"
         enforcement["secret_env"] = "enforced:scrubbed-allowlist" if scrub else "not-enforced"
         cmd = list(argv)
-        if isolated and os.name == "posix" and enforcement.get("network") == "enforced:unshare-net":
-            cmd = [caps["unshare"], "-rn", *cmd]
+        confine = isolated and require_confinement and bool(caps.get("confine", {}).get("available"))
+        if confine:
+            child_env = dict(child_env, TEMP=scratch, TMP=scratch, TMPDIR=scratch)
+            cmd = _confine_cmd(caps["confine"]["helper"], cmd, scratch, tuple(allow_read), child_env)
+            child_env = dict(os.environ)  # helper only; the child's environment is passed explicitly
+        elif isolated:
+            # Capability exists but was not requested: report what this run really enforced.
+            enforcement["filesystem"] = "not-enforced"
+            enforcement["network"] = "not-enforced"
+            if os.name == "posix" and caps.get("unshare"):
+                cmd = [caps["unshare"], "-rn", *cmd]
+                enforcement["network"] = "enforced:unshare-net"
         return _spawn_and_watch(cmd, cwd, child_env, limits, isolated, cancel, rpc_handler,
                                 stdin_bytes, enforcement, notes)
     finally:
@@ -568,7 +720,8 @@ def run_brokered(
 
             ev = cancel or broker._cancel
             holder["r"] = run([sys.executable, "-I", "-X", "utf8", prelude, script], cwd=cwd, limits=limits,
-                              cancel=ev, rpc_handler=handler, require_confinement=require_confinement)
+                              cancel=ev, rpc_handler=handler, require_confinement=require_confinement,
+                              allow_read=(scratch,))
 
         result = broker.run(program)
         sbx = holder.get("r")

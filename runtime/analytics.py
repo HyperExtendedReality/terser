@@ -812,6 +812,97 @@ def saved_cost(saved_tokens: int, price: dict[str, float], resend_turns: float =
     return saved_tokens * pin * (initial + resend_turns * price["cache_read_mult"])
 
 
+def observed_later_calls(session: "SessionStats | None", ts: float) -> int | None:
+    """Provider requests that followed ``ts`` in ``session`` and could still re-read a kept-out token.
+
+    Counting stops at the first compaction-like cache reset (the kept-out tokens left the prefix) and
+    at session end. ``None`` means the session has no per-request timing, so the caller must fall back.
+    """
+    rows = getattr(session, "request_usage", None) if session is not None else None
+    if not rows or not ts:
+        return None
+    n = 0
+    prev_cr = None
+    for _model, row_ts, _inp, cr, _cw, _cw1h, _out in rows:
+        if row_ts and row_ts > ts:
+            if prev_cr and cr < int(prev_cr * 0.60):
+                break
+            n += 1
+        prev_cr = cr
+    return n
+
+
+def saved_value(
+    savings: list[dict[str, Any]],
+    sessions: list["SessionStats"],
+    price: dict[str, float],
+    *,
+    fallback_turns: float = DEFAULT_REREAD_TURNS,
+    force_constant: bool = False,
+) -> dict[str, Any]:
+    """Value kept-out tokens per event using observed later calls; the constant is a labelled fallback.
+
+    An event is observed when its ``session_id`` matches a parsed session that has request timing.
+    ``force_constant`` (an explicit ``--reread-turns``) values every event with ``fallback_turns``.
+    """
+    by_id = {s.session_id: s for s in sessions if s.session_id}
+    usd = 0.0
+    tokens = obs_tokens = fb_tokens = 0
+    obs_events = fb_events = 0
+    later_total = 0
+    for r in savings:
+        saved = int(r.get("saved_tok") or 0)
+        if saved <= 0:
+            continue
+        tokens += saved
+        later = None if force_constant else observed_later_calls(by_id.get(str(r.get("session_id") or "")), float(r.get("ts") or 0))
+        if later is None:
+            usd += saved_cost(saved, price, fallback_turns)
+            fb_events += 1
+            fb_tokens += saved
+        else:
+            usd += saved_cost(saved, price, float(later))
+            obs_events += 1
+            obs_tokens += saved
+            later_total += later
+    return {
+        "usd": usd, "saved_tokens": tokens, "observed_events": obs_events, "fallback_events": fb_events,
+        "observed_tokens": obs_tokens, "fallback_tokens": fb_tokens,
+        "mean_observed_later_calls": (later_total / obs_events) if obs_events else None,
+        "basis": "observed_later_calls" if obs_events and not fb_events else
+                 "constant_fallback" if not obs_events else "mixed",
+        "fallback_turns": fallback_turns,
+    }
+
+
+def describe_value_basis(v: dict[str, Any]) -> str:
+    if v["basis"] == "observed_later_calls":
+        return f"valued with observed later calls (mean {v['mean_observed_later_calls']:.1f} per event)"
+    if v["basis"] == "mixed":
+        return (f"{v['observed_events']} event(s) valued with observed later calls, {v['fallback_events']} with the "
+                f"labelled {v['fallback_turns']:g}-turn fallback (estimated)")
+    return f"estimated with the {v['fallback_turns']:g}-turn fallback (no matching session timing)"
+
+
+def terser_miss_summary(sessions: list["SessionStats"], since: float, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Cache misses attributable to Terser's own prefix-mutating actions, with their write premium."""
+    from runtime import accounting_evidence as ev
+    from runtime.config import load_cache_mutations
+
+    events = load_cache_mutations(since, env)
+    total = {"events": len(events), "terserCausedMiss": 0, "inferred_coincident": 0, "premium_usd": 0.0,
+             "coincident_premium_usd": 0.0, "unpriced_misses": 0, "by_kind": {}}
+    if not events:
+        return total
+    for s in sessions:
+        r = ev.terser_caused_misses(s.request_usage, events)
+        for k in ("terserCausedMiss", "inferred_coincident", "premium_usd", "coincident_premium_usd", "unpriced_misses"):
+            total[k] += r[k]
+        for kind, n in r["by_kind"].items():
+            total["by_kind"][kind] = total["by_kind"].get(kind, 0) + n
+    return total
+
+
 def _load_jsonl(name: str, since: float, env: dict[str, str] | None) -> list[dict[str, Any]]:
     p = state_home(env) / name
     if not p.is_file():
@@ -939,7 +1030,10 @@ def report(
     since = time.time() - days * 86400
     sessions = recent_sessions(host, days, env=env)
     savings = _load_jsonl("savings.jsonl", since, env)
-    saved = sum(int(r.get("saved_tok") or 0) for r in savings if r.get("host") in (host, None) or host == "all")
+    savings = [r for r in savings if r.get("host") in (host, None) or host == "all"]
+    saved = sum(int(r.get("saved_tok") or 0) for r in savings)
+    value = saved_value(savings, sessions, price, fallback_turns=reread_turns,
+                        force_constant=reread_turns != DEFAULT_REREAD_TURNS)
     served, retried = funnel_retry_ratio(since, env)
     lines = [f"Terser audit — last {days:g} day(s), host={host}"]
     if not sessions:
@@ -969,8 +1063,14 @@ def report(
     lines.append("")
     lines.append(
         f"  Terser kept ~{_fmt_tok(saved)} tokens out of context "
-        f"(~${saved_cost(saved, price, reread_turns):.2f} at cached rates)."
+        f"(~${value['usd']:.2f} at cached rates; {describe_value_basis(value)})."
     )
+    miss = terser_miss_summary(sessions, since, env)
+    if miss["events"]:
+        lines.append(
+            f"  Terser's own cache-mutating actions: {miss['events']} recorded; {miss['terserCausedMiss']} cache miss(es) "
+            f"charged (~${miss['premium_usd']:.2f} write premium, net savings ~${value['usd'] - miss['premium_usd']:.2f}); "
+            f"{miss['inferred_coincident']} coincided with another cause (inferred, not charged).")
     if served:
         lines.append(f"  Read funnel: {served} short answers, {retried} retried ({retried / served:.0%}).")
     lines.extend(handoff_usage_lines(host, days, env))

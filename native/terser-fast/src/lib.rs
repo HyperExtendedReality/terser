@@ -4,6 +4,7 @@ mod compress;
 mod config;
 mod contextignore;
 mod difflib;
+mod edit_post;
 mod error_log;
 mod gates;
 mod indexer;
@@ -242,6 +243,17 @@ fn resolve_hook_script(explicit: Option<&str>) -> Option<String> {
         return Some(cand.to_string_lossy().into_owned());
     }
     None
+}
+
+/// Detached Python tail of a native Edit/Write: session event + AST reindex (see `runtime/post_edit_bg.py`).
+fn spawn_edit_tail(job: &edit_post::Job, host: &str) {
+    let Some(hook) = resolve_hook_script(None) else { return };
+    let helper = std::path::Path::new(&hook).with_file_name("post_edit_bg.py");
+    if !helper.is_file() {
+        return;
+    }
+    let Some((py, prefix)) = find_python_bin() else { return };
+    worker::spawn_detached(&py, &prefix, &helper.to_string_lossy(), &[job.to_json(host)]);
 }
 
 fn delegate_to_python(args: &Args, raw_stdin: &[u8], cfg: &Config) -> i32 {
@@ -975,10 +987,14 @@ fn handle_post_tool_use(
 ) -> DispatchResult {
     // Python's hybrid/economizer path has additional turn-guard state and may
     // emit a nudge. Do not update native state before the adapter runs.
-    if cfg.loop_guard && !cfg.shadow && !post_native::native_loop_mode(&cfg.loop_guard_mode) {
+    let sid = session_id(payload, host);
+    if cfg.loop_guard
+        && !cfg.shadow
+        && !post_native::native_loop_mode(&cfg.loop_guard_mode)
+        && !post_native::economizer_inert(host, payload, &sid)
+    {
         return DispatchResult::Delegate;
     }
-    let sid = session_id(payload, host);
     let failed_result = |value: &Value| {
         ["exit_code", "returncode"].iter().any(|key| {
             value
@@ -1084,7 +1100,15 @@ fn handle_post_tool_use(
         tool_name,
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch"
     ) {
-        return DispatchResult::Delegate;
+        let empty_in = Map::new();
+        let input = payload
+            .get("tool_input")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty_in);
+        match edit_post::handle(host, tool_name, payload, input, &sid) {
+            Ok(Some(job)) => spawn_edit_tail(&job, host),
+            Ok(None) | Err(()) => return DispatchResult::Delegate,
+        }
     }
     // Low-cost routed subagents carry the verify contract; Python checks their results.
     if matches!(tool_name, "Agent" | "Task")
@@ -2298,7 +2322,11 @@ pub fn run_entry() {
 fn codex_post_fast_path(payload: &Map<String, Value>, cfg: &Config) -> DispatchResult {
     // Even apparently no-op tools are forwarded to the Python economizer in
     // hybrid/economizer mode, so preserve its state and possible nudges.
-    if cfg.loop_guard && !cfg.shadow && !post_native::native_loop_mode(&cfg.loop_guard_mode) {
+    if cfg.loop_guard
+        && !cfg.shadow
+        && !post_native::native_loop_mode(&cfg.loop_guard_mode)
+        && !post_native::economizer_inert("codex", payload, &session_id(payload, "codex"))
+    {
         return DispatchResult::Delegate;
     }
     let tool = payload
@@ -2446,7 +2474,11 @@ ValueError: sidecarmark";
         let hybrid = Config::default();
         assert!(matches!(codex_post_fast_path(&payload, &hybrid), DispatchResult::Delegate));
         assert!(matches!(handle_post_tool_use("claude", &payload, &hybrid, false), DispatchResult::Delegate));
-        assert!(matches!(handle_post_tool_use("antigravity", &payload, &hybrid, false), DispatchResult::Delegate));
+        // Antigravity names its session `conversationId`; `session_id` alone is no session.
+        assert!(matches!(handle_post_tool_use("antigravity", &payload, &hybrid, false), DispatchResult::Done(None)));
+        let agy = json!({"conversationId": "parity", "toolCall": {"name": "update_plan", "args": {}}, "response": {"success": true}})
+            .as_object().unwrap().clone();
+        assert!(matches!(handle_post_tool_use("antigravity", &agy, &hybrid, false), DispatchResult::Delegate));
         let terser = Config { loop_guard_mode: "terser".into(), ..Config::default() };
         assert!(matches!(codex_post_fast_path(&payload, &terser), DispatchResult::Done(None)));
     }

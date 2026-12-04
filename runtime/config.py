@@ -209,9 +209,65 @@ def _mkstemp(*, prefix: str, suffix: str, dir: str) -> tuple[int, str]:
     raise FileExistsError(f"no usable temporary name in {dir}")
 
 
+# Config keys whose change alters the cached prompt prefix (tool list, tool schemas or session brief).
+CACHE_MUTATING_KEYS: dict[str, str] = {
+    "toolprune": "tool_pruning",
+    "index_surface": "deferral_toggle",
+    "code_mode": "deferral_toggle",
+    "session_brief": "brief_change",
+    "session_brief_max_chars": "brief_change",
+}
+_MUTATION_LOG = "cache_mutations.jsonl"
+_MUTATION_LOG_MAX = 2000
+
+
+def record_cache_mutation(kind: str, detail: str = "", env: dict[str, str] | None = None, *, ts: float | None = None) -> None:
+    """Append a Terser prefix-mutating action (read by analytics to charge Terser-caused cache misses)."""
+    try:
+        import time
+        log = state_home(env) / _MUTATION_LOG
+        log.parent.mkdir(parents=True, exist_ok=True)
+        row = {"ts": round(time.time() if ts is None else float(ts), 3), "kind": str(kind)[:32], "detail": str(detail)[:120]}
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + chr(10))
+        if log.stat().st_size > 256 * 1024:  # keep only the newest rows
+            rows = log.read_text(encoding="utf-8", errors="ignore").splitlines()[-_MUTATION_LOG_MAX // 2:]
+            log.write_text(chr(10).join(rows) + chr(10), encoding="utf-8")
+    except (OSError, ValueError):
+        pass  # accounting must never break the action it observes
+
+
+def load_cache_mutations(since: float = 0.0, env: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    log = state_home(env) / _MUTATION_LOG
+    out: list[dict[str, Any]] = []
+    try:
+        for line in log.read_text(encoding="utf-8", errors="ignore").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and float(row.get("ts") or 0) >= since:
+                out.append(row)
+    except OSError:
+        pass
+    return out
+
+
+def _record_config_mutations(old: dict[str, Any], new: dict[str, Any], env: dict[str, str] | None) -> None:
+    for key, kind in CACHE_MUTATING_KEYS.items():
+        before, after = old.get(key, DEFAULT_CONFIG.get(key)), new.get(key, DEFAULT_CONFIG.get(key))
+        if before != after:
+            record_cache_mutation(kind, f"{key}: {before!s:.30} -> {after!s:.30}", env)
+
+
 def save_config(cfg: dict[str, Any], env: dict[str, str] | None = None) -> Path:
     p = config_path(env)
     p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        old = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+        _record_config_mutations(old if isinstance(old, dict) else {}, cfg, env)
+    except (OSError, ValueError):
+        pass
     fd, tmp = _mkstemp(prefix=".cfg.", suffix=".tmp", dir=str(p.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

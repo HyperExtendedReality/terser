@@ -243,10 +243,11 @@ def build_native() -> Path | None:
         exec_dest = _exec_bin_path(PLUGIN_ROOT)
         shutil.copy2(built_exec, exec_dest)
         print(f"  Installed native exec binary at {exec_dest} ({exec_dest.stat().st_size:,} B)")
-    pressure_name = "terser-pressure.exe" if os.name == "nt" else "terser-pressure"
-    pressure_bin = built.parent / pressure_name
-    if pressure_bin.is_file():
-        shutil.copy2(pressure_bin, dest.parent / pressure_name)
+    for aux in ("terser-pressure", "terser-confine"):
+        aux_name = aux + (".exe" if os.name == "nt" else "")
+        aux_bin = built.parent / aux_name
+        if aux_bin.is_file():
+            shutil.copy2(aux_bin, dest.parent / aux_name)
     return dest
 
 
@@ -667,7 +668,7 @@ def build_codex_marketplace(target: Path, *, use_native: bool = True) -> Path:
 
     # The indexer and pressure gate look for their own executables, not for the
     # Codex-named hook binary. Preserve those accelerators in Codex bundles too.
-    for name in (_exec_bin_name(), "terser-pressure.exe" if os.name == "nt" else "terser-pressure"):
+    for name in (_exec_bin_name(), *(n + (".exe" if os.name == "nt" else "") for n in ("terser-pressure", "terser-confine"))):
         source, destination = PLUGIN_ROOT / "bin" / name, bundle / "bin" / name
         if use_native and source.is_file():
             destination.parent.mkdir(parents=True, exist_ok=True)

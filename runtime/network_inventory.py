@@ -26,6 +26,7 @@ NETWORK_SUBCOMMANDS = {("git", "clone"), ("git", "fetch"), ("git", "pull"), ("gi
 
 # (relative path, kind, name) -> (trigger, purpose)
 ALLOWED: "dict[tuple[str, str, str], tuple[str, str]]" = {
+    ("runtime/code_sandbox.py", "import", "socket"): ("user", "confinement probe: binds a loopback listener to prove a confined child cannot connect"),
     ("runtime/firecrawl_local.py", "import", "urllib.request"): ("user", "loopback-only Firecrawl Local calls during fetch_and_index/doctor"),
     ("runtime/hook_worker.py", "import", "socket"): ("auto", "loopback IPC to the warm hook worker (authenticated, local only)"),
     ("runtime/memory.py", "import", "urllib.request"): ("auto", "url2pathname only: local path conversion, no network"),

@@ -162,6 +162,9 @@ fn load_store(sid: &str) -> Map<String, Value> {
     if !matches!(root.get("meta"), Some(Value::Object(_))) {
         root.insert("meta".into(), Value::Object(Map::new()));
     }
+    if !matches!(root.get("searches"), Some(Value::Object(_))) {
+        root.insert("searches".into(), Value::Object(Map::new()));
+    }
     root
 }
 
@@ -1290,4 +1293,351 @@ mod tests {
         assert_eq!(slice_bytes(data, Some(2), Some(3)), 12);
         assert_eq!(slice_bytes(data, None, None), data.len());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Post-edit cache maintenance (mirrors runtime/read_funnel.py: invalidate_on_edit,
+// seed_after_write, seed_after_edit). Callers must have verified that the edited file is
+// valid UTF-8 (or absent/oversized) first; invalid bytes are left to Python.
+// ---------------------------------------------------------------------------
+
+pub type EditSpec = (String, String, bool);
+
+fn same_text(expected: &str, actual: &str) -> bool {
+    expected == actual || expected.replace("\r\n", "\n") == actual.replace("\r\n", "\n")
+}
+
+fn count_nl(s: &str) -> i64 {
+    s.bytes().filter(|b| *b == b'\n').count() as i64
+}
+
+type Spans = Option<Vec<(i64, i64, i64)>>;
+
+fn apply_edits(snap: &str, edits: &[EditSpec]) -> Option<(String, Spans)> {
+    let mut cur = snap.to_string();
+    let mut spans: Spans = Some(Vec::new());
+    for (old, new, replace_all) in edits {
+        if old.is_empty() {
+            return None;
+        }
+        let cnt = cur.matches(old.as_str()).count();
+        if cnt == 0 {
+            return None;
+        }
+        if *replace_all {
+            cur = cur.replace(old.as_str(), new);
+            spans = None;
+            continue;
+        }
+        if cnt != 1 {
+            return None;
+        }
+        let pos = cur.find(old.as_str())?;
+        let start_line = count_nl(&cur[..pos]) + 1;
+        if let Some(s) = spans.as_mut() {
+            s.push((start_line, start_line + count_nl(old), count_nl(new) - count_nl(old)));
+        }
+        cur = format!("{}{}{}", &cur[..pos], new, &cur[pos + old.len()..]);
+    }
+    Some((cur, spans))
+}
+
+fn edit_variants(snap: &str, edits: &[EditSpec]) -> Vec<Vec<EditSpec>> {
+    let mut out = vec![edits.to_vec()];
+    if snap.contains("\r\n") {
+        let crlf = |t: &str| t.replace("\r\n", "\n").replace('\n', "\r\n");
+        out.push(edits.iter().map(|(o, n, ra)| (crlf(o), crlf(n), *ra)).collect());
+    }
+    out
+}
+
+fn shift_intervals(raw: &[Value], edit_start: i64, edit_end: i64, delta: i64) -> Vec<(i64, Option<i64>)> {
+    let mut out = Vec::new();
+    for iv in raw {
+        let Value::Array(pair) = iv else { continue };
+        if pair.len() != 2 {
+            continue;
+        }
+        let s = opt_i64(pair.first()).unwrap_or(1);
+        let e = opt_i64(pair.get(1));
+        match e {
+            None => out.push((if s > edit_end { (s + delta).max(1) } else { s }, None)),
+            Some(e) if e < edit_start => out.push((s, Some(e))),
+            Some(e) if s > edit_end => out.push(((s + delta).max(1), Some((e + delta).max(1)))),
+            Some(e) => out.push((s, Some(s.max(e + delta)))),
+        }
+    }
+    out
+}
+
+fn ivs_json(ivs: &[(i64, Option<i64>)]) -> Value {
+    Value::Array(ivs.iter().map(|(s, e)| json!([s, e])).collect())
+}
+
+fn reads_mut(store: &mut Map<String, Value>) -> &mut Map<String, Value> {
+    if !matches!(store.get("reads"), Some(Value::Object(_))) {
+        store.insert("reads".into(), Value::Object(Map::new()));
+    }
+    match store.get_mut("reads") {
+        Some(Value::Object(m)) => m,
+        _ => unreachable!("reads was just made an object"),
+    }
+}
+
+pub fn invalidate_on_edit(sid: &str, file_path: &str) {
+    if sid.is_empty() || file_path.is_empty() || !valid_sid(sid) {
+        return;
+    }
+    let key = norm_path(file_path);
+    let mut targets: Vec<String> = vec![sid.to_string()];
+    let base = sid.split("--").next().unwrap_or("").to_string();
+    if !base.is_empty() && base != sid {
+        targets.push(base.clone());
+    }
+    let safe_base: String = base
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
+        .take(44)
+        .collect();
+    let dir = state_home().join("read-cache");
+    if !safe_base.is_empty() {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            let prefix = format!("{safe_base}--");
+            let mut found: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with(&prefix) && n.ends_with(".json"))
+                .map(|n| n[..n.len() - 5].to_string())
+                .collect();
+            found.sort();
+            for stem in found {
+                if !targets.contains(&stem) {
+                    targets.push(stem);
+                }
+            }
+        }
+    }
+    for t in targets {
+        let mut store = load_store(&t);
+        let mut changed = false;
+        if let Some(Value::Object(entry)) = reads_mut(&mut store).get_mut(&key) {
+            entry.insert("soft_denies".into(), json!(0));
+            entry.insert("outline_only".into(), Value::Bool(false));
+            entry.remove("mtime_ns");
+            changed = true;
+        }
+        if matches!(store.get("mcp"), Some(Value::Object(m)) if !m.is_empty()) {
+            store.insert("mcp".into(), Value::Object(Map::new()));
+            changed = true;
+        }
+        if changed {
+            save_store(&t, &mut store);
+        }
+    }
+}
+
+/// Reads the edited file the way Python does; `None` = skip seeding (absent, empty, oversized,
+/// binary). Err = bytes are not valid UTF-8, which Python decodes with replacement: caller delegates.
+pub fn read_for_seed(path: &str) -> Result<Option<(Vec<u8>, fs::Metadata)>, ()> {
+    let p = Path::new(path);
+    let Ok(meta) = fs::metadata(p) else { return Ok(None) };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+        return Ok(None);
+    }
+    let Ok(bytes) = fs::read(p) else { return Ok(None) };
+    if bytes[..bytes.len().min(4096)].contains(&0) {
+        return Ok(None);
+    }
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err(());
+    }
+    Ok(Some((bytes, meta)))
+}
+
+pub fn seed_after_write(sid: &str, file_path: &str, written: Option<&str>, host: &str) {
+    if sid.is_empty() || file_path.is_empty() || !valid_sid(sid) {
+        return;
+    }
+    invalidate_on_edit(sid, file_path);
+    let Ok(Some((raw, meta))) = read_for_seed(file_path) else { return };
+    let now = now_secs();
+    let key = norm_path(file_path);
+    let mut store = load_store(sid);
+    let actual = String::from_utf8_lossy(&raw).into_owned();
+    let mut entry = Map::new();
+    entry.insert("sha".into(), json!(sha256_hex(&raw)));
+    if let Some(m) = meta_mtime_ns(&meta) {
+        entry.insert("mtime_ns".into(), json!(m));
+    }
+    entry.insert("size".into(), json!(meta.len()));
+    entry.insert("start".into(), Value::Null);
+    entry.insert("end".into(), Value::Null);
+    entry.insert("intervals".into(), json!([[1, null]]));
+    entry.insert("soft_denies".into(), json!(0));
+    entry.insert("outline_only".into(), Value::Bool(false));
+    entry.insert("ts".into(), json!(now));
+    match written {
+        Some(w) if !same_text(w, &actual) => {
+            record_funnel_event("write_seed", "mismatch", host);
+            if w.len() > MAX_SNAPSHOT_BYTES {
+                reads_mut(&mut store).remove(&key);
+                save_store(sid, &mut store);
+                return;
+            }
+            entry.insert("sha".into(), json!(sha256_hex(w.as_bytes())));
+            entry.remove("mtime_ns");
+            entry.insert("snapshot".into(), json!(w));
+        }
+        _ => {
+            if raw.len() <= MAX_SNAPSHOT_BYTES {
+                entry.insert("snapshot".into(), json!(actual));
+            }
+        }
+    }
+    reads_mut(&mut store).insert(key, Value::Object(entry));
+    save_store(sid, &mut store);
+}
+
+pub fn seed_after_edit(sid: &str, file_path: &str, edits_in: &[EditSpec], host: &str) {
+    if sid.is_empty() || file_path.is_empty() || !valid_sid(sid) {
+        return;
+    }
+    invalidate_on_edit(sid, file_path);
+    let key = norm_path(file_path);
+    let mut store = load_store(sid);
+    let mut prev = match reads_mut(&mut store).get(&key) {
+        Some(Value::Object(p)) => p.clone(),
+        _ => return,
+    };
+    if crate::config::py_truthy(prev.get("outline_only").unwrap_or(&Value::Null)) {
+        return;
+    }
+    let Ok(Some((raw, meta))) = read_for_seed(file_path) else { return };
+    let now = now_secs();
+    let actual: Option<String> = (raw.len() <= MAX_SNAPSHOT_BYTES).then(|| String::from_utf8_lossy(&raw).into_owned());
+    let full_covered = intervals_cover(&prev, None, None);
+    let snap = snapshot_text(&prev);
+    let edits: &[EditSpec] = edits_in;
+
+    if let (Some(snap), false) = (snap.as_ref(), edits.is_empty()) {
+        let mut expected: Option<(String, Spans)> = None;
+        let mut matched = false;
+        for variant in edit_variants(snap, edits) {
+            expected = apply_edits(snap, &variant);
+            if let (Some((text, _)), Some(act)) = (expected.as_ref(), actual.as_ref()) {
+                if same_text(text, act) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            record_funnel_event("edit_seed", "mismatch", host);
+            if let Some((text, _)) = expected {
+                if full_covered && text.len() <= MAX_SNAPSHOT_BYTES {
+                    prev.insert("sha".into(), json!(sha256_hex(text.as_bytes())));
+                    prev.insert("snapshot".into(), json!(text));
+                    prev.remove("snapshot_sha");
+                    prev.remove("mtime_ns");
+                    prev.insert("soft_denies".into(), json!(0));
+                    prev.insert("ts".into(), json!(now));
+                    reads_mut(&mut store).insert(key, Value::Object(prev));
+                    save_store(sid, &mut store);
+                }
+            }
+            return;
+        }
+        let spans = expected.and_then(|(_, s)| s);
+        if !full_covered {
+            let Some(spans) = spans.filter(|s| !s.is_empty()) else { return };
+            let mut ivs: Vec<Value> = match prev.get("intervals") {
+                Some(Value::Array(a)) if !a.is_empty() => a.clone(),
+                _ => vec![json!([
+                    opt_i64(prev.get("start")).filter(|v| *v != 0).unwrap_or(1),
+                    prev.get("end").cloned().unwrap_or(Value::Null)
+                ])],
+            };
+            for (edit_start, edit_end, delta) in spans {
+                let mut probe = prev.clone();
+                probe.insert("intervals".into(), Value::Array(ivs.clone()));
+                if !intervals_cover(&probe, Some(edit_start), Some(edit_end)) {
+                    return;
+                }
+                if delta != 0 {
+                    let shifted = shift_intervals(&ivs, edit_start, edit_end, delta);
+                    if shifted.is_empty() {
+                        return;
+                    }
+                    ivs = match ivs_json(&shifted) {
+                        Value::Array(a) => a,
+                        _ => return,
+                    };
+                }
+            }
+            prev.insert("intervals".into(), Value::Array(ivs.clone()));
+            if ivs.len() == 1 {
+                let s = opt_i64(ivs[0].get(0));
+                let e = ivs[0].get(1).cloned().unwrap_or(Value::Null);
+                let start = if s == Some(1) && e.is_null() { Value::Null } else { json!(s) };
+                prev.insert("start".into(), start);
+                prev.insert("end".into(), e);
+            }
+        }
+    } else {
+        if !full_covered || edits.is_empty() || edits.iter().any(|(_, _, ra)| *ra) {
+            return;
+        }
+        let Some(prev_size) = prev.get("size").and_then(Value::as_i64) else { return };
+        let lf_delta: i64 = edits.iter().map(|(o, n, _)| n.len() as i64 - o.len() as i64).sum();
+        let crlf_delta = lf_delta + edits.iter().map(|(o, n, _)| count_nl(n) - count_nl(o)).sum::<i64>();
+        let diff = meta.len() as i64 - prev_size;
+        if diff != lf_delta && diff != crlf_delta {
+            return;
+        }
+        let norm = |b: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(b.len());
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                    continue;
+                }
+                out.push(b[i]);
+                i += 1;
+            }
+            out
+        };
+        let hay = norm(&raw);
+        let missing = edits.iter().any(|(_, n, _)| {
+            if n.is_empty() {
+                return false;
+            }
+            let needle = norm(n.as_bytes());
+            !hay.windows(needle.len().max(1)).any(|w| w == needle.as_slice())
+        });
+        if missing {
+            return;
+        }
+    }
+
+    prev.insert("sha".into(), json!(sha256_hex(&raw)));
+    if let Some(m) = meta_mtime_ns(&meta) {
+        prev.insert("mtime_ns".into(), json!(m));
+    }
+    prev.insert("size".into(), json!(meta.len()));
+    prev.insert("soft_denies".into(), json!(0));
+    prev.insert("outline_only".into(), Value::Bool(false));
+    prev.insert("ts".into(), json!(now));
+    match actual {
+        Some(a) => {
+            prev.insert("snapshot".into(), json!(a));
+            prev.remove("snapshot_sha");
+        }
+        None => {
+            prev.remove("snapshot");
+            prev.remove("snapshot_sha");
+        }
+    }
+    reads_mut(&mut store).insert(key, Value::Object(prev));
+    save_store(sid, &mut store);
 }

@@ -306,8 +306,17 @@ def snapshot(transcript: str = "", session_id: str = "", cwd: str = "", host: st
         s_events, s_saved, s_cats = hud_cache.savings_totals(lifetime, groups, session_id)
         eff_price = session_price
         s_usd = s_saved * eff_price["price_input_per_mtok"] / 1_000_000 if eff_price is not None else None
-        resend_turns = max(0, min(max(0, int(sess.get("turns") or 1) - 1), analytics.DEFAULT_REREAD_TURNS))
-        s_usd_eff = analytics.saved_cost(s_saved, eff_price, resend_turns=resend_turns) if eff_price is not None else None
+        s_usd_eff = None
+        if eff_price is not None:
+            # Each saved event is valued by the requests that actually followed it in this session;
+            # the constant only covers saved tokens with no matching event timing.
+            st_obs = locals().get("st")
+            rows = [r for r in analytics._load_jsonl("savings.jsonl", 0.0, None) if str(r.get("session_id") or "") == session_id]
+            if st_obs is not None and not getattr(st_obs, "session_id", ""):
+                st_obs.session_id = session_id
+            val = analytics.saved_value(rows, [st_obs] if st_obs is not None else [], eff_price)
+            s_usd_eff = val["usd"] + analytics.saved_cost(max(0, int(s_saved) - val["saved_tokens"]), eff_price,
+                                                          analytics.DEFAULT_REREAD_TURNS)
         sess.update(
             session_id=session_id,
             started_at=started,

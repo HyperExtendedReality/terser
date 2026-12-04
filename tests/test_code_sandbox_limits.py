@@ -20,7 +20,8 @@ def run(code, **kw):
 
 class DetectTests(unittest.TestCase):
     def test_honest_reporting(self):
-        enf = CAPS["enforcement"]
+        # A capability (CAPS) is not a claim about a run: an unconfined run reports not-enforced.
+        enf = sbx.run(PY + ["pass"], cwd=os.getcwd()).enforcement
         self.assertEqual(enf["filesystem"], "not-enforced")
         if sys.platform == "win32":
             self.assertEqual(enf["network"], "not-enforced")
@@ -32,8 +33,14 @@ class DetectTests(unittest.TestCase):
     def test_fail_closed_when_confinement_required(self):
         if not HAVE:
             self.skipTest("no backend")
-        with self.assertRaises(sbx.SandboxUnavailable):
-            run("pass", require_confinement=True)
+        orig = sbx._DETECT
+        caps = sbx.detect()
+        sbx._DETECT = {**caps, "enforcement": {**caps["enforcement"], "filesystem": "not-enforced", "network": "not-enforced"}}
+        try:
+            with self.assertRaises(sbx.SandboxUnavailable):
+                run("pass", require_confinement=True)
+        finally:
+            sbx._DETECT = orig
 
     def test_fail_closed_without_backend(self):
         orig = sbx._DETECT

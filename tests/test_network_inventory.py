@@ -9,6 +9,7 @@ NETWORK_MODULES = {"socket", "http.client", "urllib.request", "requests", "httpx
 # Every entry must be explained in docs/network-activity.md or be a non-network
 # helper; a new import requires a deliberate inventory review.
 REVIEWED = {
+    ("runtime/code_sandbox.py", "socket"),  # loopback-only confinement probe
     ("runtime/firecrawl_local.py", "urllib.request"),  # loopback-only calls to a local firecrawl-local server
     ("runtime/hook_worker.py", "socket"),
     ("runtime/memory.py", "urllib.request"),  # local URL-to-path conversion

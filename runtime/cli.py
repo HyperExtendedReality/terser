@@ -38,6 +38,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -148,7 +149,13 @@ def _cmd_status(host: str, cwd: str, sub: list[str] | None = None) -> int:
 
     price_in, reread = _price_args(sub)
     price = analytics.pricing(cfg, price_in=price_in)
-    print(f"  Local savings : {total_saved:,} tokens across {events} event(s) (~${analytics.saved_cost(total_saved, price, reread):.2f} at cached input rates)")
+    s_rows = analytics._load_jsonl("savings.jsonl", time.time() - 7 * 86400, None)
+    s_val = analytics.saved_value(s_rows, analytics.recent_sessions(host, days=7) if host in ("claude", "codex") else [], price,
+                                  fallback_turns=reread, force_constant=reread != analytics.DEFAULT_REREAD_TURNS)
+    older = max(0.0, total_saved - s_val["saved_tokens"])
+    usd = s_val["usd"] + analytics.saved_cost(int(older), price, reread)
+    print(f"  Local savings : {total_saved:,} tokens across {events} event(s) (~${usd:.2f} at cached input rates; "
+          f"last 7 days {analytics.describe_value_basis(s_val)}, older events use the {reread:g}-turn fallback)")
     print("  " + analytics._assumptions(price, reread).replace("Assumptions:", "Value model   :", 1))
     try:
         latest = analytics.recent_sessions(host, days=2, limit=1) if host in ("claude", "codex") else []
@@ -464,6 +471,9 @@ def _cmd_doctor(host: str, cwd: str) -> int:
     else:
         top = ", ".join(f"{k}={v}" for k, v in list(err_sum["by_component"].items())[:3])
         print(f"  [WARN] Recent errors   : {err_sum['total']} internal error(s) in last 24h ({top}; run `terse logs`)")
+    from runtime import savings_explain
+    for line in savings_explain.doctor_lines(host if host in ("claude", "codex") else "all"):
+        print(line)
     recent_fail = tool_diagnostics.recent_failures(limit=10)
     mcp_fails = [f for f in recent_fail if f.get("kind") in ("mcp_internal_error", "index_write_error")]
     if mcp_fails:
@@ -894,7 +904,11 @@ def main(argv: list[str] | None = None) -> int:
         print(index_mcp.format_mcp_response(act_name, payload))
         return 1 if ("error" in payload or payload.get("returncode", 0) != 0) else 0
     if cmd in ("microskills", "toolprune", "repos", "history", "probe"):
-        return _run_te_cli(eff_host, cwd, [cmd, *sub])
+        rc = _run_te_cli(eff_host, cwd, [cmd, *sub])
+        if cmd == "toolprune" and rc == 0 and sub[:1] and sub[0] in ("apply", "restore", "apply-pending"):
+            from runtime.config import record_cache_mutation
+            record_cache_mutation("tool_pruning", f"toolprune {sub[0]}")
+        return rc
 
     print(__doc__)
     return 0 if cmd in ("-h", "--help", "help") else 2

@@ -72,9 +72,8 @@ class BackendAdversarial(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
 
     def test_enforcement_table_never_overclaims(self):
-        enf = CAPS["enforcement"]
-        self.assertFalse(enf["filesystem"].startswith("enforced"))
-        r = run("pass")
+        r = run("pass")  # unconfined run: must not claim what the host could do but this run did not
+        self.assertFalse(r.enforcement["filesystem"].startswith("enforced"))
         self.assertFalse(r.fully_confined)
         self.assertFalse(r.sandboxed)
         self.assertNotIn("sandbox boundary", r.label())

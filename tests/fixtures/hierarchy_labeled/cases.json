@@ -1,0 +1,134 @@
+{
+  "description": "Labeled class-hierarchy resolution set: homonyms, import aliases, decorators/annotations, dynamic and external bases. Labels are written from language semantics, not from tool output. Edge labels may add a 5th element true to mark a known gap (still scored).",
+  "cases": [
+    {"id": "py-homonym-two-modules-no-evidence", "category": "homonym",
+     "files": {"a/models.py": "class Base:\n    pass\n\n\nclass ChildA(Base):\n    pass\n",
+               "b/models.py": "class Base:\n    pass\n\n\nclass ChildB(Base):\n    pass\n",
+               "c/use.py": "class Orphan(Base):\n    pass\n"},
+     "edges": [["a/models.py", "ChildA", "a/models.py", "Base"], ["b/models.py", "ChildB", "b/models.py", "Base"]],
+     "ambiguous": [["c/use.py", "Orphan", "Base"]]},
+
+    {"id": "py-homonym-same-file-shadow", "category": "homonym",
+     "files": {"a/base.py": "class Base:\n    pass\n",
+               "b/use.py": "class Base:\n    pass\n\n\nclass Child(Base):\n    pass\n"},
+     "edges": [["b/use.py", "Child", "b/use.py", "Base"]]},
+
+    {"id": "py-homonym-import-picks-module", "category": "homonym",
+     "files": {"pkg_a/core.py": "class Base:\n    pass\n",
+               "pkg_b/other.py": "class Base:\n    pass\n",
+               "app/use.py": "from pkg_a.core import Base\n\n\nclass Child(Base):\n    pass\n"},
+     "edges": [["app/use.py", "Child", "pkg_a/core.py", "Base"]]},
+
+    {"id": "py-homonym-import-same-stem", "category": "homonym",
+     "files": {"pkg_a/models.py": "class Base:\n    pass\n",
+               "pkg_b/models.py": "class Base:\n    pass\n",
+               "app/use.py": "from pkg_a.models import Base\n\n\nclass Child(Base):\n    pass\n"},
+     "edges": [["app/use.py", "Child", "pkg_a/models.py", "Base", true]],
+     "ambiguous": []},
+
+    {"id": "py-unique-base", "category": "plain",
+     "files": {"lib/shapes.py": "class Shape:\n    pass\n",
+               "app/circle.py": "from lib.shapes import Shape\n\n\nclass Circle(Shape):\n    pass\n"},
+     "edges": [["app/circle.py", "Circle", "lib/shapes.py", "Shape"]]},
+
+    {"id": "py-multiple-bases", "category": "plain",
+     "files": {"m.py": "class A:\n    pass\n\n\nclass B:\n    pass\n\n\nclass C(A, B):\n    pass\n"},
+     "edges": [["m.py", "C", "m.py", "A"], ["m.py", "C", "m.py", "B"]]},
+
+    {"id": "py-import-alias", "category": "alias",
+     "files": {"lib/shapes.py": "class Shape:\n    pass\n",
+               "app/circle.py": "from lib.shapes import Shape as S\n\n\nclass Circle(S):\n    pass\n"},
+     "edges": [["app/circle.py", "Circle", "lib/shapes.py", "Shape", true]]},
+
+    {"id": "py-module-qualified-base", "category": "alias",
+     "files": {"lib/shapes.py": "class Shape:\n    pass\n",
+               "app/circle.py": "import lib.shapes as shapes\n\n\nclass Circle(shapes.Shape):\n    pass\n"},
+     "edges": [["app/circle.py", "Circle", "lib/shapes.py", "Shape"]]},
+
+    {"id": "py-decorated-class", "category": "decorator",
+     "files": {"lib/base.py": "class Base:\n    pass\n",
+               "app/m.py": "from dataclasses import dataclass\nfrom lib.base import Base\n\n\n@dataclass\nclass Child(Base):\n    x: int = 0\n"},
+     "edges": [["app/m.py", "Child", "lib/base.py", "Base"]]},
+
+    {"id": "py-stacked-decorators", "category": "decorator",
+     "files": {"lib/base.py": "class Base:\n    pass\n",
+               "app/m.py": "import functools\n\n\n@functools.total_ordering\n@register(\"x\")\nclass Child(Base):\n    pass\n"},
+     "edges": [["app/m.py", "Child", "lib/base.py", "Base"]]},
+
+    {"id": "py-dynamic-base-variable", "category": "dynamic",
+     "files": {"lib/base.py": "class Base:\n    pass\n",
+               "app/m.py": "Dyn = make_base()\n\n\nclass Child(Dyn):\n    pass\n"},
+     "unresolved": [["app/m.py", "Child", "Dyn"]]},
+
+    {"id": "py-external-base", "category": "dynamic",
+     "files": {"app/m.py": "import enum\n\n\nclass Color(enum.Enum):\n    RED = 1\n"},
+     "unresolved": [["app/m.py", "Color", "Enum"]]},
+
+    {"id": "py-metaclass-keyword-ignored", "category": "dynamic",
+     "files": {"m.py": "class Base:\n    pass\n\n\nclass Child(Base, metaclass=Meta):\n    pass\n"},
+     "edges": [["m.py", "Child", "m.py", "Base"]]},
+
+    {"id": "java-homonym-same-package", "category": "homonym",
+     "files": {"a/Base.java": "package a;\npublic class Base {}\n",
+               "b/Base.java": "package b;\npublic class Base {}\n",
+               "a/Child.java": "package a;\npublic class Child extends Base {}\n"},
+     "edges": [["a/Child.java", "Child", "a/Base.java", "Base"]]},
+
+    {"id": "java-homonym-no-evidence", "category": "homonym",
+     "files": {"a/Base.java": "package a;\npublic class Base {}\n",
+               "b/Base.java": "package b;\npublic class Base {}\n",
+               "c/Child.java": "package c;\npublic class Child extends Base {}\n"},
+     "ambiguous": [["c/Child.java", "Child", "Base"]]},
+
+    {"id": "java-annotated-class", "category": "decorator",
+     "files": {"m/Base.java": "package m;\npublic class Base {}\n",
+               "m/User.java": "package m;\n@Entity\n@Table(name = \"u\")\npublic class User extends Base {}\n"},
+     "edges": [["m/User.java", "User", "m/Base.java", "Base"]]},
+
+    {"id": "java-implements-and-extends", "category": "plain",
+     "files": {"m/Base.java": "package m;\npublic class Base {}\n",
+               "m/Repo.java": "package m;\npublic interface Repo {}\n",
+               "m/Impl.java": "package m;\npublic class Impl extends Base implements Repo {}\n"},
+     "edges": [["m/Impl.java", "Impl", "m/Base.java", "Base"], ["m/Impl.java", "Impl", "m/Repo.java", "Repo"]]},
+
+    {"id": "java-external-base", "category": "dynamic",
+     "files": {"m/Svc.java": "package m;\npublic class Svc extends Thread {}\n"},
+     "unresolved": [["m/Svc.java", "Svc", "Thread"]]},
+
+    {"id": "ts-homonym-interface", "category": "homonym",
+     "files": {"a/repo.ts": "export interface Repo {}\n",
+               "b/repo.ts": "export interface Repo {}\n",
+               "a/impl.ts": "export class Impl implements Repo {}\n"},
+     "edges": [["a/impl.ts", "Impl", "a/repo.ts", "Repo"]]},
+
+    {"id": "ts-decorated-class", "category": "decorator",
+     "files": {"lib/base.ts": "export class Base {}\n",
+               "app/c.ts": "@Component({selector: 'x'})\nexport class Child extends Base {}\n"},
+     "edges": [["app/c.ts", "Child", "lib/base.ts", "Base"]]},
+
+    {"id": "ts-import-alias", "category": "alias",
+     "files": {"lib/base.ts": "export class Base {}\n",
+               "app/c.ts": "import { Base as B } from '../lib/base';\nexport class Child extends B {}\n"},
+     "edges": [["app/c.ts", "Child", "lib/base.ts", "Base", true]]},
+
+    {"id": "ts-mixin-dynamic-base", "category": "dynamic",
+     "files": {"lib/base.ts": "export class Base {}\n",
+               "app/c.ts": "export class Child extends mixin(Base) {}\n"},
+     "unresolved": [["app/c.ts", "Child", "mixin"]]},
+
+    {"id": "kotlin-colon-base", "category": "plain",
+     "files": {"m/Base.kt": "package m\nopen class Base\n",
+               "m/Child.kt": "package m\nclass Child : Base()\n"},
+     "edges": [["m/Child.kt", "Child", "m/Base.kt", "Base", true]]},
+
+    {"id": "csharp-colon-base", "category": "plain",
+     "files": {"m/Base.cs": "namespace M;\npublic class Base\n{\n}\n",
+               "m/Child.cs": "namespace M;\npublic class Child : Base\n{\n}\n"},
+     "edges": [["m/Child.cs", "Child", "m/Base.cs", "Base"]]},
+
+    {"id": "rust-trait-impl", "category": "plain",
+     "files": {"src/shape.rs": "pub trait Shape {}\n",
+               "src/circle.rs": "pub struct Circle;\nimpl Shape for Circle {}\n"},
+     "edges": [["src/circle.rs", "Circle", "src/shape.rs", "Shape"]]}
+  ]
+}

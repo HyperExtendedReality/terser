@@ -22,6 +22,10 @@ name = "terser-pressure"
 path = "src/bin/terser_pressure.rs"
 
 [[bin]]
+name = "terser-confine"
+path = "src/bin/terser_confine.rs"
+
+[[bin]]
 name = "terser-snapshot"
 path = "src/bin/terser_snapshot.rs"
 required-features = ["snapshot"]
@@ -38,6 +42,9 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 zstd = { version = "0.13", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

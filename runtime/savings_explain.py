@@ -60,3 +60,52 @@ def explain(usage_records: Iterable[dict[str, Any]] = (), compressions: Iterable
             "cache_read_tokens_measured": totals["cache_read"]},
         "recovery": {**status, "note": "recoverable means a live archive check succeeded now; others are not recoverable"},
     }
+
+
+def from_local_logs(host: str = "claude", days: float = 7.0, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Build :func:`explain` input from Terser's own logs and recent host transcripts (read-only)."""
+    import time
+
+    from runtime import analytics
+
+    since = time.time() - days * 86400
+    usage: list[dict[str, Any]] = []
+    provider = host if host in ("claude", "codex") else "claude"
+    if host in ("claude", "codex"):
+        for sess in analytics.recent_sessions(host, days, env=env):
+            for _model, _ts, inp, cr, cw, _cw1h, out in sess.request_usage:
+                usage.append({"input_tokens": inp, "cache_read_input_tokens": cr,
+                              "cache_creation_input_tokens": cw, "output_tokens": out})
+    comps = []
+    for i, r in enumerate(analytics._load_jsonl("savings.jsonl", since, env)):
+        if r.get("host") not in (host, None) and host != "all":
+            continue
+        comps.append({"id": str(r.get("archive_id") or f"event-{i}"), "raw_tokens": int(r.get("raw_tok") or 0),
+                      "served_tokens": int(r.get("served_tok") or 0), "archive_id": r.get("archive_id")})
+    recs = [{"event_id": str(r.get("archive_id") or ""), "tokens": int(r.get("tokens") or 0)}
+            for r in analytics._load_jsonl("recoveries.jsonl", since, env) if r.get("archive_id")]
+    return explain(usage, comps, recs, provider=provider, env=env)
+
+
+def doctor_lines(host: str = "claude", days: float = 7.0, env: dict[str, str] | None = None) -> list[str]:
+    """Doctor rows: measured usage vs estimated savings vs live recoverability (never fatal)."""
+    try:
+        r = from_local_logs(host, days, env)
+    except Exception as exc:  # a broken log must not fail doctor
+        return [f"  [WARN] Savings explain : unavailable ({type(exc).__name__}: {str(exc)[:80]})"]
+    m, e, rec = r["measured"], r["estimated"], r["recovery"]
+    t = m["tokens"]
+    if m["records"]:
+        measured = (f"{m['records']} provider record(s): fresh {t['fresh_input'] or 0:,}, cache read {t['cache_read'] or 0:,}, "
+                    f"cache write {t['cache_write'] or 0:,}, output {t['output'] or 0:,}")
+    else:
+        measured = "no provider usage records in window"
+    unarchived = rec["not_recoverable"] + rec["archive_failed"]
+    lines = [
+        f"  [INFO] Savings explain : measured: {measured}",
+        f"  [INFO] Savings explain : estimated: ~{e['net_saved_tokens']:,} net tokens kept out of context "
+        f"(gross ~{e['gross_saved_tokens']:,}{', partial' if e['partial'] else ''}); cache reads are a price discount, not counted",
+        f"  [{'WARN' if unarchived else 'INFO'}] Savings explain : recoverable {rec['recoverable']}, "
+        f"not recoverable {rec['not_recoverable']}, archive failed {rec['archive_failed']}, not archived {rec['not_archived']}",
+    ]
+    return lines

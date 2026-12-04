@@ -441,7 +441,7 @@ def get_untested_symbols(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
 
 
 _PY_BASES_RE = re.compile(r"^\s*class\s+(\w+)\s*\(([^)]*)\)")
-_EXTENDS_RE = re.compile(r"\bclass\s+(\w+)(?:<[^>]*>)?[^{]*?\bextends\s+([\w.$<>, ]+?)(?:\s+implements\s+([\w.$<>, ]+))?\s*(?:\{|$)")
+_EXTENDS_RE = re.compile(r"\bclass\s+(\w+)(?:<[^>]*>)?[^{]*?\bextends\s+([\w.$<>, ()]+?)(?:\s+implements\s+([\w.$<>, ]+))?\s*(?:\{|$)")
 _IMPLEMENTS_RE = re.compile(r"\b(?:class|struct|enum|record)\s+(\w+)(?:<[^>]*>)?[^{]*?\bimplements\s+([\w.$<>, ]+?)\s*(?:\{|$)")
 _IFACE_EXTENDS_RE = re.compile(r"\binterface\s+(\w+)(?:<[^>]*>)?\s+extends\s+([\w.$<>, ]+?)\s*(?:\{|$)")
 _COLON_BASES_RE = re.compile(r"\b(?:class|struct|interface|protocol|record|object|enum)\s+(\w+)(?:<[^>]*>)?(?:\([^)]*\))?\s*:\s*([^{=]+?)\s*(?:\{|where\b|$)")
@@ -466,7 +466,7 @@ def _split_bases(raw: str) -> list[str]:
     out.append(cur)
     names = []
     for b in out:
-        b = re.sub(r"<.*", "", b.strip())
+        b = re.sub(r"[<(].*", "", b.strip())  # generics and constructor/mixin calls: `Base()`, `mixin(Base)`
         b = re.sub(r"^(?:public|private|protected|virtual|open)\s+", "", b)
         if not b or "=" in b:
             continue  # metaclass=..., keyword args
@@ -515,7 +515,8 @@ def _class_defs(ctx: Any) -> dict[str, list[dict[str, Any]]]:
 
     defs: dict[str, list[dict[str, Any]]] = {}
     for s in ctx.symbols:
-        if str(s.get("kind", "")).lower() in _CLASS_KINDS:
+        # An `impl` block is a use of a type/trait, not a definition a base name can resolve to.
+        if str(s.get("kind", "")).lower() in _CLASS_KINDS and str(s.get("kind", "")).lower() != "impl":
             defs.setdefault(index_mcp._simple_name(str(s.get("name") or "")), []).append(s)
     return defs
 

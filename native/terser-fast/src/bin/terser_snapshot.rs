@@ -14,8 +14,8 @@ fn usage() -> ! {
 
 fn print(r: &Report) {
     println!(
-        "{{\"uncompressed_bytes\":{},\"compressed_bytes\":{},\"window_log\":{},\"sha256\":\"{}\"}}",
-        r.uncompressed_bytes, r.compressed_bytes, r.window_log, r.sha256
+        "{{\"uncompressed_bytes\":{},\"compressed_bytes\":{},\"window_log\":{},\"estimated_peak_bytes\":{},\"sha256\":\"{}\"}}",
+        r.uncompressed_bytes, r.compressed_bytes, r.window_log, r.estimated_peak_bytes, r.sha256
     );
 }
 

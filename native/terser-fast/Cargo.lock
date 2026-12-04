@@ -338,6 +338,7 @@ dependencies = [
 name = "terser-fast"
 version = "1.2.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde_json",
  "sha2",

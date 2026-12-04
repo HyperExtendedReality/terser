@@ -153,6 +153,47 @@ fn disinherit_std_handles() {
     }
 }
 
+/// Run `python <prefix> -E -s -X utf8 <script> <args...>` fully detached (no console, own process
+/// group, std handles not inherited) so the hook never waits for it. Best effort.
+pub fn spawn_detached(python: &str, prefix_args: &[&str], script: &str, args: &[String]) {
+    let build = || {
+        let mut cmd = Command::new(python);
+        cmd.args(prefix_args)
+            .args(["-E", "-s", "-X", "utf8", script])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        disinherit_std_handles();
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let mut cmd = build();
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        if cmd.spawn().is_err() {
+            let mut cmd = build();
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+            let _ = cmd.spawn();
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = build();
+        cmd.process_group(0);
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = build().spawn();
+    }
+}
+
 /// Start a worker in the background (at most one attempt per lease window).
 pub fn spawn(key: &str, python: &str, prefix_args: &[&str], script: &str) {
     let lease = state_home().join(format!("hook-worker-{key}.lease"));

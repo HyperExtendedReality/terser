@@ -1,16 +1,18 @@
 //! Bounded SQLite snapshots: consistent `VACUUM INTO` followed by streaming zstd compression.
 //!
-//! Status: tested library plus the `terser-snapshot` CLI (feature `snapshot`). Terser has no
-//! persistent full-backup path today, so nothing calls this automatically; do not describe it
-//! as wired into any backup, repair or retention flow.
+//! Status: tested library plus the `terser-snapshot` CLI (feature `snapshot`), called by
+//! `runtime/sandbox_backup.py` for persistent `sandbox.db` backups when the binary is present;
+//! otherwise Python writes gzip backups. Repair and retention flows do not use it.
 //!
 //! Guarantees
 //! - Consistency: the snapshot is produced by `VACUUM INTO` inside one read transaction, so
 //!   concurrent writers (WAL) cannot yield a torn file.
-//! - Memory: copy buffer is `buffer_bytes` (clamped to 4 KiB..=8 MiB) and the zstd window is
-//!   capped from `memory_limit_bytes` (window_log 10..=27); decompression enforces the same
-//!   window cap. This is not a cap on total process memory: codec state and the copy buffer
-//!   use additional memory, and SQLite has its own allocations.
+//! - Memory: `plan()` splits `memory_limit_bytes` between the copy buffer, fixed codec buffers,
+//!   the zstd window and the match-finder tables (hash/chain logs), so the estimated codec peak
+//!   (`Report::estimated_peak_bytes`) never exceeds the limit; a limit too small for that is
+//!   refused rather than exceeded. Decompression enforces the same window cap. The estimate
+//!   covers this module's buffers and zstd state, not SQLite's own page cache or the process
+//!   baseline, and `VACUUM INTO` writes its temporary copy to disk, not memory.
 //! - Atomic publication: compressed output is written beside the destination, fsynced, then
 //!   renamed. A failure at any point removes every temporary file and leaves an existing
 //!   destination untouched.
@@ -103,6 +105,8 @@ pub struct Report {
     pub uncompressed_bytes: u64,
     pub compressed_bytes: u64,
     pub window_log: u32,
+    /// Estimated peak bytes of the copy buffer plus zstd state (see module docs); never above the limit.
+    pub estimated_peak_bytes: usize,
     /// SHA-256 (hex) of the uncompressed SQLite snapshot file.
     pub sha256: String,
 }
@@ -114,6 +118,41 @@ pub fn window_log_for(limit: usize) -> u32 {
         wl += 1;
     }
     wl
+}
+
+/// How a memory limit is spent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    pub window_log: u32,
+    pub hash_log: u32,
+    pub chain_log: u32,
+    pub estimated_peak_bytes: usize,
+}
+
+/// zstd stream buffers, block/sequence workspace and allocator slack that no parameter shrinks.
+const CODEC_FIXED_BYTES: usize = 1024 * 1024;
+const MIN_TABLE_LOG: u32 = 6;
+
+/// Splits `opts.memory_limit_bytes`: fixed codec bytes and the copy buffer first, then half of
+/// what remains to the window and the rest to the hash and chain tables.
+pub fn plan(opts: &Options) -> Result<Plan, SnapError> {
+    let fixed = CODEC_FIXED_BYTES + buf_len(opts);
+    let floor = fixed + (1usize << 10) + 2 * 4 * (1usize << MIN_TABLE_LOG);
+    if opts.memory_limit_bytes < floor {
+        return Err(SnapError::Integrity(format!(
+            "memory limit {} B is below the {} B this snapshot needs (lower buffer_bytes or raise the limit)",
+            opts.memory_limit_bytes, floor
+        )));
+    }
+    let room = opts.memory_limit_bytes - fixed;
+    let window_log = window_log_for(room / 2);
+    let tables = room - (1usize << window_log);
+    let mut log = MIN_TABLE_LOG;
+    while log < window_log.min(24) && 2 * 4 * (1usize << (log + 1)) <= tables {
+        log += 1;
+    }
+    let peak = fixed + (1usize << window_log) + 2 * 4 * (1usize << log);
+    Ok(Plan { window_log, hash_log: log, chain_log: log, estimated_peak_bytes: peak })
 }
 
 fn buf_len(opts: &Options) -> usize {
@@ -192,13 +231,16 @@ pub fn create(db: &Path, dest: &Path, opts: &Options) -> Result<Report, SnapErro
     }
     integrity_ok(&raw.path)?;
 
-    let window_log = window_log_for(opts.memory_limit_bytes);
+    let plan = plan(opts)?;
+    let window_log = plan.window_log;
     let mut out = TmpFile::beside(dest, "zst");
     let mut hasher = Sha256::new();
     let (uncompressed, compressed) = {
         let file = File::create(&out.path)?;
         let mut enc = zstd::stream::write::Encoder::new(file, opts.zstd_level)?;
         enc.window_log(window_log)?;
+        enc.set_parameter(zstd::zstd_safe::CParameter::HashLog(plan.hash_log))?;
+        enc.set_parameter(zstd::zstd_safe::CParameter::ChainLog(plan.chain_log))?;
         let mut src = File::open(&raw.path)?;
         let mut buf = vec![0u8; buf_len(opts)];
         let mut total = 0u64;
@@ -221,6 +263,7 @@ pub fn create(db: &Path, dest: &Path, opts: &Options) -> Result<Report, SnapErro
         uncompressed_bytes: uncompressed,
         compressed_bytes: compressed,
         window_log,
+        estimated_peak_bytes: plan.estimated_peak_bytes,
         sha256: hex(&hasher.finalize()),
     })
 }
@@ -247,7 +290,8 @@ pub fn restore(snapshot: &Path, dest: &Path, opts: &Options) -> Result<Report, S
     Ok(Report {
         uncompressed_bytes: uncompressed,
         compressed_bytes: fs::metadata(snapshot)?.len(),
-        window_log: window_log_for(opts.memory_limit_bytes),
+        window_log: plan(opts)?.window_log,
+        estimated_peak_bytes: plan(opts)?.estimated_peak_bytes,
         sha256: digest,
     })
 }
@@ -274,7 +318,8 @@ pub fn verify(snapshot: &Path, opts: &Options) -> Result<Report, SnapError> {
     let report = Report {
         uncompressed_bytes: uncompressed,
         compressed_bytes: fs::metadata(snapshot)?.len(),
-        window_log: window_log_for(opts.memory_limit_bytes),
+        window_log: plan(opts)?.window_log,
+        estimated_peak_bytes: plan(opts)?.estimated_peak_bytes,
         sha256: digest,
     };
     let _ = fs::remove_file(&tmp.path);
@@ -284,7 +329,7 @@ pub fn verify(snapshot: &Path, opts: &Options) -> Result<Report, SnapError> {
 
 fn decode_to(snapshot: &Path, out: &Path, opts: &Options) -> Result<(u64, String), SnapError> {
     let mut dec = zstd::stream::read::Decoder::new(File::open(snapshot)?)?;
-    dec.window_log_max(window_log_for(opts.memory_limit_bytes))?;
+    dec.window_log_max(plan(opts)?.window_log)?;
     let mut file = File::create(out)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; buf_len(opts)];
@@ -596,14 +641,47 @@ mod tests {
         let db = d.join("a.sqlite3");
         make_db(&db, 3000);
         let snap = d.join("a.zst");
-        let small = Options { memory_limit_bytes: 64 * 1024, ..Options::default() };
+        let small = Options { memory_limit_bytes: 2 * 1024 * 1024, buffer_bytes: 4096, ..Options::default() };
         let rep = create(&db, &snap, &small).unwrap();
-        assert_eq!(rep.window_log, 16);
+        assert!(rep.estimated_peak_bytes <= small.memory_limit_bytes, "{rep:?}");
+        assert!(rep.window_log <= plan(&small).unwrap().window_log);
         // A decoder capped below the encoder's window refuses the stream.
         let tiny = Options { memory_limit_bytes: 1024, ..Options::default() };
         assert!(verify(&snap, &tiny).is_err());
         assert!(verify(&snap, &small).is_ok());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plan_never_exceeds_the_limit_and_refuses_impossible_ones() {
+        for mb in [2usize, 3, 4, 8, 16, 64, 256] {
+            let o = Options { memory_limit_bytes: mb * 1024 * 1024, ..Options::default() };
+            let p = plan(&o).unwrap();
+            assert!(p.estimated_peak_bytes <= o.memory_limit_bytes, "{mb} MiB: {p:?}");
+            assert!(p.estimated_peak_bytes * 2 > o.memory_limit_bytes.min(1 << 28) / 2 || mb > 64, "{mb} MiB wastes the budget: {p:?}");
+        }
+        assert!(plan(&Options { memory_limit_bytes: 512 * 1024, ..Options::default() }).is_err());
+        assert!(plan(&Options { memory_limit_bytes: 1024, ..Options::default() }).is_err());
+    }
+
+    #[test]
+    fn real_zstd_state_stays_under_the_estimate() {
+        use zstd::zstd_safe::{CCtx, CParameter};
+        for mb in [2usize, 8, 32] {
+            let o = Options { memory_limit_bytes: mb * 1024 * 1024, ..Options::default() };
+            let p = plan(&o).unwrap();
+            let mut cctx = CCtx::create();
+            cctx.set_parameter(CParameter::CompressionLevel(o.zstd_level)).unwrap();
+            cctx.set_parameter(CParameter::WindowLog(p.window_log)).unwrap();
+            cctx.set_parameter(CParameter::HashLog(p.hash_log)).unwrap();
+            cctx.set_parameter(CParameter::ChainLog(p.chain_log)).unwrap();
+            let src = vec![7u8; 4 * 1024 * 1024];
+            let mut out = vec![0u8; zstd::zstd_safe::compress_bound(src.len())];
+            cctx.compress2(&mut out[..], &src[..]).unwrap();
+            let codec = cctx.sizeof();
+            let copy = buf_len(&o);
+            assert!(codec + copy <= o.memory_limit_bytes, "{mb} MiB: zstd {codec} + copy {copy} > limit (estimate {})", p.estimated_peak_bytes);
+        }
     }
 
     #[test]
